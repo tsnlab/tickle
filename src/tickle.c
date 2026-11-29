@@ -13342,15 +13342,15 @@ static bool large_send_runs(struct tt_Context* node, struct tt_Publisher* pub, s
 // tt_HEARTBEAT_FLAG_TRAIN follows, naming the last of them: each reliable reader of that destination answers with the
 // span its K datagrams took to arrive, which is the capacity sample (ap_train_sample()).
 //
-// K is 20 datagrams (30 KB) until the link is known, then about 10 ms of it, between 20 and tt_TRAIN_MAX_K (40: 59 KB).
-// The upper bound is the burst the smallest queue this was designed against takes with room to spare (the rig's M and S
-// links hold 100 packets) and what a reader stamps (tt_TrainRx); the lower, the shortest train whose span is many
+// K is 16 datagrams (24 KB) until the link is known, then about 10 ms of it, between 16 and tt_TRAIN_MAX_K (40: 59 KB).
+// The bounds are the bursts the queues this was designed against take with room to spare (the rig's S links hold 40
+// packets, M 100) and what a reader stamps (tt_TrainRx); the lower, the shortest train whose span is many
 // 8 us units on a 1 Gbit/s link (19 datagrams of 12.3 us = 234 us) and a few service intervals on a slow one. A sample
 // of less than 2 K datagrams has none (nothing would be left to pace). No train goes to a destination that is not
 // reliable, not over UDP, or whose last TRAIN_MISS_LIMIT trains went unanswered (an older reader: it ignores the flag
 // and answers with 0); then none goes to anyone on the link for TRAIN_SKIP_SAMPLES samples, and the estimator is
 // today's.
-#define TRAIN_MIN_K 20U
+#define TRAIN_MIN_K 16U
 #define TRAIN_TARGET_NS (10ULL * tt_MILLISECOND) // a train of about this long on the link
 #define TRAIN_MISS_LIMIT 3U
 #define TRAIN_SKIP_SAMPLES 16U
@@ -13435,6 +13435,7 @@ static void train_begin(struct tt_Context* node, struct tt_Publisher* pub, const
     }
     cursor->train_left = (uint8_t)k;
     cursor->train_k = (uint8_t)k;
+    ap_note_train_units(&rate->ap, k);
 }
 
 // `sent` more datagrams of the train went. When the last has, the TRAIN HEARTBEAT closes it, and every reliable reader
