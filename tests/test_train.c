@@ -670,6 +670,22 @@ static void test_an_answer_sets_the_rate_and_zero_or_a_stray_one_does_not(void) 
     destroy_adaptive();
 }
 
+static void test_the_first_acknack_counts_the_trains_units(void) {
+    // The reader's first ACKNACK is the train's answer and already holds its 16 units: they are counted, not taken as
+    // the baseline (the rig's third smoke: every later unit read 16 behind, every round trip 16 units of send time
+    // long).
+    create_adaptive(tt_RATE_CONTROL_ADAPTIVE);
+    uint32_t first_seq = pub.seq_no + 1U;
+    publish_and_send();
+    struct tt_PeerAck* ack = find_peer_ack(&pub, PEER_ID, PEER_ENTITY);
+    EXPECT_TRUE(ack != NULL && !ack->rate_units_valid);
+    uint64_t before = node.rate[0].held_units;
+    rate_acknack(&node, PEER_IP, PEER_ID, ack, first_seq + 16U, first_seq + 16U, span_for(ack, 4U * MBIT));
+    EXPECT_EQ_U64(before + 16U, node.rate[0].held_units);
+    EXPECT_EQ_U64(16, node.rate[0].mark_units);
+    destroy_adaptive();
+}
+
 static void test_unanswered_trains_stop_for_a_while(void) {
     create_adaptive(tt_RATE_CONTROL_ADAPTIVE);
     for (uint32_t sample_no = 0; sample_no < 3; sample_no++) {
@@ -748,6 +764,7 @@ int main(void) {
     test_reader_keeps_a_slot_a_writer();
     test_the_first_datagrams_go_back_to_back_then_a_train_heartbeat();
     test_an_answer_sets_the_rate_and_zero_or_a_stray_one_does_not();
+    test_the_first_acknack_counts_the_trains_units();
     test_unanswered_trains_stop_for_a_while();
     test_no_train_off_an_adaptive_link_or_for_a_short_sample();
     test_no_train_while_the_hybrid_transport_measures_the_reader();

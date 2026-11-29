@@ -1096,3 +1096,11 @@ The tc agent's rerun (`ab/wifi-adaptive-s1` 730ab59c, `wifitc/results/TRAIN_SMOK
 4. **The paced units after the train queue behind its drain too.** **Fix:** the queue guard ignores the round trips of the train's units and as many after them (2 K units).
 
 Not changed: a stale round trip keeping the queue guard's verdict (the agent's point c); the drain ends after `AP_DRAIN_MAX_ROUNDS` as in 448b685f, which held these cells. `tests/test_train.c`: 27 tests (two new, the floor and the first-sample wait updated).
+
+### 28.8 The third smoke (2026-11-30, 9b4d0d0f): 18 of 20; the cause of the S1 collapse, and the fix
+
+The tc agent's third run (`ab/wifi-adaptive-s1` b9ecbf84, `TRAIN_SMOKE3_GATE_FAIL.md`): train_block, train_rejected and train_bad 0 in all 20 runs, N2 and P7 clean, the rate step recovering (one sample lost), the first round within S1's queue (22 units in flight). S1 1 MiB with forced MTU still collapsed (6/15; 237 queue trips, final rate 0.6 Mbit/s): the round trips rose as the rate fell (69 -> 181 ms, RTprop 11.8 ms), and units sent less units held stayed at 16-22 whatever the rate (448b685f: 4), so every round trip was 16 units of send time long.
+
+**Cause, from its RATETRACE:** the reader's first ACKNACK is the estimator's baseline - nothing counted, because the reader's count of units held is in its own sequence space. In 448b685f that ACKNACK came a few units into the first sample. With the first-sample wait of 28.7 it is the answer to the link's first train, and it already holds the train's 16 units: they became the baseline, `held` ran 16 units behind `units_sent` for the rest of the run, and each round trip sample was taken against the unit 16 before the one it should have been - 16 units of send time too long, which the queue guard read as a queue, cut the rate, and so lengthened. **Fix** (`rate_acknack()`): a first ACKNACK from a reader that a train was sent to takes the train's first unit as its baseline, so the train's units are counted. `claim_peer_ack()` now clears `rate_units_valid` and the train state of a reused entry. Test: `test_the_first_acknack_counts_the_trains_units` (28 tests).
+
+Not changed: the guard's verdict on a stale round trip (the agent's point 3: 8 rounds at most, 0.8 s); with the offset gone the round trips it acts on are the path's.
