@@ -13183,7 +13183,6 @@ static void rate_solicit_timer(struct tt_Context* node, uint64_t time, void* par
 static uint32_t large_end_of(const struct tt_LargeRecord* record, uint32_t last) {
     return large_offset(last) + large_length(last, record->cdr_len);
 }
-#if tt_LARGE_SAMPLES
 // The link's first train is answered before the rest of its sample goes: at the start rate the rest would go on into a
 // link not yet known (the rig's second smoke, S1: 42 units in flight 61 ms in, into a 40-packet queue). At most this
 // long, once a link; the wait is checked every TRAIN_POLL_NS.
@@ -13202,7 +13201,6 @@ static bool train_waiting(struct tt_Context* node, struct tt_LargeCursor* cursor
     cursor->pace_at_ns = now + TRAIN_POLL_NS < cursor->train_wait_ns ? now + TRAIN_POLL_NS : cursor->train_wait_ns;
     return true;
 }
-#endif
 
 // The send cursor's datagrams to its destination that its link's pacing lets go now (pace_units()), at most `want`
 // of `len` bytes each - all of them on a context with no paced link. 0 stops the send with the cursor's pace_at_ns set
