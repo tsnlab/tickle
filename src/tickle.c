@@ -4001,6 +4001,16 @@ static void rate_acknack(struct tt_Context* node, uint32_t ip, uint8_t source, s
     if (source < tt_MAX_CONTEXT_IDS) {
         ap_note_announce_rtt(&rate->ap, node->announce_rtt_ns[source]); // the idle path: a floor for RTprop
     }
+    if (!ack->rate_units_valid && ack->train_k != 0) {
+        // The reader's first ACKNACK is a baseline, nothing counted - but when it answers the link's first train, the
+        // train's units are in it already: the baseline is where the train began, or every later unit would read that
+        // many behind for good, and every round trip that many units of send time long (the train's 16 units at
+        // 0.9 Mbit/s: 175 ms on a 12 ms path, which the queue guard read as a queue: S1, the rig's third smoke).
+        uint32_t first = ack->train_seq - ack->train_k + 1U;
+        ack->rate_units = seq_delta(held, first) > 0 ? first : held;
+        ack->rate_mark = seq_delta(mark, first) > 0 ? first : mark;
+        ack->rate_units_valid = true;
+    }
     if (ack->rate_units_valid) {
         int32_t advance = seq_delta(held, ack->rate_units);
         if (advance > 0) {
@@ -6645,6 +6655,8 @@ static struct tt_PeerAck* claim_peer_ack(struct tt_Publisher* pub, uint8_t node_
             pub->peer_acks[i].repair_seen_ack = 0;
             pub->peer_acks[i].train_open = false; // no packet train sent to it
             pub->peer_acks[i].train_misses = 0;
+            pub->peer_acks[i].train_k = 0;              // nor its first ACKNACK a train's answer
+            pub->peer_acks[i].rate_units_valid = false; // its first ACKNACK is the rate estimate's baseline
 #endif
 #if tt_HYBRID_TRANSPORT
             pub->peer_watch[i].nack_high = 0;
