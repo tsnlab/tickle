@@ -9,7 +9,7 @@ SRV_H=${SRV_SSH:-ci@10.1.1.213}
 CLI_ETH=192.168.10.3
 SRV_ETH=192.168.10.2
 T=wtc_scripts/wtc_topo.sh
-BIN=t1pi_bin
+BIN=${WTC_PI_BIN:-t1pi_bin} # WTC_PI_BIN: another binary directory on the Pis (e.g. a baseline build)
 cli() { ssh -n $SSHO "$CLI_H" "$@"; }
 srv() { ssh -n $SSHO "$SRV_H" "$@"; }
 cli_in() { ssh $SSHO "$CLI_H" "$@"; }
