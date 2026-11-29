@@ -228,7 +228,7 @@ static void test_a_trains_own_units_are_not_the_queue_guards(void) {
             ap_note_data_sent(&ap, T_APPLY, 1538U, 1U);
         }
         for (uint32_t i = 0; i < 16; i++) { // each waits behind the ones before it: a queue the train itself made
-            ap_note_held_units(&ap, T_APPLY + (10U * MS_NS) + (i * 4U * MS_NS), i + 1U, 1U);
+            ap_note_held_units(&ap, T_APPLY + (10U * MS_NS) + ((uint64_t)i * 4U * MS_NS), i + 1U, 1U);
         }
         if (marked != 0) {
             EXPECT_EQ_U32(0, ap.recent_n);
