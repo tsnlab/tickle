@@ -124,7 +124,11 @@
 #define AP_TRAIN_BAD_SAMPLES 2U    // that many such samples in a row block rises ...
 #define AP_TRAIN_BLOCK_SAMPLES 16U // ... for this many samples
 #define AP_TRAIN_FRESH_NS \
-    12000000000ULL       // probes are held back for this long after a train (they find what it just measured)
+    5000000000ULL              // for this long after a train: probes wait, a round reads at most its estimate, and the
+                               // rate stays above AP_TRAIN_FLOOR_PCT of it (a train every sample renews it)
+#define AP_TRAIN_FLOOR_PCT 25U // while a train is fresh the guards take the rate no lower than this share of it
+#define AP_TRAIN_SETTLE_NS \
+    200000000ULL         // guard trips sooner than this (and two RTprop) after a train are its own queue's
 #define AP_TRAIN_HIST 3U // the trains the median reads
 #define AP_RTT_OUTLIER_X \
     16U // and so is one above this many times the estimate, once there are three (a queue of a few times the path
@@ -210,6 +214,12 @@ struct ap_pacer {
     uint32_t train_block;
     uint64_t train_trips0;
     uint64_t train_fresh_until_ns;
+    bool train_confirmed;      // a round after the train settled delivered at least half its estimate: the floor holds
+    uint64_t train_settle_ns;  // guard trips before this are not held against the train (its own queue draining)
+    uint64_t train_late_trips; // guard trips after a train had settled: what says it read too high
+    uint64_t
+        train_unit_lo; // the units of the latest train [lo, hi): their round trips wait behind the train itself and
+    uint64_t train_unit_hi; // are not the queue guard's
     uint64_t train_samples;
     uint64_t train_rejected;
     uint64_t train_applied;
@@ -347,6 +357,13 @@ static inline uint64_t ap_clamp_rate(const struct ap_pacer* ctl, uint64_t rate) 
     uint64_t floor_bps = ctl->min_bps;
     if (ctl->state == AP_ANCHOR) {
         floor_bps = ap_max_u64(floor_bps, ctl->prior_bps * AP_PRIOR_FLOOR_PCT / AP_PERCENT);
+    }
+    if (ctl->train_confirmed && ctl->round_end_ns < ctl->train_fresh_until_ns) {
+        // A link a train measured moments ago, and that delivered half of that or more since, is not a quarter of it
+        // now: the guards' cuts stop here until the next train says otherwise (cuts on the train's own queue took a 30
+        // Mbit/s link's rate to 0.8 Mbit/s on the rig's smoke run). Not for a train the link never confirmed (a burst's
+        // reading).
+        floor_bps = ap_max_u64(floor_bps, ctl->train_est_bps * AP_TRAIN_FLOOR_PCT / AP_PERCENT);
     }
     return ap_min_u64(ap_max_u64(rate, floor_bps), ctl->cap_bps);
 }
@@ -584,6 +601,7 @@ static inline uint64_t ap_drop_guard(struct ap_pacer* ctl, const struct ap_round
         return bandwidth;
     }
     ctl->drop_trips++;
+    ctl->train_late_trips += ctl->round_end_ns >= ctl->train_settle_ns ? 1U : 0U;
     uint64_t lowered = ap_max_u64(round->sample_bps, bandwidth / AP_BW_RESET_FRACTION);
     ap_filter_reset(&ctl->bw, lowered, ctl->rounds);
     ctl->low_rounds = 0;
@@ -769,6 +787,7 @@ static inline void ap_queue_guard(struct ap_pacer* ctl, uint64_t now) {
         return;
     }
     ctl->queue_trips++;
+    ctl->train_late_trips += now >= ctl->train_settle_ns ? 1U : 0U;
     ctl->queue_over = 0;
     if (ctl->state == AP_ANCHOR) {
         ctl->anchor_qtrip =
@@ -892,8 +911,10 @@ static inline void ap_train_apply(struct ap_pacer* ctl, uint64_t now, uint64_t e
     ctl->last_cruise_bps = bandwidth;
     ctl->rate_bps = bandwidth;
     ctl->train_est_bps = estimate;
-    ctl->train_trips0 = ctl->queue_trips + ctl->drop_trips;
+    ctl->train_trips0 = ctl->train_late_trips;
     ctl->train_fresh_until_ns = now + AP_TRAIN_FRESH_NS;
+    ctl->train_settle_ns = now + AP_TRAIN_SETTLE_NS + (2U * ap_rtprop_ns(ctl));
+    ctl->train_confirmed = false;
     ctl->train_applied++;
     ap_round_begin(ctl, now);
 }
@@ -904,15 +925,20 @@ static inline bool ap_train_plausible(const struct ap_pacer* ctl, uint64_t sampl
     if (span_ns < AP_TRAIN_MIN_SPAN_NS || span_ns > AP_TRAIN_MAX_SPAN_NS || sample_bps == 0) {
         return false;
     }
+    uint64_t known =
+        ctl->train_est_bps; // the most the recent trains said: an estimate the guards pulled down cannot make
+    for (uint32_t i = 0; i < ctl->train_hist_n; i++) { // a train that reads the link again implausible
+        known = ap_max_u64(known, ctl->train_hist[i]);
+    }
     return sample_bps <= line * AP_TRAIN_LINE_PCT / AP_PERCENT &&
-           (ctl->train_est_bps == 0 || sample_bps <= ctl->train_est_bps * AP_TRAIN_MAX_JUMP_X);
+           (known == 0 || sample_bps <= known * AP_TRAIN_MAX_JUMP_X);
 }
 
 // A new round (the first reader's train of a large sample): did the rate the last train gave hold - guards that tripped
 // since say it did not - and the sample joins the three kept.
 static inline void ap_train_new_round(struct ap_pacer* ctl, uint32_t round, uint64_t sample_bps) {
     if (ctl->train_est_bps != 0) {
-        uint64_t trips = ctl->queue_trips + ctl->drop_trips;
+        uint64_t trips = ctl->train_late_trips;
         if (ctl->train_block != 0) {
             ctl->train_block--;
         } else {
@@ -920,6 +946,8 @@ static inline void ap_train_new_round(struct ap_pacer* ctl, uint32_t round, uint
             if (ctl->train_bad >= AP_TRAIN_BAD_SAMPLES) {
                 ctl->train_block = AP_TRAIN_BLOCK_SAMPLES;
                 ctl->train_bad = 0;
+                ctl->train_fresh_until_ns =
+                    0; // what the trains said holds nothing back any more: no cap, floor or hold
             }
         }
     }
@@ -941,6 +969,12 @@ static inline uint64_t ap_train_choose(const struct ap_pacer* ctl, uint64_t cand
         return candidate;
     }
     return ap_min_u64(candidate, ap_max_u64(prev * AP_TRAIN_RISE_PCT / AP_PERCENT, ap_train_median(ctl)));
+}
+
+// The next `count` data units sent are a packet train's (their round trips are not the queue guard's).
+static inline void ap_note_train_units(struct ap_pacer* ctl, uint32_t count) {
+    ctl->train_unit_lo = ctl->units_sent;
+    ctl->train_unit_hi = ctl->units_sent + count;
 }
 
 // One reader's train of `round`: `sample_bps` on the wire over a span of `span_ns`. True when it was read.
@@ -968,10 +1002,8 @@ static inline bool ap_train_sample(struct ap_pacer* ctl, uint64_t now, uint32_t 
     uint64_t candidate = ctl->train_hist[ctl->train_hist_n - 1U];
     if (ctl->train_block != 0) {
         // The trains have read too high (a burst-forming link): what they say is read only to go lower than the
-        // estimator's own bandwidth, which it finds without them; the estimate they gave is forgotten for what it
-        // found.
+        // estimator's own bandwidth, which it finds without them.
         uint64_t own = ap_btlbw_bps(ctl) * AP_PERCENT / AP_TRAIN_RATE_PCT;
-        ctl->train_est_bps = own;
         if (candidate < own) {
             ap_train_apply(ctl, now, candidate);
         }
@@ -1001,6 +1033,16 @@ static inline void ap_end_round(struct ap_pacer* ctl, uint64_t now) {
                              .idle = ctl->round_sent == 0,
                              .big = ctl->delivered - ctl->round_delivered >= AP_BIG_ROUND_BYTES,
                              .quiet = elapsed > AP_MAX_ROUND_RTTS * ap_max_u64(ap_rtprop_ns(ctl), AP_MIN_ROUND_NS)};
+    if (ctl->train_est_bps != 0 && now >= ctl->train_settle_ns && round_bps * 2U >= ctl->train_est_bps) {
+        ctl->train_confirmed = true; // the link delivered what the train said, near enough: not a burst's reading
+    }
+    if (ctl->train_est_bps != 0 && now < ctl->train_fresh_until_ns) {
+        // While a train is fresh a round reads at most what it measured: the round that holds a train delivered its
+        // burst at the link's rate in an instant, and read up to AP_SAMPLE_CAP_PCT of the rate (43.5 Mbit/s on a 30
+        // Mbit/s link, rig smoke run): the max filter took it, the rate followed, and the queue it built tripped the
+        // guards.
+        round.sample_bps = ap_min_u64(round.sample_bps, ctl->train_est_bps * AP_TRAIN_RATE_PCT / AP_PERCENT);
+    }
     uint64_t bandwidth = ap_btlbw_bps(ctl);
     ctl->samples++;
     bool quiet = round.quiet; // a gap between samples
@@ -1083,6 +1125,9 @@ static inline void ap_note_held_units(struct ap_pacer* ctl, uint64_t now, uint64
         return; // a tail sample after a recovery (a repair in the last two round trips): the time of the repair,
                 // RTprop's to take but not the queue guard's - on S2 it tripped the guard 18 times with no queue (Pi
                 // quick test 10)
+    }
+    if (idx >= ctl->train_unit_lo && idx < ctl->train_unit_hi) {
+        return; // a unit of a packet train: it waited behind the train's own burst, which is no standing queue
     }
     ctl->recent_rtt[ctl->recent_n % AP_RECENT_RTTS] = rtt_ns;
     ctl->recent_n++;

@@ -158,9 +158,9 @@ static void test_trains_that_read_too_high_are_blocked(void) {
     // A burst-forming link: every train reads the burst's line rate, and what is sent at it trips the guards.
     EXPECT_TRUE(sample(&ap, 1, 900U * MBIT));
     EXPECT_EQ_U64(900U * MBIT, ap.train_est_bps);
-    ap.queue_trips += 3;
+    ap.train_late_trips += 3;                 // guard trips after the train settled
     EXPECT_TRUE(sample(&ap, 2, 900U * MBIT)); // one sample after the guards tripped
-    ap.queue_trips += 3;
+    ap.train_late_trips += 3;                 // guard trips after the train settled
     EXPECT_TRUE(sample(&ap, 3, 900U * MBIT)); // two in a row: rises are blocked from now
     EXPECT_EQ_U32(AP_TRAIN_BLOCK_SAMPLES, ap.train_block);
     // The estimator finds the real rate by itself (the drop guard's reset); the train's reading no longer pushes it up.
@@ -196,6 +196,111 @@ static void test_no_train_is_no_change(void) {
     EXPECT_EQ_U64(0, ap.train_est_bps);
     EXPECT_EQ_U64(0, ap.train_fresh_until_ns);
     EXPECT_EQ_U64(0, ap.train_samples);
+}
+
+// ---- The rig's smoke run (2026-11-28): what went wrong after a train, and its fixes
+
+#define T_APPLY (10U * tt_SECOND)
+
+static void test_a_round_reads_no_more_than_a_fresh_train(void) {
+    // The round that holds a train delivers its burst at once: up to 1.5 x the rate, which the max filter took (43.5 on
+    // a 30 Mbit/s train) and the rate followed into a queue.
+    struct ap_pacer ap;
+    new_pacer(&ap);
+    EXPECT_TRUE(ap_train_sample(&ap, T_APPLY, 1, 30U * MBIT, 1U * MS_NS));
+    ap.round_sent = 1000000U;
+    ap.delivered = ap.round_delivered + 1000000U; // 1 MB in 50 ms: 160 Mbit/s, capped at 1.5 x the rate
+    ap_end_round(&ap, T_APPLY + (50U * MS_NS));
+    EXPECT_TRUE(ap_btlbw_bps(&ap) <= 28500000ULL);
+    EXPECT_TRUE(ap.rate_bps <= 28500000ULL);
+}
+
+static void test_a_trains_own_units_are_not_the_queue_guards(void) {
+    for (int marked = 1; marked >= 0; marked--) {
+        struct ap_pacer ap;
+        new_pacer(&ap);
+        ap_filter_put(&ap.rtt, 10U * MS_NS, 0);
+        ap.rtt_samples = 3;
+        if (marked != 0) {
+            ap_note_train_units(&ap, 16);
+        }
+        for (uint32_t i = 0; i < 16; i++) {
+            ap_note_data_sent(&ap, T_APPLY, 1538U, 1U);
+        }
+        for (uint32_t i = 0; i < 16; i++) { // each waits behind the ones before it: a queue the train itself made
+            ap_note_held_units(&ap, T_APPLY + (10U * MS_NS) + (i * 4U * MS_NS), i + 1U, 1U);
+        }
+        if (marked != 0) {
+            EXPECT_EQ_U32(0, ap.recent_n);
+            EXPECT_EQ_U64(0, ap.queue_trips);
+        } else {
+            EXPECT_TRUE(ap.recent_n > 0); // the control: the same round trips, not a train's, are the guard's
+        }
+    }
+}
+
+static void test_guard_trips_while_the_train_settles_do_not_count(void) {
+    struct ap_pacer ap;
+    new_pacer(&ap);
+    EXPECT_TRUE(ap_train_sample(&ap, T_APPLY, 1, 30U * MBIT, 1U * MS_NS));
+    ap_filter_put(&ap.rtt, 10U * MS_NS, T_APPLY);
+    ap.rtt_samples = 3;
+    ap.recent_rtt[0] = 100U * MS_NS;
+    ap.recent_rtt[1] = 100U * MS_NS;
+    ap.recent_n = 2;
+    for (uint32_t i = 0; i < AP_QUEUE_TRIPS; i++) {
+        ap_queue_guard(&ap, T_APPLY + (50U * MS_NS)); // the train's own queue, draining
+    }
+    EXPECT_EQ_U64(1, ap.queue_trips);
+    EXPECT_EQ_U64(0, ap.train_late_trips);
+    for (uint32_t i = 0; i < AP_QUEUE_TRIPS; i++) {
+        ap_queue_guard(&ap, T_APPLY + tt_SECOND); // a queue a second on is the rate's
+    }
+    EXPECT_EQ_U64(1, ap.train_late_trips);
+}
+
+static void test_a_collapsed_rate_is_lifted_by_the_next_train(void) {
+    struct ap_pacer ap;
+    new_pacer(&ap);
+    EXPECT_TRUE(sample(&ap, 1, 30U * MBIT));
+    // The guards pull BtlBw and the rate down to 0.5 Mbit/s; the next train reads the link again.
+    ap_filter_reset(&ap.bw, 500000U, ap.rounds);
+    ap.rate_bps = 500000U;
+    EXPECT_TRUE(sample(&ap, 2, 30U * MBIT));
+    EXPECT_EQ_U64(28500000ULL, ap_btlbw_bps(&ap));
+    EXPECT_EQ_U64(28500000ULL, ap.rate_bps);
+    // And the bound against implausible rises is the most the recent trains said, not a collapsed estimate.
+    ap.train_est_bps = 500000U;
+    EXPECT_TRUE(sample(&ap, 3, 30U * MBIT));
+}
+
+static void test_the_floor_holds_only_a_train_the_link_confirmed(void) {
+    struct ap_pacer ap;
+    new_pacer(&ap);
+    EXPECT_TRUE(ap_train_sample(&ap, T_APPLY, 1, 30U * MBIT, 1U * MS_NS));
+    EXPECT_EQ_U64(100000U, ap_clamp_rate(&ap, 100000U)); // not confirmed: the floor is the link's own
+    // A round after the train settled delivers 20 Mbit/s (more than half of 30): confirmed.
+    uint64_t start = T_APPLY + tt_SECOND;
+    ap_round_begin(&ap, start);
+    ap.round_sent = 250000U;
+    ap.delivered = ap.round_delivered + 250000U;
+    ap_end_round(&ap, start + (100U * MS_NS));
+    EXPECT_TRUE(ap.train_confirmed);
+    EXPECT_EQ_U64(7500000ULL, ap_clamp_rate(&ap, 100000U)); // a quarter of 30
+    ap.round_end_ns = ap.train_fresh_until_ns;              // the train is no longer fresh
+    EXPECT_EQ_U64(100000U, ap_clamp_rate(&ap, 100000U));
+}
+
+static void test_blocked_trains_hold_nothing_back(void) {
+    struct ap_pacer ap;
+    new_pacer(&ap);
+    EXPECT_TRUE(sample(&ap, 1, 900U * MBIT));
+    ap.train_late_trips += 3;
+    EXPECT_TRUE(sample(&ap, 2, 900U * MBIT));
+    ap.train_late_trips += 3;
+    EXPECT_TRUE(sample(&ap, 3, 900U * MBIT));
+    EXPECT_TRUE(ap.train_block != 0);
+    EXPECT_EQ_U64(0, ap.train_fresh_until_ns); // no cap, floor or probe hold from trains that read too high
 }
 
 // ---- The reader
@@ -461,7 +566,7 @@ static void test_the_first_datagrams_go_back_to_back_then_a_train_heartbeat(void
     create_adaptive(tt_RATE_CONTROL_ADAPTIVE);
     uint32_t first_seq = pub.seq_no + 1U;
     publish_and_send();
-    // The first 20 fragments carry one send time (one batch, past the bucket), the 20th is followed by the HEARTBEAT.
+    // The first 16 fragments carry one send time (one batch, past the bucket), the 16th is followed by the HEARTBEAT.
     uint32_t fragments = 0;
     uint32_t heartbeat_at = UINT32_MAX;
     for (uint32_t i = 0; i < sent_n && heartbeat_at == UINT32_MAX; i++) {
@@ -472,12 +577,12 @@ static void test_the_first_datagrams_go_back_to_back_then_a_train_heartbeat(void
         }
     }
     EXPECT_TRUE(heartbeat_at != UINT32_MAX);
-    EXPECT_EQ_U32(20, fragments);
+    EXPECT_EQ_U32(16, fragments);
     EXPECT_EQ_U32(0, sent_log[heartbeat_at].flags & tt_HEARTBEAT_FLAG_FINAL); // a reply is required
-    EXPECT_EQ_U32(first_seq + 19U, sent_log[heartbeat_at].seq_no);
+    EXPECT_EQ_U32(first_seq + 15U, sent_log[heartbeat_at].seq_no);
     EXPECT_EQ_U64(sent_log[0].at_ns, sent_log[heartbeat_at - 1U].at_ns); // back to back: no pacing wait between
     EXPECT_EQ_U32(1, count_trains());
-    // The rest is paced after the train's debt: its first datagram waits for the 20 before it at the start rate.
+    // The rest is paced after the train's debt: its first datagram waits for the 16 before it at the start rate.
     uint32_t after = heartbeat_at + 1U;
     while (after < sent_n && sent_log[after].kind != SENT_FRAGMENT) {
         after++;
@@ -487,7 +592,7 @@ static void test_the_first_datagrams_go_back_to_back_then_a_train_heartbeat(void
     // The reader's train is outstanding, with its length and the datagram's wire size.
     struct tt_PeerAck* ack = find_peer_ack(&pub, PEER_ID, PEER_ENTITY);
     EXPECT_TRUE(ack != NULL && ack->train_open);
-    EXPECT_EQ_U32(20, ack->train_k);
+    EXPECT_EQ_U32(16, ack->train_k);
     EXPECT_TRUE(ack->train_wire > 1400U);
     destroy_adaptive();
 }
@@ -546,7 +651,7 @@ static void test_no_train_off_an_adaptive_link_or_for_a_short_sample(void) {
     EXPECT_EQ_U32(0, count_trains());
     destroy_adaptive();
     create_adaptive(tt_RATE_CONTROL_ADAPTIVE);
-    sample_len = 40U * 1400U; // fewer than 2 x 20 fragments
+    sample_len = 30U * 1400U; // fewer than 2 x 16 fragments
     publish_and_send();
     EXPECT_EQ_U32(0, count_trains());
     destroy_adaptive();
@@ -565,9 +670,9 @@ static void test_the_train_grows_with_the_link(void) {
     struct tt_RateControl rate;
     memset(&rate, 0, sizeof(rate));
     rate.unit_wire = 1538U;
-    EXPECT_EQ_U32(20, train_length(&rate)); // the link is not known
+    EXPECT_EQ_U32(16, train_length(&rate)); // the link is not known
     rate.ap.train_est_bps = 4U * MBIT;
-    EXPECT_EQ_U32(20, train_length(&rate)); // 10 ms of 4 Mbit/s is 3 datagrams: the least
+    EXPECT_EQ_U32(16, train_length(&rate)); // 10 ms of 4 Mbit/s is 3 datagrams: the least
     rate.ap.train_est_bps = 30U * MBIT;
     EXPECT_EQ_U32(24, train_length(&rate)); // 10 ms of 30 Mbit/s: 37.5 KB
     rate.ap.train_est_bps = 100U * MBIT;
@@ -587,6 +692,12 @@ int main(void) {
     test_trains_that_read_too_high_are_blocked();
     test_a_believed_prior_is_corrected_only_when_wrong();
     test_no_train_is_no_change();
+    test_a_round_reads_no_more_than_a_fresh_train();
+    test_a_trains_own_units_are_not_the_queue_guards();
+    test_guard_trips_while_the_train_settles_do_not_count();
+    test_a_collapsed_rate_is_lifted_by_the_next_train();
+    test_the_floor_holds_only_a_train_the_link_confirmed();
+    test_blocked_trains_hold_nothing_back();
     test_reader_span_of_a_complete_train();
     test_reader_gives_none_for_a_bad_train();
     test_reader_span_is_stale_after_a_second_and_saturates();
