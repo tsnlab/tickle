@@ -1085,3 +1085,14 @@ The tc agent's 20-run smoke (two Pis, netem, `TT_UDP_OFFLOAD=0`; `ab/wifi-adapti
 6. **K against the queue**: the S profiles' netem limit is 40 packets, not 100. **Fix:** K's least is 16 datagrams (24 KB), still 10 ms of the link up to 40.
 
 `tests/test_train.c` has a test for each (25 tests). Not yet run on the Pis: the tc agent's smoke is the gate before any full run.
+
+### 28.7 The second smoke (2026-11-29, cfca6eeb): 17 of 20; what still failed, and the fix
+
+The tc agent's rerun (`ab/wifi-adaptive-s1` 730ab59c, `wifitc/results/TRAIN_SMOKE2_GATE_FAIL.md`): AUTO 15/15 in all 10 runs, the overshoot gone (M1 ends at 29.0 Mbit/s, N2 at 198.7, 0-2 queue trips), and the N2 floor cost no repairs (1,133 and 1,093 retransmissions against 1,153 for 448b685f). Forced MTU at 1 MiB still collapsed on S1 (6/15), the rate step (10/15) and P7 (9/15), with train_block at 12-16 and train_rejected 0; the 448b685f forced-MTU control held all three. From its traces:
+
+1. **The trains were blocked for a queue that was not theirs.** The trips after settling came from the estimator's own queue on a link that had delivered what the train said; they were counted as a train that read too high, and the block then stopped the next train from lifting the rate. **Fix:** guard trips count against a train only if the link never delivered at least half of its estimate after it settled (`train_confirmed`). A burst-forming link's reading (900 Mbit/s read, 30 delivered) is still caught.
+2. **The floor could not hold a collapse** because it needed a round delivering half the estimate, which a collapsed rate cannot. **Fix:** its base is the most any round delivered after the train settled (`train_delivered_bps`, at most the estimate), kept through a collapse, lowered by a train that reads less, cleared by a block: 25% of that.
+3. **The first sample overran S1**: the train and a paced round at the 8 Mbit/s start rate, 42 units in flight 61 ms in, into a 40-packet queue. **Fix:** the link's first train is answered before the rest of its sample goes (at most 200 ms, once a link: `train_waited`).
+4. **The paced units after the train queue behind its drain too.** **Fix:** the queue guard ignores the round trips of the train's units and as many after them (2 K units).
+
+Not changed: a stale round trip keeping the queue guard's verdict (the agent's point c); the drain ends after `AP_DRAIN_MAX_ROUNDS` as in 448b685f, which held these cells. `tests/test_train.c`: 27 tests (two new, the floor and the first-sample wait updated).

@@ -1376,6 +1376,8 @@ struct tt_RateControl {
     bool adaptive;
     uint32_t train_round; // one per large sample sent with a train: the readers' trains of one sample share it
     uint16_t train_skip;  // samples still to go without a train (the last ones went unanswered)
+    bool train_waited; // the link's first train has been waited for (once: a link whose trains are never read pays it
+                       // once)
 };
 
 #if tt_LARGE_SAMPLES
@@ -3112,6 +3114,8 @@ struct tt_LargeCursor {
     uint8_t train_left;
     uint8_t train_k;
     uint8_t train_for; // the destination (index + 1) a train was decided for, in this sample: 0 = none yet
+    uint64_t
+        train_wait_ns; // the link's first train: the rest of the sample waits for its answer until then (0: no wait)
 #if tt_HYBRID_TRANSPORT
     uint8_t run_n[tt_LARGE_DESTINATIONS];      // units per datagram to each destination, fixed for the sample (1: MTU)
     uint16_t run_until[tt_LARGE_DESTINATIONS]; // units [0, run_until) go in runs; a re-probe sends only its first
