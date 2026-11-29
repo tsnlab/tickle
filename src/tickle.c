@@ -13041,6 +13041,7 @@ static void large_cursor_destinations(struct tt_Context* node, struct tt_Publish
         cursor->next_index = 0;
         cursor->train_for = 0;
         cursor->train_left = 0;
+        cursor->train_wait_ns = 0;
         return;
     }
     bool unicast = count <= tt_UNICAST_PEER_THRESHOLD;
@@ -13071,6 +13072,7 @@ static void large_cursor_destinations(struct tt_Context* node, struct tt_Publish
     cursor->next_index = 0;
     cursor->train_for = 0;
     cursor->train_left = 0;
+    cursor->train_wait_ns = 0;
 }
 
 // One batch of fragments to one destination: through its same-host segment when it has one attached (which never
@@ -13181,6 +13183,25 @@ static void rate_solicit_timer(struct tt_Context* node, uint64_t time, void* par
 static uint32_t large_end_of(const struct tt_LargeRecord* record, uint32_t last) {
     return large_offset(last) + large_length(last, record->cdr_len);
 }
+// The link's first train is answered before the rest of its sample goes: at the start rate the rest would go on into a
+// link not yet known (the rig's second smoke, S1: 42 units in flight 61 ms in, into a 40-packet queue). At most this
+// long, once a link; the wait is checked every TRAIN_POLL_NS.
+#define TRAIN_WAIT_NS (200ULL * tt_MILLISECOND)
+#define TRAIN_POLL_NS (2ULL * tt_MILLISECOND)
+
+// Whether the rest of the sample still waits for the link's first train to be answered (cursor->train_wait_ns); if so
+// the cursor's pace_at_ns says when to look again.
+static bool train_waiting(struct tt_Context* node, struct tt_LargeCursor* cursor) {
+    const struct tt_RateControl* rate = &node->rate[pace_link(node, cursor->dests[cursor->next_dest].ip)];
+    uint64_t now = tt_get_ns();
+    if (rate->ap.train_est_bps != 0 || now >= cursor->train_wait_ns) {
+        cursor->train_wait_ns = 0; // answered, or no answer in time: on at the rate the estimator has
+        return false;
+    }
+    cursor->pace_at_ns = now + TRAIN_POLL_NS < cursor->train_wait_ns ? now + TRAIN_POLL_NS : cursor->train_wait_ns;
+    return true;
+}
+
 // The send cursor's datagrams to its destination that its link's pacing lets go now (pace_units()), at most `want`
 // of `len` bytes each - all of them on a context with no paced link. 0 stops the send with the cursor's pace_at_ns set
 // (large_pump() then waits in the scheduler, large_wait_for_pace()): what the publish has not encoded yet is encoded
@@ -13193,6 +13214,13 @@ static uint32_t large_paced_count(struct tt_Context* node, struct tt_Publisher* 
     struct tt_LargeCursor* cursor = &pub->large_cursor;
     if (__builtin_expect(cursor->train_left != 0, 0)) {
         return want < cursor->train_left ? want : cursor->train_left; // a train goes out unpaced; its bytes are charged
+    }
+    if (__builtin_expect(cursor->train_wait_ns != 0, 0) && train_waiting(node, cursor)) {
+        if (!large_encode_through(pub, record, record->cdr_len)) {
+            cursor->pace_at_ns = 0;
+            *failed = true;
+        }
+        return 0; // the link's first train has not been answered yet
     }
     const struct tt_RateControl* adaptive = &node->rate[pace_link(node, cursor->dests[cursor->next_dest].ip)];
     if (__builtin_expect(adaptive->adaptive, 0) &&
@@ -13452,7 +13480,11 @@ static void train_sent(struct tt_Context* node, struct tt_Publisher* pub, const 
         return;
     }
     uint32_t last = record->seq_no + cursor->train_k - 1U;
-    const struct tt_RateControl* rate = &node->rate[pace_link(node, dest->ip)];
+    struct tt_RateControl* rate = &node->rate[pace_link(node, dest->ip)];
+    if (rate->ap.train_est_bps == 0 && !rate->train_waited) {
+        rate->train_waited = true;
+        cursor->train_wait_ns = tt_get_ns() + TRAIN_WAIT_NS; // the link is not known: its answer first
+    }
     uint16_t wire = (uint16_t)pace_wire_bytes(&node->pacers[pace_link(node, dest->ip)], cursor->train_len);
     for (int i = 0; i < tt_MAX_ACK_ENTRIES; i++) {
         struct tt_PeerAck* ack = &pub->peer_acks[i];

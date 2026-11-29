@@ -286,9 +286,48 @@ static void test_the_floor_holds_only_a_train_the_link_confirmed(void) {
     ap.delivered = ap.round_delivered + 250000U;
     ap_end_round(&ap, start + (100U * MS_NS));
     EXPECT_TRUE(ap.train_confirmed);
-    EXPECT_EQ_U64(7500000ULL, ap_clamp_rate(&ap, 100000U)); // a quarter of 30
+    EXPECT_EQ_U64(5000000ULL, ap_clamp_rate(&ap, 100000U)); // a quarter of what it delivered (20), not of 30
     ap.round_end_ns = ap.train_fresh_until_ns;              // the train is no longer fresh
     EXPECT_EQ_U64(100000U, ap_clamp_rate(&ap, 100000U));
+}
+
+static void test_trips_on_a_link_that_delivered_the_train_do_not_block(void) {
+    // The rig's second smoke (S1): the estimator's own queue tripped the guards after trains that read the link right,
+    // and blocked them; the rate then could not come back.
+    struct ap_pacer ap;
+    new_pacer(&ap);
+    uint64_t now = T_APPLY;
+    for (uint32_t round = 1; round <= 4; round++) {
+        EXPECT_TRUE(ap_train_sample(&ap, now, round, 4U * MBIT, 1U * MS_NS));
+        ap_round_begin(&ap, now + tt_SECOND);
+        ap.round_sent = 50000U;
+        ap.delivered = ap.round_delivered + 50000U; // 4 Mbit/s for 100 ms: what the train said
+        ap_end_round(&ap, now + tt_SECOND + (100U * MS_NS));
+        ap.train_late_trips += 5;
+        now += 4U * tt_SECOND;
+    }
+    EXPECT_TRUE(ap.train_confirmed);
+    EXPECT_EQ_U32(0, ap.train_block);
+}
+
+static void test_the_floor_follows_a_lower_train_not_a_collapse(void) {
+    struct ap_pacer ap;
+    new_pacer(&ap);
+    EXPECT_TRUE(ap_train_sample(&ap, T_APPLY, 1, 30U * MBIT, 1U * MS_NS));
+    ap_round_begin(&ap, T_APPLY + tt_SECOND);
+    ap.round_sent = 350000U;
+    ap.delivered = ap.round_delivered + 350000U; // 28 Mbit/s
+    ap_end_round(&ap, T_APPLY + tt_SECOND + (100U * MS_NS));
+    EXPECT_EQ_U64(7000000ULL, ap_clamp_rate(&ap, 100000U));
+    // The guards cut and rounds deliver 0.5 Mbit/s: the floor stays what the link delivered.
+    ap_round_begin(&ap, T_APPLY + (2U * tt_SECOND));
+    ap.round_sent = 6250U;
+    ap.delivered = ap.round_delivered + 6250U;
+    ap_end_round(&ap, T_APPLY + (2U * tt_SECOND) + (100U * MS_NS));
+    EXPECT_EQ_U64(7000000ULL, ap_clamp_rate(&ap, 100000U));
+    // A train that reads 4 Mbit/s lowers it: the link fell.
+    EXPECT_TRUE(ap_train_sample(&ap, T_APPLY + (4U * tt_SECOND), 2, 4U * MBIT, 1U * MS_NS));
+    EXPECT_EQ_U64(1000000ULL, ap_clamp_rate(&ap, 100000U));
 }
 
 static void test_blocked_trains_hold_nothing_back(void) {
@@ -588,7 +627,9 @@ static void test_the_first_datagrams_go_back_to_back_then_a_train_heartbeat(void
         after++;
     }
     EXPECT_TRUE(after < sent_n);
-    EXPECT_TRUE(sent_log[after].at_ns >= sent_log[0].at_ns + (10U * MS_NS));
+    // The link's first train: the rest waits for its answer, here none (no reader), for TRAIN_WAIT_NS.
+    EXPECT_TRUE(sent_log[after].at_ns >= sent_log[0].at_ns + TRAIN_WAIT_NS - TRAIN_POLL_NS);
+    EXPECT_TRUE(node.rate[0].train_waited);
     // The reader's train is outstanding, with its length and the datagram's wire size.
     struct tt_PeerAck* ack = find_peer_ack(&pub, PEER_ID, PEER_ENTITY);
     EXPECT_TRUE(ack != NULL && ack->train_open);
@@ -698,6 +739,8 @@ int main(void) {
     test_a_collapsed_rate_is_lifted_by_the_next_train();
     test_the_floor_holds_only_a_train_the_link_confirmed();
     test_blocked_trains_hold_nothing_back();
+    test_trips_on_a_link_that_delivered_the_train_do_not_block();
+    test_the_floor_follows_a_lower_train_not_a_collapse();
     test_reader_span_of_a_complete_train();
     test_reader_gives_none_for_a_bad_train();
     test_reader_span_is_stale_after_a_second_and_saturates();
