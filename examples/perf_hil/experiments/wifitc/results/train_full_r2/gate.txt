@@ -1,0 +1,22 @@
+M1  rl128k tickle-ad       delivered 15/15 train_samples 13 applied 13 rejected 0 block 0 est 30.5 Mbit/s btlbw 30.5 rate 30.5 ok
+M1  rl128k tickle-ad-fmtu  delivered 15/15 train_samples 12 applied 12 rejected 0 block 0 est 30.5 Mbit/s btlbw 30.5 rate 30.5 ok
+M1  rl1m   tickle-ad       delivered 15/15 train_samples 13 applied 13 rejected 0 block 0 est 30.5 Mbit/s btlbw 30.5 rate 30.5 ok
+M1  rl1m   tickle-ad-fmtu  delivered 15/15 train_samples 13 applied 13 rejected 0 block 0 est 30.5 Mbit/s btlbw 30.5 rate 30.5 ok
+N2  rl128k tickle-ad       delivered 15/15 train_samples 13 applied 13 rejected 0 block 0 est 203.5 Mbit/s btlbw 203.5 rate 203.5 ok
+N2  rl128k tickle-ad-fmtu  delivered 15/15 train_samples 14 applied 14 rejected 0 block 0 est 204.9 Mbit/s btlbw 204.9 rate 204.9 ok
+N2  rl1m   tickle-ad       delivered 15/15 train_samples 12 applied 12 rejected 0 block 0 est 209.2 Mbit/s btlbw 209.2 rate 209.2 ok
+N2  rl1m   tickle-ad-fmtu  delivered 15/15 train_samples 13 applied 13 rejected 0 block 0 est 204.9 Mbit/s btlbw 204.9 rate 204.9 ok
+P7  rl128k tickle-ad       delivered 15/15 train_samples 11 applied 11 rejected 0 block 0 est 18.3 Mbit/s btlbw 18.3 rate 18.3 ok
+P7  rl128k tickle-ad-fmtu  delivered 15/15 train_samples 13 applied 13 rejected 0 block 0 est 25.4 Mbit/s btlbw 25.4 rate 25.4 ok
+P7  rl1m   tickle-ad       delivered 15/15 train_samples 13 applied 13 rejected 0 block 0 est 25.4 Mbit/s btlbw 25.4 rate 25.4 ok
+P7  rl1m   tickle-ad-fmtu  delivered 15/15 train_samples 12 applied 12 rejected 0 block 0 est 18.3 Mbit/s btlbw 18.3 rate 18.3 ok
+RS  rl128k tickle-ad       delivered 15/15 train_samples 11 applied 11 rejected 0 block 0 est 30.5 Mbit/s btlbw 30.5 rate 30.5 ok
+RS  rl128k tickle-ad-fmtu  delivered 15/15 train_samples 10 applied 10 rejected 0 block 0 est 30.5 Mbit/s btlbw 15.5 rate 15.5 ok
+RS  rl1m   tickle-ad       delivered 15/15 train_samples 13 applied 13 rejected 0 block 0 est 30.5 Mbit/s btlbw 23.7 rate 23.7 ok
+RS  rl1m   tickle-ad-fmtu  delivered 15/15 train_samples 11 applied 11 rejected 0 block 0 est 30.5 Mbit/s btlbw 30.5 rate 30.5 ok
+S1  rl128k tickle-ad       delivered 15/15 train_samples 13 applied 13 rejected 0 block 0 est 4.1 Mbit/s btlbw 4.1 rate 4.1 ok
+S1  rl128k tickle-ad-fmtu  delivered 15/15 train_samples 15 applied 15 rejected 0 block 0 est 4.1 Mbit/s btlbw 4.1 rate 4.1 ok
+S1  rl1m   tickle-ad       delivered 15/15 train_samples 3 applied 3 rejected 0 block 0 est 4.1 Mbit/s btlbw 4.0 rate 3.0 ok
+S1  rl1m   tickle-ad-fmtu  delivered 15/15 train_samples 9 applied 9 rejected 0 block 0 est 4.1 Mbit/s btlbw 3.8 rate 3.8 ok
+runs 20 fail 0
+GATE PASS
