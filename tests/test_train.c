@@ -80,8 +80,8 @@ static void test_first_sample_sets_the_rate(void) {
     EXPECT_TRUE(sample(&ap, 1, 30U * MBIT));
     EXPECT_TRUE(ap.state == AP_CRUISE);
     EXPECT_EQ_U64(30U * MBIT, ap.train_est_bps);
-    EXPECT_EQ_U64(28500000ULL, ap.rate_bps); // 95 %
-    EXPECT_EQ_U64(28500000ULL, ap_btlbw_bps(&ap));
+    EXPECT_EQ_U64(30000000ULL, ap.rate_bps); // 100 % of the capacity
+    EXPECT_EQ_U64(30000000ULL, ap_btlbw_bps(&ap));
     EXPECT_TRUE(ap.train_fresh_until_ns > 10U * tt_SECOND); // probes wait
 }
 
@@ -91,7 +91,7 @@ static void test_a_drop_is_taken_at_once_and_a_rise_is_bounded(void) {
     EXPECT_TRUE(sample(&ap, 1, 30U * MBIT));
     EXPECT_TRUE(sample(&ap, 2, 4U * MBIT)); // one train says the link fell: believed at once
     EXPECT_EQ_U64(4U * MBIT, ap.train_est_bps);
-    EXPECT_EQ_U64(3800000ULL, ap.rate_bps);
+    EXPECT_EQ_U64(4000000ULL, ap.rate_bps);
     EXPECT_TRUE(sample(&ap, 3, 4U * MBIT));
     // A real step up: 4 -> 30. Median of (4, 4, 30) is 4: one train raises it by 1.5x only; the next agrees, and it is
     // taken.
@@ -99,7 +99,7 @@ static void test_a_drop_is_taken_at_once_and_a_rise_is_bounded(void) {
     EXPECT_EQ_U64(6U * MBIT, ap.train_est_bps);
     EXPECT_TRUE(sample(&ap, 5, 30U * MBIT));
     EXPECT_EQ_U64(30U * MBIT, ap.train_est_bps);
-    EXPECT_EQ_U64(28500000ULL, ap.rate_bps);
+    EXPECT_EQ_U64(30000000ULL, ap.rate_bps);
 }
 
 static void test_a_one_train_dip_recovers_at_the_next(void) {
@@ -169,7 +169,7 @@ static void test_trains_that_read_too_high_are_blocked(void) {
     EXPECT_EQ_U64(28U * MBIT, ap_btlbw_bps(&ap)); // the train's 900 does not raise it
     // But a train that reads lower than that is still believed.
     EXPECT_TRUE(sample(&ap, 5, 10U * MBIT));
-    EXPECT_EQ_U64(9500000ULL, ap_btlbw_bps(&ap));
+    EXPECT_EQ_U64(10000000ULL, ap_btlbw_bps(&ap));
     // And the block ends: AP_TRAIN_BLOCK_SAMPLES rounds on, a train rises again (by the bounded step).
     for (uint32_t round = 6; round < 6U + AP_TRAIN_BLOCK_SAMPLES; round++) {
         EXPECT_TRUE(sample(&ap, round, 10U * MBIT));
@@ -211,8 +211,8 @@ static void test_a_round_reads_no_more_than_a_fresh_train(void) {
     ap.round_sent = 1000000U;
     ap.delivered = ap.round_delivered + 1000000U; // 1 MB in 50 ms: 160 Mbit/s, capped at 1.5 x the rate
     ap_end_round(&ap, T_APPLY + (50U * MS_NS));
-    EXPECT_TRUE(ap_btlbw_bps(&ap) <= 28500000ULL);
-    EXPECT_TRUE(ap.rate_bps <= 28500000ULL);
+    EXPECT_TRUE(ap_btlbw_bps(&ap) <= 30000000ULL);
+    EXPECT_TRUE(ap.rate_bps <= 30000000ULL);
 }
 
 static void test_a_trains_own_units_are_not_the_queue_guards(void) {
@@ -267,8 +267,8 @@ static void test_a_collapsed_rate_is_lifted_by_the_next_train(void) {
     ap_filter_reset(&ap.bw, 500000U, ap.rounds);
     ap.rate_bps = 500000U;
     EXPECT_TRUE(sample(&ap, 2, 30U * MBIT));
-    EXPECT_EQ_U64(28500000ULL, ap_btlbw_bps(&ap));
-    EXPECT_EQ_U64(28500000ULL, ap.rate_bps);
+    EXPECT_EQ_U64(30000000ULL, ap_btlbw_bps(&ap));
+    EXPECT_EQ_U64(30000000ULL, ap.rate_bps);
     // And the bound against implausible rises is the most the recent trains said, not a collapsed estimate.
     ap.train_est_bps = 500000U;
     EXPECT_TRUE(sample(&ap, 3, 30U * MBIT));
@@ -660,7 +660,7 @@ static void test_an_answer_sets_the_rate_and_zero_or_a_stray_one_does_not(void) 
     rate_acknack(&node, PEER_IP, PEER_ID, ack, 20, 20, span_for(ack, 30U * MBIT));
     EXPECT_TRUE(!ack->train_open);
     EXPECT_TRUE(within_pct(node.rate[0].ap.train_est_bps, 30U * MBIT, 2));
-    EXPECT_TRUE(within_pct(node.rate[0].ap.rate_bps, 28500000ULL, 2));
+    EXPECT_TRUE(within_pct(node.rate[0].ap.rate_bps, 30000000ULL, 2));
     EXPECT_TRUE(node.rate[0].ap.state == AP_CRUISE);
     EXPECT_EQ_U64(node.rate[0].ap.rate_bps, node.rate[0].applied_bps); // the bucket has it
     // No train is outstanding now: a reserved field that is not zero is not read (a hand-built ACKNACK leaves it so).

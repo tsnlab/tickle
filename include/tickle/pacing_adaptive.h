@@ -116,10 +116,12 @@
 #define AP_TRAIN_MIN_SPAN_NS \
     16000ULL // below this - two 8 us units - the clock cannot resolve the span (probe: +-1-2 us)
 #define AP_TRAIN_MAX_SPAN_NS 2000000000ULL // a train that took longer than this was not one
-#define AP_TRAIN_LINE_PCT 125U     // a sample above 1.25 x the cap (the 1 Gbit/s default's) is not a measurement
-#define AP_TRAIN_MAX_JUMP_X 16U    // nor one above 16 x the last estimate (a 4 -> 30 Mbit/s rise is 7.5 x)
-#define AP_TRAIN_RISE_PCT 150U     // a rise of more than this over the last estimate needs a second train to agree
-#define AP_TRAIN_RATE_PCT 95U      // the rate is this share of the capacity
+#define AP_TRAIN_LINE_PCT 125U  // a sample above 1.25 x the cap (the 1 Gbit/s default's) is not a measurement
+#define AP_TRAIN_MAX_JUMP_X 16U // nor one above 16 x the last estimate (a 4 -> 30 Mbit/s rise is 7.5 x)
+#define AP_TRAIN_RISE_PCT 150U  // a rise of more than this over the last estimate needs a second train to agree
+#define AP_TRAIN_RATE_PCT \
+    100U                           // the rate is this share of the capacity: the train measured what the link carries
+                                   // (95 left S1 1 MiB 6% slower than 448b685f, which converged on the link rate)
 #define AP_TRAIN_BAD_TRIPS 2U      // guard trips (queue + drop) in the sample after a train: the train read too high
 #define AP_TRAIN_BAD_SAMPLES 2U    // that many such samples in a row block rises ...
 #define AP_TRAIN_BLOCK_SAMPLES 16U // ... for this many samples
