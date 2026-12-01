@@ -202,8 +202,9 @@ static uint32_t captured_reserved(void) {
 
 #if defined(tt_HEARTBEAT_FLAG_TRAIN) && tt_LARGE_SAMPLES
 // R-train: a build with the packet train answers a TRAIN HEARTBEAT, after `stamped` fragments of its train arrived 50
-// us apart, with their span in the ACKNACK's reserved field (8 us units); 0 for a train that did not arrive whole.
-static void scenario_train(const char* name, uint32_t stamped, uint8_t flags) {
+// us apart, with their span in the ACKNACK's reserved field (8 us units); 0 for a train that did not arrive whole. The
+// HEARTBEAT names `last` (seq_no; fragment i has seq_no 100 + i).
+static void scenario_train(const char* name, uint32_t stamped, uint8_t flags, uint32_t last) {
     test_mock_reset();
     test_mock_now = 100ULL * 1000000000ULL;
     struct tt_Context node;
@@ -237,7 +238,7 @@ static void scenario_train(const char* name, uint32_t stamped, uint8_t flags) {
     }
     test_mock_send_hook = capture;
     capture_reset();
-    tail = write_heartbeat(&node, 1, 119, flags);
+    tail = write_heartbeat(&node, 1, last, flags);
     (void)process_heartbeat(&node, &header, node.rx_buffer, 0, tail, SENDER_IP, SENDER_PORT);
     test_mock_send_hook = NULL;
     printf("%-14s sends=%d reserved=%u\n", name, captured_count, captured_reserved());
@@ -306,13 +307,22 @@ int main(void) {
     scenario_r("R-plain", false, 0);
     printf("%-14s reserved=%u\n", "R-plain-res", captured_reserved());
 #if defined(tt_HEARTBEAT_FLAG_TRAIN) && tt_LARGE_SAMPLES
-    scenario_train("R-train-span", 20, TRAIN_BIT);  // 19 x 50 us = 950 us = 119 units
-    scenario_train("R-train-short", 12, TRAIN_BIT); // the train did not arrive whole: no measurement
-    scenario_train("R-train-ordinary", 20, 0);      // the same stamps, an ordinary HEARTBEAT: the ACKNACK carries 0
+    scenario_train("R-train-span", 20, TRAIN_BIT, 119);  // 19 x 50 us = 950 us = 119 units
+    scenario_train("R-train-short", 12, TRAIN_BIT, 119); // the train did not arrive whole: no measurement
+    scenario_train("R-train-ordinary", 20, 0, 119); // the same stamps, an ordinary HEARTBEAT: the ACKNACK carries 0
+    // A re-train of 20 from fragment 256 (2.3.0's fixed convention): a build that has it answers with its span, one
+    // without it (the train's first release) with 0 - the writer counts that as a re-train miss, apart.
+    scenario_train("R-retrain", 300, TRAIN_BIT, 100U + 256U + 19U);
+#ifdef tt_TRAIN_RETRAIN_EVERY
+    printf("%-14s yes\n", "R-retrain-conv");
+#else
+    printf("%-14s no\n", "R-retrain-conv");
+#endif
 #else
     printf("%-14s n/a\n", "R-train-span");
     printf("%-14s n/a\n", "R-train-short");
     printf("%-14s n/a\n", "R-train-ordinary");
+    printf("%-14s n/a\n", "R-retrain");
 #endif
     return 0;
 }

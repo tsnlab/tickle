@@ -4041,6 +4041,10 @@ static void rate_train_answer(struct tt_Context* node, struct tt_RateControl* ra
     UNUSED(node);
     ack->train_open = false;
     ack->train_misses = 0;
+    if (ack->train_retrain) {
+        rate->retrain_misses = 0; // the reader stamps re-trains
+        ack->train_retrain = false;
+    }
     uint64_t span_ns = (uint64_t)span_units * TRAIN_UNIT_US * tt_MICROSECOND;
     uint64_t bytes = (uint64_t)(ack->train_k - 1U) * ack->train_wire;
     uint64_t bps = (bytes * LINK_BITS_PER_BYTE * tt_SECOND) / span_ns;
@@ -6655,6 +6659,7 @@ static struct tt_PeerAck* claim_peer_ack(struct tt_Publisher* pub, uint8_t node_
             pub->peer_acks[i].repair_seen_ack = 0;
             pub->peer_acks[i].train_open = false; // no packet train sent to it
             pub->peer_acks[i].train_misses = 0;
+            pub->peer_acks[i].train_retrain = false;
             pub->peer_acks[i].train_k = 0;              // nor its first ACKNACK a train's answer
             pub->peer_acks[i].rate_units_valid = false; // its first ACKNACK is the rate estimate's baseline
 #endif
@@ -13084,6 +13089,10 @@ static void large_cursor_destinations(struct tt_Context* node, struct tt_Publish
     cursor->next_index = 0;
     cursor->train_for = 0;
     cursor->train_left = 0;
+    cursor->train_k = 0;
+    cursor->train_start = 0;
+    cursor->retrain_at = 0;
+    cursor->burst_left = 0;
     cursor->train_wait_ns = 0;
 }
 
@@ -13233,6 +13242,9 @@ static uint32_t large_paced_count(struct tt_Context* node, struct tt_Publisher* 
             *failed = true;
         }
         return 0; // the link's first train has not been answered yet
+    }
+    if (__builtin_expect(cursor->burst_left != 0, 0)) {
+        return want < cursor->burst_left ? want : cursor->burst_left; // the burst after a train: unpaced, not charged
     }
     const struct tt_RateControl* adaptive = &node->rate[pace_link(node, cursor->dests[cursor->next_dest].ip)];
     if (__builtin_expect(adaptive->adaptive, 0) &&
@@ -13394,6 +13406,7 @@ static bool large_send_runs(struct tt_Context* node, struct tt_Publisher* pub, s
 #define TRAIN_TARGET_NS (10ULL * tt_MILLISECOND) // a train of about this long on the link
 #define TRAIN_MISS_LIMIT 3U
 #define TRAIN_SKIP_SAMPLES 16U
+#define TRAIN_RETRAIN_MISS_LIMIT 2U
 
 static void encode_heartbeat_range(struct tt_Context* node, struct tt_Publisher* pub, uint32_t first_seq_no,
                                    uint32_t last_seq_no, bool is_flush, const struct tt_Peer* peers, uint8_t peer_count,
@@ -13420,7 +13433,76 @@ static void train_note_len(struct tt_LargeCursor* cursor, uint32_t index, const 
 
 // A batch of the head is cut at the train's end (the datagram after it is the first to be paced).
 static uint32_t train_cut(const struct tt_LargeCursor* cursor, uint32_t batch_count) {
-    return cursor->train_left != 0 && batch_count > cursor->train_left ? cursor->train_left : batch_count;
+    if (cursor->train_left != 0) {
+        return batch_count > cursor->train_left ? cursor->train_left : batch_count;
+    }
+    return cursor->burst_left != 0 && batch_count > cursor->burst_left ? cursor->burst_left : batch_count;
+}
+
+// What the sample just sent showed (adaptive_pacing/DESIGN.md 29): the paced part's loss, whether a guard tripped, and
+// the burst budget's next value. Read when the next sample begins: its repairs have come in by then (a sample every
+// few seconds; a later repair of it is not counted).
+static void rate_sample_close(struct tt_RateControl* rate) {
+    if (!rate->cur_valid) {
+        return;
+    }
+    rate->cur_valid = false;
+    uint32_t paced = rate->cur_count > rate->cur_burst ? (uint32_t)(rate->cur_count - rate->cur_burst) : 0U;
+    rate->loss_ppm = ap_loss_ewma(rate->loss_ppm, rate->paced_lost, paced);
+    rate->tripped = rate->ap.train_late_trips != rate->trips0;
+    rate->burst_budget =
+        ap_burst_next(rate->burst_budget, rate->cur_k, rate->head_lost, rate->cur_burst, rate->loss_ppm);
+}
+
+// A datagram of `record` was resent to `target` on a reader's request: counted against the head or the paced part of
+// the sample being counted on its link.
+static void rate_note_resent(struct tt_Context* node, const struct tt_Peer* target, const struct tt_LargeRecord* record,
+                             uint32_t index) {
+    struct tt_RateControl* rate = &node->rate[pace_link(node, target->ip)];
+    if (!rate->adaptive || !rate->cur_valid || record->seq_no != rate->cur_seq) {
+        return;
+    }
+    if (index < rate->cur_burst) {
+        rate->head_lost++;
+    } else {
+        rate->paced_lost++;
+    }
+}
+
+// A train left open to the reader of `ack` when its next one is decided: unanswered. A re-train's miss is counted on
+// its own (an older reader stamps only a sample's first fragments and answers none): two in a row stop re-trains for
+// TRAIN_SKIP_SAMPLES samples, and the trains at a sample's head go on.
+static void train_note_unanswered(struct tt_RateControl* rate, struct tt_PeerAck* ack) {
+    ack->train_open = false;
+    if (ack->train_retrain) {
+        ack->train_retrain = false;
+        rate->retrain_misses++;
+        if (rate->retrain_misses >= TRAIN_RETRAIN_MISS_LIMIT) {
+            rate->retrain_misses = 0;
+            rate->retrain_skip = TRAIN_SKIP_SAMPLES;
+        }
+        return;
+    }
+    ack->train_misses = (uint8_t)(ack->train_misses + 1U);
+}
+
+// The sample's head to the current destination (its first, the counted one): its share, burst and bookkeeping.
+static uint32_t train_head(struct tt_RateControl* rate, const struct tt_LargeRecord* record, uint32_t k) {
+    rate->ap.train_pct = ap_loss_share_pct(rate->loss_ppm, rate->tripped);
+    uint32_t burst = rate->burst_budget > k ? rate->burst_budget : k;
+    burst = burst < record->count ? burst : (uint32_t)record->count;
+    rate->cur_valid = true;
+    rate->cur_seq = record->seq_no;
+    rate->cur_count = record->count;
+    rate->cur_burst = (uint16_t)burst;
+    rate->cur_k = (uint16_t)k;
+    rate->head_lost = 0;
+    rate->paced_lost = 0;
+    rate->trips0 = rate->ap.train_late_trips;
+    if (rate->retrain_skip != 0) {
+        rate->retrain_skip--;
+    }
+    return burst;
 }
 
 // Decides whether the sample's send to the current destination begins with a train, and sets the cursor.
@@ -13428,10 +13510,17 @@ static void train_begin(struct tt_Context* node, struct tt_Publisher* pub, const
                         const struct tt_Peer* dest) {
     struct tt_LargeCursor* cursor = &pub->large_cursor;
     cursor->train_left = 0;
+    cursor->train_k = 0;
+    cursor->train_start = 0;
+    cursor->retrain_at = 0;
+    cursor->burst_left = 0;
     struct tt_RateControl* rate = &node->rate[pace_link(node, dest->ip)];
     if (!rate->adaptive || !pub->reliable || dest->context_id == tt_CONTEXT_ID_INVALID ||
         !pace_dest_is_udp(node, dest)) {
         return;
+    }
+    if (cursor->next_dest == 0) {
+        rate_sample_close(rate);
     }
 #if tt_HYBRID_TRANSPORT
     if (cursor->alone[cursor->next_dest]) {
@@ -13455,8 +13544,7 @@ static void train_begin(struct tt_Context* node, struct tt_Publisher* pub, const
         }
         readers = true;
         if (ack->train_open) { // the last one was not answered with a span
-            ack->train_open = false;
-            ack->train_misses = (uint8_t)(ack->train_misses + 1U);
+            train_note_unanswered(rate, ack);
         }
         misses = ack->train_misses > misses ? ack->train_misses : misses;
     }
@@ -13470,12 +13558,49 @@ static void train_begin(struct tt_Context* node, struct tt_Publisher* pub, const
         }
         return;
     }
+    uint32_t burst = k;
     if (cursor->next_dest == 0) {
         rate->train_round++;
+        burst = train_head(rate, record, k);
     }
     cursor->train_left = (uint8_t)k;
     cursor->train_k = (uint8_t)k;
-    ap_note_train_units(&rate->ap, k);
+    cursor->burst_left = (uint16_t)(burst - k);
+    ap_note_train_units(&rate->ap, burst);
+}
+
+// A re-train (DESIGN.md 29): at fragment j x tt_TRAIN_RETRAIN_EVERY of a sample whose head had a train, with room for
+// twice the train after it, while no train to the destination's readers is open, the next K datagrams go as a train
+// again (unpaced, charged), closed by its own TRAIN HEARTBEAT: the link is measured again within a long sample.
+static void train_retrain(struct tt_Context* node, struct tt_Publisher* pub, const struct tt_LargeRecord* record) {
+    struct tt_LargeCursor* cursor = &pub->large_cursor;
+    if (__builtin_expect(!node->pacing, 1)) {
+        return;
+    }
+    uint32_t index = cursor->next_index;
+    if (cursor->train_k == 0 || cursor->train_left != 0 || cursor->burst_left != 0 || index < tt_TRAIN_RETRAIN_EVERY ||
+        index % tt_TRAIN_RETRAIN_EVERY != 0U || index == cursor->retrain_at ||
+        index + (2U * cursor->train_k) > record->count) {
+        return;
+    }
+    cursor->retrain_at = (uint16_t)index;
+    const struct tt_Peer* dest = &cursor->dests[cursor->next_dest];
+    struct tt_RateControl* rate = &node->rate[pace_link(node, dest->ip)];
+    if (rate->retrain_skip != 0) {
+        return;
+    }
+    for (int i = 0; i < tt_MAX_ACK_ENTRIES; i++) {
+        const struct tt_PeerAck* ack = &pub->peer_acks[i];
+        if (ack->context_id == dest->context_id && ack->reliable_reader && ack->train_open) {
+            return; // the last train is not answered yet
+        }
+    }
+    if (cursor->next_dest == 0) {
+        rate->train_round++;
+    }
+    cursor->train_left = cursor->train_k;
+    cursor->train_start = (uint16_t)index;
+    ap_note_train_units(&rate->ap, cursor->train_k);
 }
 
 // `sent` more datagrams of the train went. When the last has, the TRAIN HEARTBEAT closes it, and every reliable reader
@@ -13491,7 +13616,7 @@ static void train_sent(struct tt_Context* node, struct tt_Publisher* pub, const 
     if (cursor->train_left != 0 || cursor->train_len == 0 || !publisher_oldest_seq_no(pub, &first)) {
         return;
     }
-    uint32_t last = record->seq_no + cursor->train_k - 1U;
+    uint32_t last = record->seq_no + cursor->train_start + cursor->train_k - 1U;
     struct tt_RateControl* rate = &node->rate[pace_link(node, dest->ip)];
     if (rate->ap.train_est_bps == 0 && !rate->train_waited) {
         rate->train_waited = true;
@@ -13502,6 +13627,7 @@ static void train_sent(struct tt_Context* node, struct tt_Publisher* pub, const 
         struct tt_PeerAck* ack = &pub->peer_acks[i];
         if (ack->context_id == dest->context_id && ack->reliable_reader) {
             ack->train_open = true;
+            ack->train_retrain = cursor->train_start != 0;
             ack->train_seq = last;
             ack->train_k = cursor->train_k;
             ack->train_wire = wire;
@@ -13509,6 +13635,28 @@ static void train_sent(struct tt_Context* node, struct tt_Publisher* pub, const 
         }
     }
     encode_heartbeat_range(node, pub, first, last, true, dest, 1, tt_HEARTBEAT_FLAG_TRAIN);
+}
+
+// The bucket before a batch of the burst after a train (DESIGN.md 29), to put back once it went: the burst is not
+// charged. UINT64_MAX when the batch is not the burst's.
+static uint64_t large_burst_until(const struct tt_Context* node, const struct tt_LargeCursor* cursor,
+                                  const struct tt_Peer* dest) {
+    if (cursor->train_left != 0 || cursor->burst_left == 0) {
+        return UINT64_MAX;
+    }
+    return node->pacers[pace_link(node, dest->ip)].until_ns;
+}
+
+// `sent` datagrams of a batch went; if it was the burst's (`until` not UINT64_MAX), the bucket is put back and the
+// burst counted down.
+static void large_burst_sent(struct tt_Context* node, struct tt_LargeCursor* cursor, const struct tt_Peer* dest,
+                             uint64_t until, int32_t sent) {
+    if (until == UINT64_MAX || sent <= 0) {
+        return;
+    }
+    node->pacers[pace_link(node, dest->ip)].until_ns = until;
+    uint32_t went = (uint32_t)sent < cursor->burst_left ? (uint32_t)sent : cursor->burst_left;
+    cursor->burst_left = (uint16_t)(cursor->burst_left - went);
 }
 
 // large_send_some() for a destination this sample goes to in MTU units: true when all of it has gone to the cursor's
@@ -13527,9 +13675,11 @@ static bool large_send_mtu(struct tt_Context* node, struct tt_Publisher* pub, st
     const uint32_t batch_max = LARGE_BATCH;
 #endif
     while (cursor->next_index < stop) {
+        train_retrain(node, pub, record);
         uint32_t batch_count = stop - cursor->next_index;
         batch_count = batch_count < batch_max ? batch_count : batch_max;
         batch_count = train_cut(cursor, batch_count);
+        uint64_t burst_until = large_burst_until(node, cursor, dest);
         batch_count = large_paced_count(node, pub, record,
                                         (uint32_t)LARGE_FRAMING_MAX + large_length(cursor->next_index, record->cdr_len),
                                         batch_count, failed);
@@ -13553,6 +13703,7 @@ static bool large_send_mtu(struct tt_Context* node, struct tt_Publisher* pub, st
             train_note_len(cursor, index, &batch[k]);
         }
         int32_t sent = large_send_batch(node, batch, batch_count, dest);
+        large_burst_sent(node, cursor, dest, burst_until, sent);
         if (sent < 0) {
             // Not a full buffer: an error the socket will repeat. These datagrams are lost as the network loses
             // them - a RELIABLE reader asks for them again - rather than holding the send for ever.
@@ -13589,10 +13740,11 @@ static int large_send_head(struct tt_Context* node, struct tt_Publisher* pub, st
         cursor->train_for = (uint8_t)(cursor->next_dest + 1U);
         train_begin(node, pub, record, &cursor->dests[cursor->next_dest]); // may set train_left
     }
-    if (cursor->train_left == 0) {
+    if (cursor->train_left == 0 && cursor->burst_left == 0) {
         return HEAD_GO_ON;
     }
-    if (!large_send_mtu(node, pub, record, progress, failed, cursor->next_index + cursor->train_left)) {
+    if (!large_send_mtu(node, pub, record, progress, failed,
+                        cursor->next_index + cursor->train_left + cursor->burst_left)) {
         return HEAD_WAIT;
     }
     return *failed ? HEAD_FAILED : HEAD_GO_ON;
@@ -14033,6 +14185,9 @@ static enum large_resend_result large_resend(struct tt_Context* node, struct tt_
         return LARGE_RESEND_SENT;
     }
     large_note_resent(node, pub, record, seq_no, target);
+    if (__builtin_expect(node->pacing, 0)) {
+        rate_note_resent(node, target, record, index);
+    }
     RSTAT_INC(retransmitted);
     pub->retransmitted++;
     return LARGE_RESEND_SENT;
@@ -17206,6 +17361,7 @@ static struct tt_TrainRx* train_rx_find(struct tt_Context* node, uint8_t source,
 // Fragment `index` of the sample whose first fragment has seq_no `seq_no - index`, from `source`, has arrived.
 static void train_rx_note(struct tt_Context* node, uint8_t source, uint32_t entity_id, uint32_t seq_no,
                           uint32_t index) {
+    index = index % tt_TRAIN_RETRAIN_EVERY; // a re-train's fragments are stamped from its first, as a sample's are
     if (index >= tt_TRAIN_MAX_K || source == tt_CONTEXT_ID_INVALID) {
         return;
     }

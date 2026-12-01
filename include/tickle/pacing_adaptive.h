@@ -132,6 +132,14 @@
 #define AP_TRAIN_SETTLE_NS \
     200000000ULL         // guard trips sooner than this (and two RTprop) after a train are its own queue's
 #define AP_TRAIN_HIST 3U // the trains the median reads
+// 2.3.0 (adaptive_pacing/DESIGN.md 29), set by the writer once a sample from what the last one showed:
+#define AP_PPM 1000000U
+#define AP_BURST_STEP \
+    8U                        // the burst budget grows by this many datagrams after a sample whose head lost no more
+                              // than the link's random loss explains, and halves otherwise
+#define AP_BURST_MAX 4096U    // nor more than this (a whole 4 MiB sample in MTU units)
+#define AP_LOSS_MIN_UNITS 20U // a sample's paced part shorter than this says nothing of the loss
+#define AP_SHARE_LOSS_MAX_PPM 200000U // the loss-aware share reads at most this much loss (100 / 0.8 = 125 %)
 #define AP_RTT_OUTLIER_X \
     16U // and so is one above this many times the estimate, once there are three (a queue of a few times the path
         // is the signal the queue guard reads and stays)
@@ -227,6 +235,7 @@ struct ap_pacer {
     uint64_t train_samples;
     uint64_t train_rejected;
     uint64_t train_applied;
+    uint32_t train_pct; // the share of a train's estimate the rate is set to, percent; 0 = AP_TRAIN_RATE_PCT
     // counters
     uint64_t samples;
     uint64_t queue_trips;
@@ -901,8 +910,50 @@ static inline uint64_t ap_train_median(const struct ap_pacer* ctl) {
     return ctl->train_hist_n == 2U ? ap_min_u64(hist[0], hist[1]) : hist[0];
 }
 
+// The share of a train's estimate the rate is set to: the loss-aware share's, else AP_TRAIN_RATE_PCT.
+static inline uint64_t ap_train_pct(const struct ap_pacer* ctl) {
+    return ctl->train_pct != 0U ? (uint64_t)ctl->train_pct : (uint64_t)AP_TRAIN_RATE_PCT;
+}
+
+// The loss-aware share (DESIGN.md 29): AP_TRAIN_RATE_PCT / (1 - p), p the paced part's loss in ppm (at most
+// AP_SHARE_LOSS_MAX_PPM), unless the last sample tripped a guard, which says the loss was the queue's. A datagram a
+// random loss takes takes no link time after it is lost (netem's loss, ahead of its queue), so the link carries
+// 1 / (1 - p) of what arrives; on a link whose lost frames do take air time this reads high, and the guards answer it.
+static inline uint32_t ap_loss_share_pct(uint32_t loss_ppm, bool tripped) {
+    if (tripped || loss_ppm == 0U) {
+        return AP_TRAIN_RATE_PCT;
+    }
+    uint64_t loss = loss_ppm < AP_SHARE_LOSS_MAX_PPM ? loss_ppm : AP_SHARE_LOSS_MAX_PPM;
+    uint64_t kept = (uint64_t)AP_PPM - loss;
+    return (uint32_t)((((uint64_t)AP_TRAIN_RATE_PCT * AP_PPM) + (kept / 2U)) / kept);
+}
+
+// The paced part's loss, ppm, EWMA over samples (a quarter of the newest): `lost` of `units` were asked for again.
+static inline uint32_t ap_loss_ewma(uint32_t prev_ppm, uint32_t lost, uint32_t units) {
+    if (units < AP_LOSS_MIN_UNITS) {
+        return prev_ppm;
+    }
+    uint64_t sample = ((uint64_t)(lost < units ? lost : units) * AP_PPM) / units;
+    if (prev_ppm == 0U) {
+        return (uint32_t)sample;
+    }
+    return (uint32_t)(((3U * (uint64_t)prev_ppm) + sample) / 4U);
+}
+
+// The burst budget after a sample whose unpaced head of `burst` datagrams (the train's `k` first) had `head_lost` of
+// them asked for again: AIMD on the head's completeness. A loss random loss explains (1 + 2 x p x burst) is not the
+// queue's: the budget grows by AP_BURST_STEP; more halves it. Never under k (the train itself).
+static inline uint32_t ap_burst_next(uint32_t budget, uint32_t k, uint32_t head_lost, uint32_t burst,
+                                     uint32_t loss_ppm) {
+    uint32_t base = budget > k ? budget : k;
+    uint64_t allowed = (uint64_t)AP_PPM + (2U * (uint64_t)loss_ppm * burst);
+    uint32_t next = (uint64_t)head_lost * AP_PPM <= allowed ? base + AP_BURST_STEP : base / 2U;
+    next = next < k ? k : next;
+    return next > AP_BURST_MAX ? AP_BURST_MAX : next;
+}
+
 static inline void ap_train_apply(struct ap_pacer* ctl, uint64_t now, uint64_t estimate) {
-    uint64_t bandwidth = ap_clamp_rate(ctl, estimate * AP_TRAIN_RATE_PCT / AP_PERCENT);
+    uint64_t bandwidth = ap_clamp_rate(ctl, estimate * ap_train_pct(ctl) / AP_PERCENT);
     ap_filter_reset(&ctl->bw, bandwidth, ctl->rounds);
     ctl->state = AP_CRUISE;
     ctl->phase = AP_PH_CRUISE;
@@ -1017,7 +1068,7 @@ static inline bool ap_train_sample(struct ap_pacer* ctl, uint64_t now, uint32_t 
     if (ctl->train_block != 0) {
         // The trains have read too high (a burst-forming link): what they say is read only to go lower than the
         // estimator's own bandwidth, which it finds without them.
-        uint64_t own = ap_btlbw_bps(ctl) * AP_PERCENT / AP_TRAIN_RATE_PCT;
+        uint64_t own = ap_btlbw_bps(ctl) * AP_PERCENT / ap_train_pct(ctl);
         if (candidate < own) {
             ap_train_apply(ctl, now, candidate);
         }
@@ -1056,7 +1107,7 @@ static inline void ap_end_round(struct ap_pacer* ctl, uint64_t now) {
         // burst at the link's rate in an instant, and read up to AP_SAMPLE_CAP_PCT of the rate (43.5 Mbit/s on a 30
         // Mbit/s link, rig smoke run): the max filter took it, the rate followed, and the queue it built tripped the
         // guards.
-        round.sample_bps = ap_min_u64(round.sample_bps, ctl->train_est_bps * AP_TRAIN_RATE_PCT / AP_PERCENT);
+        round.sample_bps = ap_min_u64(round.sample_bps, ctl->train_est_bps * ap_train_pct(ctl) / AP_PERCENT);
     }
     uint64_t bandwidth = ap_btlbw_bps(ctl);
     ctl->samples++;

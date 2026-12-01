@@ -1115,3 +1115,58 @@ The full run (222 runs, 0 samples undelivered in the 180 new-arm runs; `ab/wifi-
 4. **AUTO 128 KiB settling in about 4 s.** Under AUTO the hybrid transport sends a reader's first samples one datagram a call until it has measured that reader's loss (`hybrid_peer_unmeasured()`), and the train waits for that: the first train is the second sample's, 4 s in at 0.25 Hz. **It can be answered sooner only by sending a train while the hybrid transport measures** - a burst in the frames its first loss estimate rests on, which is what that rule was made to avoid (2026-10-15, I1L). Not changed without a decision.
 
 `tests/test_train.c` (28 tests) follows the 100%. Not yet run on the Pis.
+
+## 29. 2.3.0 research: burst budget, loss-aware share, re-train (2026-12-01, branch `ab/algo-2.3`; default OFF)
+
+Goal (set by the user): with ADAPTIVE on, beat or tie CycloneDDS and Fast DDS in every cell of the Wi-Fi/5G benchmark (15
+workloads x 128 KiB / 1 MiB). In the N2 and N3 128 KiB cells, which are at the link's floor, the target is no LOSE. No
+regression against `519fd93f` (100% share; S1 1 MiB 2,281 ms). The base is `519fd93f`; the 97% build (branch `ab/algo-r3`) is a data
+point only (the rig's round 3: fewer repairs, S1 1 MiB +3% against 100%).
+
+### 29.1 What was built (the model's candidates b, s, r; algosim `C_LIB`, `results/r23/`)
+
+* **b - burst budget** (`ap_burst_next()`, `train_begin()`, `large_send_mtu()`). A sample's head of B >= K datagrams goes
+  unpaced: the train's K first, charged to the bucket as before, then B - K more that are **not** charged (the bucket
+  is put back as it was before them). B is AIMD on the head's completeness, decided when the next sample begins:
+  +8 after a head that lost no more than random loss explains (1 + 2 x p x B datagrams asked for again, p the paced
+  part's loss), halved otherwise, never under K, at most 4096. It starts at K, so the first samples are as before. The
+  head's units are kept out of the queue guard as the train's are (`ap_note_train_units(B)`).
+* **s - loss-aware share** (`ap_loss_share_pct()`, `ap_loss_ewma()`). The share of a train's estimate is
+  AP_TRAIN_RATE_PCT / (1 - p), p the paced part's loss (EWMA over samples, a quarter of the newest; at most 20 %), or
+  AP_TRAIN_RATE_PCT when the last sample tripped a guard after its train settled. Reasoning: netem draws its loss
+  ahead of its queue, so a lost datagram takes no link time and the link carries 1 / (1 - p) of what arrives. **On a
+  real Wi-Fi link a lost frame does take air time; there this reads high and the guards must answer it.** Part of its
+  model gain (S2 1 MiB) is therefore emulator-specific.
+* **r - re-train** (`train_retrain()`, `train_rx_note()`; `tt_TRAIN_RETRAIN_EVERY` 256). At fragment j x 256 of a
+  sample whose head had a train (j >= 1, room for 2 K after it, no train to the destination's readers open), the next
+  K datagrams go as a train again (unpaced, charged) and their own TRAIN HEARTBEAT closes it. A fixed convention, no wire
+  change: the reader stamps fragments j x 256 .. j x 256 + 39 as it stamps a sample's first ones. An older reader
+  answers a re-train with 0; re-train misses are counted apart (`tt_PeerAck.train_retrain`): two in a row stop
+  re-trains for 16 samples, and never count against the head's trains. Why: the rise limit (1.5 x, then the median of
+  three) holds a 10 -> 30 Mbit/s step for about one sample; the rig shows it (P5a/P5b up-step recovery, median 5.9 s in
+  round 2), the model 4.1 s, with re-trains 0.3 s.
+* **f - a 2 ms reader tick: not built.** The library's reader already answers a non-FINAL HEARTBEAT at once and asks for
+  a new gap at once (`maybe_arm_acknack_retry()`); its retry timer is RTT-adaptive. The model's 8 ms tick stands for the
+  Pi's executor and `recvmmsg` bunching, which the library has no knob for. Without f the model shows small
+  regressions against `lib100`: P3 1 MiB +10 ms (4/6 seeds faster/slower), P4 128 KiB +5, P6 128 KiB +4, M1 +3 (the
+  burst's losses waiting a tick); with f they were 0 +- 1. Whether the Pi's reader behaves like the 8 ms tick or
+  better is what the smoke shows.
+
+Model expectation for this build (`lib100+bsr` against `lib100`, 10 seeds, median of per-seed differences): P5a/P5b
+1 MiB -230 ms, S2 1 MiB -93, P7 1 MiB -35, N4 1 MiB -31, S1 1 MiB -21, N4 128 KiB -10, N1 -7/-13, P5a 128 KiB -23;
+the regressions above. Wire bytes per delivered byte rise most on S2 1 MiB (1.091 -> 1.116) and S1 128 KiB
+(1.010 -> 1.034).
+
+### 29.2 Tests
+
+`tests/test_train.c` (35 tests): the share, the loss estimate and the AIMD (pure functions); a burst of 48 after a
+train of 16, back to back, the 49th datagram waiting for the train's debt only; a re-train at fragment 256 whose
+HEARTBEAT names fragment 256 + K - 1, both answers applied; a reader that answers heads only - re-train misses
+counted apart, two stop re-trains for 16 samples, the head's trains and `train_skip` untouched; a reader that stamps a
+re-train from fragment 256. `tests/compat_train.sh`: a re-train is answered with its span by this build, with 0 by
+`519fd93f` (the first train's release), n/a for v2.1.0.
+
+### 29.3 Not tested here
+
+The Pis. Multi-destination samples (the burst and share are decided on the first destination; the others get the
+same burst). Real Wi-Fi air-time loss (s reads high there).
