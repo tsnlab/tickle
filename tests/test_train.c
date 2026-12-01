@@ -194,6 +194,28 @@ static void test_a_believed_prior_is_corrected_only_when_wrong(void) {
     EXPECT_TRUE(within_pct(ap.rate_bps, 10500000ULL, 2));
 }
 
+static void test_a_train_stays_fresh_over_one_missed_one(void) {
+    struct ap_pacer ap;
+    new_pacer(&ap);
+    EXPECT_TRUE(sample(&ap, 1, 30U * MBIT)); // applied at 10 s: fresh until 15 s
+    EXPECT_EQ_U64(15U * tt_SECOND, ap.train_fresh_until_ns);
+    ap_train_carry(&ap, 14U * tt_SECOND); // a sample at 14 s (its train will go unanswered): fresh through 19 s
+    EXPECT_EQ_U64(19U * tt_SECOND, ap.train_fresh_until_ns);
+    ap_train_carry(&ap, 18U * tt_SECOND); // a second: still within 10 s of the train
+    EXPECT_EQ_U64(23U * tt_SECOND, ap.train_fresh_until_ns);
+    ap_train_carry(&ap, 22U * tt_SECOND); // a third: 12 s after it - no longer carried
+    EXPECT_EQ_U64(23U * tt_SECOND, ap.train_fresh_until_ns);
+    struct ap_pacer none;
+    new_pacer(&none);
+    ap_train_carry(&none, 14U * tt_SECOND); // no train yet: nothing to carry
+    EXPECT_EQ_U64(0, none.train_fresh_until_ns);
+    none.train_est_bps = 30U * MBIT;
+    none.train_applied_ns = 10U * tt_SECOND;
+    none.train_block = 3U; // blocked trains hold nothing back
+    ap_train_carry(&none, 14U * tt_SECOND);
+    EXPECT_EQ_U64(0, none.train_fresh_until_ns);
+}
+
 static void test_no_train_is_no_change(void) {
     struct ap_pacer ap;
     new_pacer(&ap);
@@ -470,7 +492,7 @@ static void test_the_loss_aware_share(void) {
     EXPECT_EQ_U32(AP_TRAIN_RATE_PCT, ap_loss_share_pct(0, false));
     EXPECT_EQ_U32(101, ap_loss_share_pct(10000U, false)); // 1 %: 100 / 0.99
     EXPECT_EQ_U32(105, ap_loss_share_pct(50000U, false));
-    EXPECT_EQ_U32(125, ap_loss_share_pct(600000U, false));             // read at most 20 %
+    EXPECT_EQ_U32(105, ap_loss_share_pct(600000U, false));             // read at most 5 %
     EXPECT_EQ_U32(AP_TRAIN_RATE_PCT, ap_loss_share_pct(50000U, true)); // a guard tripped: the loss was the queue's
     struct ap_pacer ap;
     new_pacer(&ap);
@@ -797,6 +819,25 @@ static void test_a_reader_that_answered_is_never_skipped(void) {
     destroy_adaptive();
 }
 
+static void test_lost_trains_do_not_stop_trains(void) {
+    // A train the reader asked a datagram of again was lost, not unread: three such in a row stop nothing (S2's
+    // Gilbert-Elliott bursts took a link's first three trains on the rig). An intact one still counts (the test above).
+    create_adaptive(tt_RATE_CONTROL_ADAPTIVE);
+    struct tt_Peer reader = {PEER_ID, PEER_IP, 8282};
+    for (uint32_t sample_no = 0; sample_no < 4; sample_no++) {
+        uint32_t first_seq = pub.seq_no + 1U;
+        sent_n = 0;
+        publish_and_send(); // unanswered
+        EXPECT_EQ_U32(1, count_trains());
+        rate_note_resent(&node, &reader, large_find(&pub, first_seq), 3); // the reader asked for its fourth datagram
+        EXPECT_TRUE(node.rate[0].train_hit);
+    }
+    EXPECT_EQ_U32(0, node.rate[0].train_skips);
+    struct tt_PeerAck* ack = find_peer_ack(&pub, PEER_ID, PEER_ENTITY);
+    EXPECT_EQ_U32(0, ack->train_misses);
+    destroy_adaptive();
+}
+
 static void test_no_train_off_an_adaptive_link_or_for_a_short_sample(void) {
     create_adaptive(tt_RATE_CONTROL_OFF);
     publish_and_send();
@@ -918,6 +959,7 @@ int main(void) {
     test_trains_that_read_too_high_are_blocked();
     test_a_believed_prior_is_corrected_only_when_wrong();
     test_no_train_is_no_change();
+    test_a_train_stays_fresh_over_one_missed_one();
     test_a_round_reads_no_more_than_a_fresh_train();
     test_a_trains_own_units_are_not_the_queue_guards();
     test_guard_trips_while_the_train_settles_do_not_count();
@@ -945,6 +987,7 @@ int main(void) {
     test_a_burst_follows_the_train_unpaced_and_uncharged();
     test_a_retrain_at_fragment_256_and_its_misses_apart();
     test_a_reader_that_answered_is_never_skipped();
+    test_lost_trains_do_not_stop_trains();
     if (test_failures != 0) {
         printf("test_train: %d check(s) failed\n", test_failures);
         return 1;

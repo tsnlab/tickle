@@ -13454,7 +13454,7 @@ static void rate_sample_close(struct tt_RateControl* rate) {
     rate->cur_valid = false;
     uint32_t paced = rate->cur_count > rate->cur_burst ? (uint32_t)(rate->cur_count - rate->cur_burst) : 0U;
     rate->loss_ppm = ap_loss_ewma(rate->loss_ppm, rate->paced_lost, paced);
-    rate->tripped = rate->ap.train_late_trips != rate->trips0;
+    rate->tripped = rate->ap.queue_trips + rate->ap.drop_trips != rate->trips0;
     rate->burst_budget =
         ap_burst_next(rate->burst_budget, rate->cur_k, rate->head_lost, rate->cur_burst, rate->loss_ppm);
 }
@@ -13472,9 +13472,16 @@ static void rate_note_resent(struct tt_Context* node, const struct tt_Peer* targ
     } else {
         rate->paced_lost++;
     }
+    if (index < rate->cur_k) {
+        rate->train_hit = true;
+    } else if (rate->retrain_lo != 0 && index >= rate->retrain_lo && index < (uint32_t)rate->retrain_lo + rate->cur_k) {
+        rate->retrain_hit = true;
+    }
 }
 
-// A train left open to the reader of `ack` when its next one is decided: unanswered. A reader that has answered one
+// A train left open to the reader of `ack` when its next one is decided: unanswered. One with a datagram asked for
+// again (train_hit) was lost and says nothing of the reader: the rig's S2 AUTO lost its link's first three trains to
+// Gilbert-Elliott bursts and stopped trains for the whole run (2.3.0 smoke 2). A reader that has answered one
 // before has the train: its unanswered ones did not arrive whole (a reader answers 0 for a train with a datagram lost:
 // 20 % of them at 1 % loss and K = 20) and stop nothing - three in a row stopped every train for 16 samples on the
 // rig's P3 1 MiB (2.3.0 smoke), and the estimator alone overshot the falling link. Only a reader that never answered,
@@ -13485,7 +13492,7 @@ static void train_note_unanswered(struct tt_RateControl* rate, struct tt_PeerAck
     ack->train_open = false;
     if (ack->train_retrain) {
         ack->train_retrain = false;
-        if (ack->retrain_capable) {
+        if (ack->retrain_capable || rate->retrain_hit) {
             return;
         }
         rate->retrain_misses++;
@@ -13496,7 +13503,7 @@ static void train_note_unanswered(struct tt_RateControl* rate, struct tt_PeerAck
         }
         return;
     }
-    if (!ack->train_capable) {
+    if (!ack->train_capable && !rate->train_hit) { // a train the reader asked a datagram of was lost, not unread
         ack->train_misses = (uint8_t)(ack->train_misses + 1U);
     }
 }
@@ -13513,7 +13520,11 @@ static uint32_t train_head(struct tt_RateControl* rate, const struct tt_LargeRec
     rate->cur_k = (uint16_t)k;
     rate->head_lost = 0;
     rate->paced_lost = 0;
-    rate->trips0 = rate->ap.train_late_trips;
+    rate->trips0 = rate->ap.queue_trips + rate->ap.drop_trips;
+    rate->train_hit = false;
+    rate->retrain_hit = false;
+    rate->retrain_lo = 0;
+    ap_train_carry(&rate->ap, tt_get_ns());
     if (rate->retrain_skip != 0) {
         rate->retrain_skip--;
     }
@@ -13618,6 +13629,10 @@ static void train_retrain(struct tt_Context* node, struct tt_Publisher* pub, con
     cursor->train_left = cursor->train_k;
     cursor->train_start = (uint16_t)index;
     rate->retrains_sent++;
+    if (cursor->next_dest == 0) {
+        rate->retrain_lo = (uint16_t)index;
+        rate->retrain_hit = false;
+    }
     ap_note_train_units(&rate->ap, cursor->train_k);
 }
 
