@@ -26,6 +26,8 @@ def prof(w): return w if (w in STATIC or w.startswith("N")) else "M1"
 
 def arm_glob(w, size, arm):
     p = prof(w); new = f"{F}/{w}/{size}/rel_large/{p}"; fx = f"{FIXD}/{w}/{size}/rel_large/{p}"
+    if arm in ("cyclonedds", "fastdds") and os.environ.get("FRESH_DDS") == "1":  # DDS re-measured in this run's session
+        return glob.glob(f"{new}/r*_{arm}_A.done")
     if arm == "AUTO": return glob.glob(f"{new}/r*_tickle-ad_A.done")
     if arm == "fmtu": return glob.glob(f"{new}/r*_tickle-ad-fmtu_A.done")
     if "@" in arm:

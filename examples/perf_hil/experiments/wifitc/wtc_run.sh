@@ -179,6 +179,12 @@ rate_step_driver() {
     done
 }
 
+tapstat() { # tapstat <run base> <before|after>: `tc -s qdisc show` of each tap's netem (the qdisc is created per run by bring_up, and a
+    # rate step or schedule player changes it in place, so the counters cover the whole run). Forward = the client's tap (wtcgc) egress.
+    cli "sudo -n ip netns exec $NS_NEAR tc -s qdisc show dev $IF_NEAR" >"$1.tc_$2.cli" 2>&1
+    srv "sudo -n ip netns exec $NS_FAR tc -s qdisc show dev $IF_FAR" >"$1.tc_$2.srv" 2>&1
+}
+
 run_one() { # run_one <cell> <arm> <round> <fw> <copy> <idx>
     local cell=$1 arm=$2 round=$3 fw=$4 copy=$5 idx=$6
     local dir=$OUT/$cell/$arm run=r${round}_${fw}_${copy} id i
@@ -210,6 +216,7 @@ run_one() { # run_one <cell> <arm> <round> <fw> <copy> <idx>
             "$cell" "$arm" "$round" "$fw" "$copy" "$idx" "$attempt" "$(date -Is)" "$far" "$near" "$NETEM" "${PACE_MBIT:-}" \
             "$(cpu_state cli)" "$(cpu_state srv)" >>"$dir/$run.meta"
         local fpid
+        if [ "${TAPSTATS:-0}" = 1 ]; then tapstat "$dir/$run" before; fi # tap qdisc counters (offered = sent + dropped, per direction)
         if [ "${PCAP:-0}" = 1 ]; then # diagnosis runs (PACE_PLAN.md section 4): headers of every frame on the STA radio and on the server's tap
             cli "setsid nohup sudo -n ip netns exec $NS_NEAR timeout -k 5 $((DUR + 80)) tcpdump -i $IF_NEAR -s 96 -B 8192 -w $RD/$id.cli.pcap >/dev/null 2>&1 </dev/null &"
             srv "setsid nohup sudo -n ip netns exec $NS_FAR timeout -k 5 $((DUR + 80)) tcpdump -i $IF_FAR -s 96 -B 8192 -w $RD/$id.srv.pcap >/dev/null 2>&1 </dev/null &"
@@ -236,6 +243,7 @@ run_one() { # run_one <cell> <arm> <round> <fw> <copy> <idx>
         [ -n "$steppid" ] && kill "$steppid" 2>/dev/null
         srv "touch $RD/$id.stop"
         for i in $(seq 1 40); do srv "[ -d /proc/$fpid ]" || break; sleep 0.5; done
+        if [ "${TAPSTATS:-0}" = 1 ]; then tapstat "$dir/$run" after; fi
         if [ "${PCAP:-0}" = 1 ]; then
             for h in cli srv; do
                 [ $h = cli ] && nsn=$NS_NEAR || nsn=$NS_FAR

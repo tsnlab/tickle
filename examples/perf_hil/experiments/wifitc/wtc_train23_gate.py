@@ -1,0 +1,44 @@
+#!/usr/bin/env python3
+"""2.3.0 smoke gate (coordinator, 2026-12-01). Inputs: the scorer's markdown (FRESH_DDS=1, compared against 519fd93f) and
+wtc_tap_read.py's JSON. Gate: 0 samples undelivered (TickLE arms); S1 1 MiB p50 <= 2,304 ms on both arms; no cell's p50 more than 2 %
+above 519fd93f's (median of its per-run p50) on the same arm; TickLE forward bytes per delivered byte <= both DDS arms in every cell;
+TRAIN heartbeats present in every TickLE run. Exit 0 = pass. Usage: wtc_train23_gate.py <score.md> <tap.json>"""
+import json, re, statistics as st, sys
+md, tj = open(sys.argv[1]).read(), json.load(open(sys.argv[2]))
+SZ = {"128 KiB": "rl128k", "1 MiB": "rl1m"}
+cells = {}
+for blk in re.split(r"\n### ", md)[1:]:
+    w, sd = blk.split("\n", 1)[0].split(", "); sd = sd.strip()
+    for l in blk.splitlines():
+        if not l.startswith("| ") or l.startswith("| arm"): continue
+        c = [x.strip() for x in l.strip("|").split("|")]
+        if len(c) < 5 or c[1] == "0": continue
+        cells.setdefault((w, SZ[sd]), {})[c[0]] = c
+fails, lines = [], []
+def num(x): return float(x.replace(",", "")) if x not in ("-", "inf", "") else float("inf")
+for (w, sz), arms in sorted(cells.items()):
+    if "AUTO" not in arms: continue  # a cell of the reused baselines only
+    for a in ("AUTO", "fmtu"):
+        if a not in arms: fails.append(f"{w}/{sz}/{a}: no run"); continue
+        r = arms[a]; und, pub = map(int, r[2].split("/")); p50 = num(r[3].split(" / ")[0])
+        if und: fails.append(f"{w}/{sz}/{a}: {und} undelivered")
+        prev = arms.get(f"{a}@519fd93f")
+        ref = st.median(num(x) for x in prev[4].split(", ")) if prev else None
+        lim = ref * 1.02 if ref else None
+        ok = lim is None or p50 <= lim
+        if not ok: fails.append(f"{w}/{sz}/{a}: p50 {p50:,.0f} > 1.02 x 519fd93f {ref:,.0f}")
+        if (w, sz) == ("S1", "rl1m") and p50 > 2304: fails.append(f"S1/rl1m/{a}: p50 {p50:,.0f} > 2,304")
+        lines.append(f"{w:4s} {sz:6s} {a:5s} p50 {p50:8,.0f} ms; 519fd93f {('%.0f' % ref) if ref else '-':>6s}; undelivered {und}/{pub} {'ok' if ok else 'WORSE'}")
+tap = {}
+for r in tj:
+    if r["fwd"] and r["delivered"]:
+        tap[(r["w"], r["size"], r["arm"])] = (r["fwd"]["bytes"] / (r["delivered"] * (1048576 if r["size"] == "rl1m" else 131072)), r["pcap"])
+for (w, sz, arm), (bpb, pc) in sorted(tap.items()):
+    if not arm.startswith("tickle"): continue
+    dds = [tap.get((w, sz, d), (None,))[0] for d in ("cyclonedds", "fastdds")]
+    if None in dds: fails.append(f"{w}/{sz}/{arm}: DDS tap counts missing"); continue
+    if bpb > min(dds): fails.append(f"{w}/{sz}/{arm}: fwd bytes/byte {bpb:.3f} > DDS min {min(dds):.3f}")
+    if not pc or pc["train_hb"] == 0: fails.append(f"{w}/{sz}/{arm}: no TRAIN heartbeat in the pcap")
+    lines.append(f"{w:4s} {sz:6s} {arm:15s} fwd bytes/payload byte {bpb:.3f} (Cyclone {dds[0]:.3f}, Fast DDS {dds[1]:.3f}); TRAIN heartbeats {pc['train_hb'] if pc else '-'}")
+print("\n".join(lines)); print("fails", len(fails)); [print("FAIL", f) for f in fails]
+print("GATE", "PASS" if not fails else "FAIL"); sys.exit(0 if not fails else 1)

@@ -27,6 +27,7 @@ for w in $WL; do
     S1 | S2 | M1 | M2) ARM=$w; export DUR_LARGE=60 ;;
     esac
     FW="tickle-ad tickle-ad-fmtu"; [ -n "$FIX" ] && [ -z "${NO_FIXED:-}" ] && FW="$FW tickle-k$FIX" # NO_FIXED=1: the new arms only (the fixed arm is reused)
+    [ -n "${EXTRA_FW:-}" ] && FW="$FW $EXTRA_FW" # e.g. EXTRA_FW="cyclonedds fastdds": re-measure the DDS baselines in the same session
     echo "$w arm profile $ARM dur ${DUR_LARGE}s arms: $FW"
     for sz in 1048576:rl1m 131072:rl128k; do
         FWS="$FW" ARMS=$ARM OUT=$B/$w/${sz##*:} LARGE_SZ=${sz%%:*} "$S/wtc_run.sh"
