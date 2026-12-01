@@ -20,6 +20,7 @@
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <ctype.h>
 #include <string.h>
 
 #include <tickle/pacing_adaptive.h> // the unmodified library header plus two knobs (build.sh): g_ap_sparse, g_ap_start_max
@@ -38,7 +39,29 @@
 #define TICK_NS (8ULL * MS)
 #define UNSOLICITED_NS (3ULL * MS)
 
-enum cand { C_FIXED, C_ORACLE, C_ADAPT, C_BBR, C_NADA, C_GCC, C_TRAIN, C_TRAIN1, C_TRAIN1T, C_TRAINT };
+enum cand { C_FIXED, C_ORACLE, C_ADAPT, C_BBR, C_NADA, C_GCC, C_TRAIN, C_TRAIN1, C_TRAIN1T, C_TRAINT, C_LIB, C_UNP };
+// C_LIB (DESIGN.md 29): the library as of 16ad909a - the unmodified ADAPTIVE header with its packet train fed the way
+// src/tickle.c feeds it (K = 16 until known, then ~10 ms of the estimate in 16..40; the train is charged to the pacer;
+// the reader stamps it and answers the TRAIN HEARTBEAT with the span in 8 us units; the first train's answer is awaited
+// up to 200 ms; three unanswered trains skip 16 samples) - plus the 2.3.0 candidates, chosen by suffix letters:
+//   b  burst budget: an unpaced, uncharged head of B >= K datagrams; B grows by 8 after a sample whose head lost no more
+//      than random loss explains, halves (not under K) otherwise
+//   t  tail repair: the last 2 datagrams of a sample are sent again (paced) right after the last original
+//   f  a reader poll tick of 2 ms instead of 8 (with t: "tail repair with a shorter reader tick")
+//   s  loss-aware share: the share of the estimate is share / (1 - p), p the paced part's loss (EWMA over samples), as
+//      long as the last sample tripped no guard; netem drops before its queue, so lost datagrams take no link time
+//   r  re-train: K datagrams at every 256th datagram of a sample go as a train too (a fixed convention: the reader
+//      stamps those offsets; no wire change)
+// C_UNP: everything unpaced at 1 Gbit/s, a HEARTBEAT after the last original and every 100 ms, a reader that answers
+// within 1 ms, repairs unpaced (a DDS-like reference; not calibrated against Cyclone or Fast DDS).
+static bool g_opt_burst, g_opt_tail, g_opt_tick, g_opt_share, g_opt_retrain;
+static uint64_t g_tick_ns = TICK_NS;
+static uint64_t g_share_base = 97U;
+#define LIB_TRAIN_MIN_K 16U
+#define LIB_TRAIN_MAX_K 40U
+#define LIB_RETRAIN_EVERY 256
+#define LIB_TAIL 2U
+#define LINE_NS_PER_UNIT ((uint64_t)UNIT_WIRE * 8U) // 1 Gbit/s
 #define TRAIN_K 20U // datagrams of a sample sent back to back as a train (TRAIN, TRAIN1)
 static enum cand g_cand;
 static bool g_enh;           // feedback model b
@@ -124,6 +147,8 @@ struct pkt {
     int64_t unit;        // -1 for a solicit
     uint64_t solicit_ns; // (report) the solicit's send time
     int64_t last_unit;   // (solicit) its HEARTBEAT last_seq_no; (report) the watermark
+    uint32_t span8;      // (report, C_LIB) the train's span in 8 us units, 0 = none
+    uint8_t train;       // (solicit, C_LIB) the TRAIN HEARTBEAT
 };
 struct flight {
     uint64_t at_ns;
@@ -169,6 +194,9 @@ struct result {
     uint32_t rate_kbit[2048]; // the pacing rate at every 100 ms
     uint64_t fb_bytes;        // reverse-path feedback bytes
     uint32_t enh_size;
+    uint64_t tail_units;      // proactive tail resends (C_LIB t)
+    uint64_t delivered_units; // unique data units the reader got
+    uint64_t trains, train_answers;
 };
 static struct result R;
 
@@ -833,6 +861,7 @@ static void cand_init(uint64_t one_way_ns) {
     double start = (double)g_start_bps;
     switch (g_cand) {
     case C_ADAPT:
+    case C_LIB:
         ap_init(&ap_, 100000ULL, 1000000000ULL, 0, 2 * one_way_ns, UNIT_WIRE);
         break;
     case C_BBR:
@@ -867,7 +896,10 @@ static uint64_t cand_rate(uint64_t now) {
     case C_ORACLE:
         return cap_at(now) * 95U / 100U;
     case C_ADAPT:
+    case C_LIB:
         return ap_rate_bps(&ap_);
+    case C_UNP:
+        return 1000000000ULL;
     case C_BBR:
         return (uint64_t)bbr_.pacing_bps;
     case C_NADA:
@@ -885,6 +917,7 @@ static uint64_t cand_rate(uint64_t now) {
 static void cand_note_send(uint64_t now, uint32_t wire, bool repair, bool original) {
     switch (g_cand) {
     case C_ADAPT:
+    case C_LIB:
         ap_note_send(&ap_, now + 1U, wire, repair);
         if (original) {
             ap_note_data_sent(&ap_, now, wire, 1U);
@@ -909,6 +942,7 @@ static void cand_note_send(uint64_t now, uint32_t wire, bool repair, bool origin
 static void cand_cur(const struct cur_fb* f) {
     switch (g_cand) {
     case C_ADAPT:
+    case C_LIB:
         ap_on_feedback(&ap_, f->now, f->held, f->mark);
         break;
     case C_BBR:
@@ -980,8 +1014,160 @@ static void cand_enh(uint64_t now, const struct enh* e) {
 }
 
 // ======================================================================================================================
+// ---- C_LIB: the train as src/tickle.c sends it, and the candidates ------------------------------------------------
+static struct {
+    // writer
+    uint32_t k;            // this sample's train length, 0 = none
+    uint32_t burst;        // the unpaced head (>= k with b, = k without)
+    double budget;         // b: the burst budget (datagrams)
+    uint32_t round;        // train rounds
+    bool open;             // a train awaits its answer
+    uint32_t open_k;       // its length
+    uint32_t misses, skip; // unanswered trains, samples without one
+    bool waited;           // the first train's answer was awaited
+    uint64_t wait_until;   // ... until then (paced sending holds)
+    int64_t rt_lo, rt_hi;  // r: the re-train in progress (offsets in the sample), lo = hi = 0 for none
+    uint32_t tail_sent;    // t: datagrams of the tail sent again
+    double loss;           // s, b: the paced part's loss, EWMA over samples
+    uint64_t trips0;       // s: guard trips at the sample's start
+    bool tripped;          // s: the last sample tripped a guard
+    uint32_t head_lost, paced_lost, paced_sent; // this sample: units repaired on a NACK in the head / in the paced part
+    // reader
+    int64_t rx_lo, rx_hi; // the units it stamps
+    uint64_t rx_first, rx_last;
+    uint32_t rx_n;
+    bool rx_closed; // the TRAIN HEARTBEAT came: the next ACKNACK carries the span
+} lt_;
+static uint8_t repaired_[MAX_UNITS]; // a unit was repaired on a NACK
+
+static uint32_t lib_train_length(void) {
+    uint32_t k = LIB_TRAIN_MIN_K;
+    if (ap_.train_est_bps != 0) {
+        uint64_t fit = ap_.train_est_bps / 100U / 8U / UNIT_WIRE; // ~10 ms of the estimate
+        k = fit > LIB_TRAIN_MAX_K ? LIB_TRAIN_MAX_K : (fit < LIB_TRAIN_MIN_K ? LIB_TRAIN_MIN_K : (uint32_t)fit);
+    }
+    return k;
+}
+static uint64_t lib_trips(void) {
+    return ap_.train_late_trips;
+}
+// a sample begins: decide its train and head
+static void lib_sample_begin(int64_t first, uint32_t units) {
+    lt_.k = 0;
+    lt_.burst = 0;
+    lt_.rt_lo = lt_.rt_hi = 0;
+    lt_.tail_sent = 0;
+    lt_.head_lost = lt_.paced_lost = lt_.paced_sent = 0;
+    if (g_opt_share) {
+        double p = lt_.loss < 0.2 ? lt_.loss : 0.2;
+        double pct = lt_.tripped ? (double)g_share_base : (double)g_share_base / (1.0 - p);
+        g_ap_train_pct = (uint64_t)(pct + 0.5);
+    }
+    lt_.trips0 = lib_trips();
+    if (lt_.skip != 0) {
+        lt_.skip--;
+        return;
+    }
+    uint32_t k = lib_train_length();
+    if (units < 2U * k) {
+        return;
+    }
+    if (lt_.open) {
+        lt_.open = false;
+        lt_.misses++;
+    }
+    if (lt_.misses >= 3U) {
+        lt_.skip = 16U;
+        lt_.misses = 0;
+        return;
+    }
+    lt_.round++;
+    lt_.k = k;
+    lt_.burst = k;
+    if (g_opt_burst) {
+        if (lt_.budget < (double)k) {
+            lt_.budget = (double)k;
+        }
+        lt_.burst = lt_.budget > (double)units ? units : (uint32_t)lt_.budget;
+    }
+    ap_note_train_units(&ap_, g_opt_burst ? lt_.burst : k);
+    lt_.rx_lo = first; // the reader stamps the train (it learns where it starts from the first fragment)
+    lt_.rx_hi = first + (int64_t)k;
+    lt_.rx_n = 0;
+    lt_.rx_closed = false;
+    R.trains++;
+}
+// a sample completed: the burst budget and the loss estimate learn from it
+static void lib_sample_end(void) {
+    if (lt_.paced_sent >= 20U) {
+        double p = (double)lt_.paced_lost / (double)lt_.paced_sent;
+        lt_.loss = lt_.loss == 0 ? p : 0.75 * lt_.loss + 0.25 * p;
+    }
+    lt_.tripped = lib_trips() != lt_.trips0;
+    if (g_opt_burst && lt_.k != 0) {
+        double expect = 1.0 + 2.0 * lt_.loss * (double)lt_.burst;
+        if ((double)lt_.head_lost <= expect) {
+            lt_.budget += 8.0;
+        } else {
+            lt_.budget = lt_.budget / 2.0;
+        }
+    }
+}
+// the offset (in the sample) of a unit sent unpaced: the head, or r's re-train; true when it is charged to the pacer
+static bool lib_unpaced(int64_t first, int64_t off, uint32_t units, bool* charged) {
+    if (off < (int64_t)lt_.burst) {
+        *charged = off < (int64_t)lt_.k || !g_opt_burst;
+        return true;
+    }
+    if (g_opt_retrain && lt_.k != 0 && off >= LIB_RETRAIN_EVERY && off % LIB_RETRAIN_EVERY == 0 && lt_.rt_lo != off &&
+        off + 2 * (int64_t)lt_.k <= (int64_t)units && !lt_.open) { // a re-train starts (not over an unanswered one)
+        lt_.rt_lo = off;
+        lt_.rt_hi = off + (int64_t)lt_.k;
+        lt_.round++;
+        ap_note_train_units(&ap_, lt_.k);
+        lt_.rx_lo = first + off;
+        lt_.rx_hi = first + off + (int64_t)lt_.k;
+        lt_.rx_n = 0;
+        lt_.rx_closed = false;
+        R.trains++;
+    }
+    if (off >= lt_.rt_lo && off < lt_.rt_hi) {
+        *charged = true;
+        return true;
+    }
+    return false;
+}
+
+static bool ge_bad_;
+static bool link_loses(const struct spt* L) { // netem: the loss is drawn at enqueue
+    uint32_t loss_now = L->loss_ppm;
+    if (g_ge) {
+        uint32_t flip = rnd();
+        ge_bad_ = ge_bad_ ? flip >= g_ge_r : flip < g_ge_p;
+        loss_now = ge_bad_ ? g_ge_bad : g_ge_good;
+    }
+    return loss_now != 0 && rnd() < loss_now;
+}
+static uint32_t lib_take_span(void) { // the reader's ACKNACK: the train's span once the TRAIN HEARTBEAT has closed it
+    if (g_cand != C_LIB || !lt_.rx_closed) {
+        return 0;
+    }
+    uint32_t span = 0;
+    if (lt_.rx_n >= 2U) {
+        uint64_t d = (lt_.rx_last - lt_.rx_first) / 8000U;
+        span = d > 65535U ? 65535U : (uint32_t)d;
+    }
+    lt_.rx_closed = false;
+    lt_.rx_n = 0;
+    lt_.rx_lo = lt_.rx_hi = 0;
+    return span;
+}
+
 static void run(void) {
     memset(&R, 0, sizeof R);
+    ge_bad_ = false;
+    memset(&lt_, 0, sizeof lt_);
+    memset(repaired_, 0, sizeof repaired_);
     memset(got_, 0, sizeof got_);
     memset(last_sent_, 0, sizeof last_sent_);
     memset(named_ns_, 0, sizeof named_ns_);
@@ -997,8 +1183,8 @@ static void run(void) {
     bool sampling = false;
     uint64_t sample_started = 0, next_sample_ns = 0, next_send_ns = 0, next_unsol_ns = 0, last_solicit_ns = 0;
     uint64_t next_solicit_ns = 0;
+    uint64_t line_free_ns = 0;
     bool solicit_open = false;
-    bool ge_bad = false;
     uint64_t srtt = 2 * g_s[0].delay_ns;
     uint64_t period_ns = 4 * SEC;
     uint64_t delivered_units = 0;
@@ -1043,6 +1229,9 @@ static void run(void) {
             sample_started = now;
             next_sample_ns = now + period_ns;
             R.samples_started++;
+            if (g_cand == C_LIB) {
+                lib_sample_begin(sample_first, g_sample_units);
+            }
         }
         // 2. the writer sends, repairs ahead of new units (deferred behind the paced send), at the pacing rate
         uint64_t pace = cand_rate(now);
@@ -1075,34 +1264,102 @@ static void run(void) {
                 }
             }
         }
-        while (sampling && now >= next_send_ns) {
+        while (sampling) {
             int64_t unit = -1;
-            bool repair = false;
-            for (int64_t u = sample_first; u < sample_next; u++) {
-                if (want_repair_[u] && !got_[u] && now - last_sent_[u] > srtt + srtt / 2U && sample_next > sample_end) {
-                    unit = u;
-                    repair = true;
+            bool repair = false, tail = false, unpaced = false, charged = true;
+            if ((g_cand == C_LIB || g_cand == C_UNP) && sample_next <= sample_end) {
+                unpaced = g_cand == C_UNP ||
+                          lib_unpaced(sample_first, sample_next - sample_first, g_sample_units, &charged);
+            }
+            if (unpaced) { // back to back at the line rate (1 Gbit/s: 12.3 us a datagram)
+                if (now + STEP_NS <= line_free_ns) {
+                    break;
+                }
+                unit = sample_next++;
+            } else {
+                if (now < next_send_ns || (g_cand == C_LIB && now < lt_.wait_until)) {
+                    break;
+                }
+                if (g_cand == C_UNP && now + STEP_NS <= line_free_ns) {
+                    break;
+                }
+                for (int64_t u = sample_first; u < sample_next; u++) {
+                    if (want_repair_[u] && !got_[u] && now - last_sent_[u] > srtt + srtt / 2U &&
+                        sample_next > sample_end) {
+                        unit = u;
+                        repair = true;
+                        break;
+                    }
+                }
+                if (unit < 0 && g_cand == C_LIB && g_opt_tail && sample_next > sample_end &&
+                    lt_.tail_sent < LIB_TAIL) {
+                    unit = sample_end - (int64_t)(LIB_TAIL - 1U - lt_.tail_sent);
+                    lt_.tail_sent++;
+                    tail = true;
+                }
+                if (unit < 0 && sample_next <= sample_end) {
+                    unit = sample_next++;
+                }
+                if (unit < 0) {
                     break;
                 }
             }
-            if (unit < 0 && sample_next <= sample_end) {
-                unit = sample_next++;
-            }
-            if (unit < 0) {
-                break;
-            }
-            if (qn + 1U >= MAX_Q || qn >= g_limit_pkts) {
+            if (link_loses(L)) {
+                R.dropped++;
+            } else if (qn + 1U >= MAX_Q || qn >= g_limit_pkts) {
                 R.dropped++;
             } else {
-                queue_[qt] = (struct pkt) {now, UNIT_WIRE, unit, 0, 0};
+                queue_[qt] = (struct pkt) {now, UNIT_WIRE, unit, 0, 0, 0, 0};
                 qt = (qt + 1U) % MAX_Q;
                 qn++;
             }
+            line_free_ns = (line_free_ns > now ? line_free_ns : now) + LINE_NS_PER_UNIT;
             last_sent_[unit] = now;
             want_repair_[unit] = 0;
             R.sent_units++;
-            R.repair_units += repair ? 1U : 0U;
-            cand_note_send(now, UNIT_WIRE, repair, !repair);
+            R.repair_units += (repair || tail) ? 1U : 0U;
+            R.tail_units += tail ? 1U : 0U;
+            cand_note_send(now, UNIT_WIRE, repair || tail, !repair && !tail);
+            if (g_cand == C_LIB) {
+                int64_t off = unit - sample_first;
+                if (repair && !repaired_[unit]) {
+                    repaired_[unit] = 1;
+                    if (off < (int64_t)lt_.burst) {
+                        lt_.head_lost++;
+                    } else {
+                        lt_.paced_lost++;
+                    }
+                } else if (!repair && !tail && !unpaced) {
+                    lt_.paced_sent++;
+                }
+                bool train_end = !repair && !tail &&
+                                 ((lt_.k != 0 && off == (int64_t)lt_.k - 1) || (lt_.rt_hi != 0 && off == lt_.rt_hi - 1));
+                if (train_end) { // the TRAIN HEARTBEAT follows the train's last datagram
+                    lt_.open = true;
+                    lt_.open_k = lt_.k;
+                    if (ap_.train_est_bps == 0 && !lt_.waited) {
+                        lt_.waited = true;
+                        lt_.wait_until = now + 200 * MS;
+                    }
+                    R.solicits++;
+                    if (!link_loses(L) && qn + 1U < MAX_Q && qn < g_limit_pkts) {
+                        queue_[qt] = (struct pkt) {now, SOLICIT_WIRE, -1, now, unit, 0, 1};
+                        qt = (qt + 1U) % MAX_Q;
+                        qn++;
+                    }
+                }
+            }
+            if (g_cand == C_UNP && !repair && unit == sample_end) {
+                next_solicit_ns = now; // the HEARTBEAT after the last original
+                solicit_open = false;
+            }
+            if (unpaced) {
+                if (charged && g_cand == C_LIB) {
+                    next_send_ns = (next_send_ns > now ? next_send_ns : now) +
+                                   ((uint64_t)UNIT_WIRE * 8ULL * SEC) / (pace != 0 ? pace : 1U);
+                }
+                continue;
+            }
             uint64_t gap = ((uint64_t)UNIT_WIRE * 8ULL * SEC) / (rate != 0 ? rate : 1U);
             if (next_send_ns + MS < now) {
                 next_send_ns = now; // idle: no catching up in a burst
@@ -1113,16 +1370,17 @@ static void run(void) {
         if (solicit_open && now - last_solicit_ns > 100 * MS) {
             solicit_open = false;
         }
-        if (sampling && now >= next_solicit_ns && !solicit_open) {
-            uint64_t rtprop = g_cand == C_ADAPT ? ap_rtprop_ns(&ap_) : srtt;
-            next_solicit_ns = now + (rtprop < 5 * MS ? 5 * MS : rtprop);
+        bool may_solicit = g_cand != C_UNP || sample_next > sample_end; // C_UNP: HEARTBEATs after the last original
+        if (sampling && may_solicit && now >= next_solicit_ns && !solicit_open) {
+            uint64_t rtprop = (g_cand == C_ADAPT || g_cand == C_LIB) ? ap_rtprop_ns(&ap_) : srtt;
+            next_solicit_ns = now + (g_cand == C_UNP ? 100 * MS : (rtprop < 5 * MS ? 5 * MS : rtprop));
             solicit_open = true;
             last_solicit_ns = now;
-            if (qn + 1U < MAX_Q && qn < g_limit_pkts) {
-                queue_[qt] = (struct pkt) {now, SOLICIT_WIRE, -1, now, sample_next - 1};
+            R.solicits++;
+            if (!link_loses(L) && qn + 1U < MAX_Q && qn < g_limit_pkts) {
+                queue_[qt] = (struct pkt) {now, SOLICIT_WIRE, -1, now, sample_next - 1, 0, 0};
                 qt = (qt + 1U) % MAX_Q;
                 qn++;
-                R.solicits++;
             }
         }
         // 4. the link serves its queue at its rate
@@ -1132,16 +1390,6 @@ static void run(void) {
             qh = (qh + 1U) % MAX_Q;
             qn--;
             credit -= (int64_t)p.wire * 8;
-            uint32_t loss_now = L->loss_ppm;
-            if (g_ge) {
-                uint32_t flip = rnd();
-                ge_bad = ge_bad ? flip >= g_ge_r : flip < g_ge_p;
-                loss_now = ge_bad ? g_ge_bad : g_ge_good;
-            }
-            if (loss_now != 0 && rnd() < loss_now) {
-                R.dropped++;
-                continue;
-            }
             uint64_t at = now + L->delay_ns;
             at = at < last_fwd_at ? last_fwd_at : at; // no reordering: a delay decrease compresses the flight
             last_fwd_at = at;
@@ -1162,6 +1410,7 @@ static void run(void) {
             pending_[i] = pending_[--pend_n];
             uint64_t held_now = 0, mark_now = 0;
             reader_report(sample_first, sample_end, delivered_units, now, srtt + srtt / 2U, &held_now, &mark_now);
+            uint32_t span8 = lib_take_span();
             R.fb_bytes += ACKNACK_WIRE;
             R.reports++;
             if (!(L->loss_ppm >= 1000000U) && rnd() >= L->loss_ppm && rn + 1U < MAX_DELAY) {
@@ -1169,7 +1418,8 @@ static void run(void) {
                 at = at < last_rev_at ? last_rev_at : at;
                 last_rev_at = at;
                 rev_[rt] = (struct flight) {
-                    at, (struct pkt) {q.solicit_ns, 0, (int64_t)held_now, (uint64_t)q.last_unit, (int64_t)mark_now}};
+                    at, (struct pkt) {q.solicit_ns, 0, (int64_t)held_now, (uint64_t)q.last_unit, (int64_t)mark_now,
+                                      span8, 0}};
                 rt = (rt + 1U) % MAX_DELAY;
                 rn++;
             }
@@ -1192,6 +1442,7 @@ static void run(void) {
                     uint64_t held_now = 0, mark_now = 0;
                     reader_report(sample_first, sample_end, delivered_units, now, srtt + srtt / 2U, &held_now,
                                   &mark_now);
+                    uint32_t span8 = lib_take_span();
                     R.fb_bytes += ACKNACK_WIRE;
                     R.reports++;
                     if (!(L->loss_ppm >= 1000000U) && rnd() >= L->loss_ppm) {
@@ -1199,7 +1450,8 @@ static void run(void) {
                         at = at < last_rev_at ? last_rev_at : at;
                         last_rev_at = at;
                         rev_[rt] = (struct flight) {
-                            at, (struct pkt) {0, 0, (int64_t)held_now, (uint64_t)highest_got, (int64_t)mark_now}};
+                            at, (struct pkt) {0, 0, (int64_t)held_now, (uint64_t)highest_got, (int64_t)mark_now,
+                                              span8, 0}};
                         rt = (rt + 1U) % MAX_DELAY;
                         rn++;
                     }
@@ -1229,8 +1481,16 @@ static void run(void) {
                             tr_ready = true; // the paced part follows: the train is over
                         }
                     }
+                    if (g_cand == C_LIB && !lt_.rx_closed && p.unit >= lt_.rx_lo && p.unit < lt_.rx_hi) {
+                        if (lt_.rx_n == 0) {
+                            lt_.rx_first = ts;
+                        }
+                        lt_.rx_n++;
+                        lt_.rx_last = ts;
+                    }
                     got_[p.unit] = 1;
                     delivered_units++;
+                    R.delivered_units++;
                     if (p.unit >= sample_first && p.unit <= sample_end) {
                         sample_got++;
                     }
@@ -1268,7 +1528,10 @@ static void run(void) {
                     cur_grp = (struct grp) {p.enq_ns, ts, p.wire};
                 }
             } else if (pend_n < 64U) {
-                uint64_t poll_at = ((now / TICK_NS) + 1U) * TICK_NS;
+                if (p.train) {
+                    lt_.rx_closed = true; // the TRAIN HEARTBEAT: the next ACKNACK carries the span
+                }
+                uint64_t poll_at = ((now / g_tick_ns) + 1U) * g_tick_ns;
                 pending_[pend_n++] = (struct flight) {poll_at, p};
             }
         }
@@ -1335,6 +1598,15 @@ static void run(void) {
                 cf.rtt_ns = rtt;
             }
             cand_cur(&cf);
+            if (g_cand == C_LIB && f.pkt.span8 != 0 && lt_.open) {
+                uint64_t span_ns = (uint64_t)f.pkt.span8 * 8000ULL;
+                uint64_t bps = (uint64_t)(lt_.open_k - 1U) * UNIT_WIRE * 8ULL * SEC / span_ns;
+                (void)ap_train_sample(&ap_, now, lt_.round, bps, span_ns);
+                lt_.open = false;
+                lt_.misses = 0;
+                lt_.wait_until = 0;
+                R.train_answers++;
+            }
         }
         while (en != 0 && enhq_[eh].at_ns <= now) {
             struct enh e = enhq_[eh].e;
@@ -1350,6 +1622,9 @@ static void run(void) {
             R.samples_done++;
             R.got_bits += (double)sample_total * UNIT_WIRE * 8.0;
             sampling = false;
+            if (g_cand == C_LIB) {
+                lib_sample_end();
+            }
         }
     }
     R.enh_size = 0;
@@ -1450,6 +1725,20 @@ static enum cand parse_cand(const char* s, uint64_t* start) {
         return C_TRAIN1T;
     if (strcmp(b, "traint") == 0)
         return C_TRAINT;
+    if (strcmp(b, "unp") == 0)
+        return C_UNP;
+    if (strncmp(b, "lib", 3) == 0) { // lib, lib100, lib+bts, lib100+bts ...
+        const char* o = strchr(b, '+');
+        g_share_base = (uint64_t)(isdigit((unsigned char)b[3]) ? atoi(b + 3) : 97);
+        for (; o != NULL && *o != 0; o++) {
+            g_opt_burst |= *o == 'b';
+            g_opt_tail |= *o == 't';
+            g_opt_tick |= *o == 'f';
+            g_opt_share |= *o == 's';
+            g_opt_retrain |= *o == 'r';
+        }
+        return C_LIB;
+    }
     fprintf(stderr, "unknown candidate %s\n", s);
     exit(2);
 }
@@ -1473,6 +1762,8 @@ int main(int argc, char** argv) {
     lcg_ = g_seed;
     g_ap_start_max = g_start_bps;
     g_ap_sparse = g_enh ? 0U : 12U;
+    g_ap_train_pct = g_share_base;
+    g_tick_ns = g_cand == C_UNP ? MS : (g_opt_tick ? 2 * MS : TICK_NS);
     run();
     double up, down;
     int nu, nd;
@@ -1487,7 +1778,8 @@ int main(int argc, char** argv) {
     }
     double dur_s = (double)g_dur_ns / 1e9;
     printf("med=%.3f in30=%.1f over13=%.1f under07=%.1f over3=%.2f slow10=%.2f gp=%.3f q100=%.2f retx=%.2f fb=%.0f "
-           "sent=%llu started=%u done=%u undeliv=%u late=%u up=%.2f down=%.2f nup=%d ndown=%d startup=%.1f lat=",
+           "sent=%llu started=%u done=%u undeliv=%u late=%u up=%.2f down=%.2f nup=%d ndown=%d startup=%.1f "
+           "wire=%.4f tailx=%llu trains=%llu answers=%llu lat=",
            median_ratio(), pct_hist(70, 131), pct_hist(131, 512), pct_hist(0, 70),
            R.steps_counted != 0 ? 100.0 * (double)R.over3_steps / (double)R.steps_counted : 0.0,
            R.active_steps != 0 ? 100.0 * (double)R.frozen_steps / (double)R.active_steps : 0.0,
@@ -1495,7 +1787,8 @@ int main(int argc, char** argv) {
            R.active_steps != 0 ? 100.0 * (double)R.qdelay100_steps / (double)R.active_steps : 0.0,
            R.sent_units != 0 ? 100.0 * (double)R.repair_units / (double)R.sent_units : 0.0, (double)R.fb_bytes / dur_s,
            (unsigned long long)R.sent_units, R.samples_started, R.samples_done, undeliv, late, up, down, nu, nd,
-           startup_s());
+           startup_s(), R.delivered_units != 0 ? (double)R.sent_units / (double)R.delivered_units : 0.0,
+           (unsigned long long)R.tail_units, (unsigned long long)R.trains, (unsigned long long)R.train_answers);
     for (uint32_t i = 0; i < n; i++) {
         printf("%s%.1f", i != 0 ? "," : "", lat[i]);
     }
