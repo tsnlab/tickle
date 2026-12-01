@@ -728,7 +728,7 @@ round trip sample sparsity beyond the one calibrated parameter, repairs delaying
 ### 26.5 Seed-averaged model in the Pi-like configuration (supersedes the single-run table of 26.3)
 
 The single-run comparison of 26.3 was too noisy to rank anything: the same variant moves by 5-15 points with the loss seed. The model was therefore (a) calibrated further and (b) run with **6 seeds**
-(`model/run_model.sh`, which rebuilds everything from `tests/test_adaptive_pacing.c` and a patch of `pacing_adaptive.h`; the library is not changed).
+(`examples/perf_hil/experiments/adaptive_pacing/model/run_model.sh`, on the branch `ab/algo-2.3`; research tooling, not on the release branch; it rebuilds everything from `tests/test_adaptive_pacing.c` and a patch of `pacing_adaptive.h`; the library is not changed).
 Pi-like configuration: one round trip sample in 12 accepted (the Pi: 13-25 % of the rounds), reader reports bunched at a 8 ms tick, **repairs deferred behind the paced send** (as `pace_repair_allowed()`
 does; without it the model has no lumps in its delivery readings). Averaged over the six dynamic patterns (P5a, P5b, P7, P6, P3, P4) its numbers are those of the Pi's: 128 KiB in +-30 % 59 % (Pi 58 %), over 1.3x
 24 % (Pi 22 %), under 0.7x 17 % (Pi 20 %); 1 MiB 61 % (Pi 62 %), 19 % (Pi 9 %), 20 % (Pi 29 %). The 1 MiB over-capacity is more than the Pi's and the under-capacity less; the model's static links
@@ -778,7 +778,7 @@ BBR-class estimators (the current ADAPTIVE is one) are built for a dense stream 
 
 ### 27.2 Method
 
-`examples/perf_hil/experiments/adaptive_pacing/algosim/` (27.8): `algosim.c`, a packet-level model with a 100 us clock. It is the link of `tests/test_adaptive_pacing.c` (paced sender, drop-tail queue served at the link rate, a reader that answers solicitations at its 8 ms poll tick, watermark ACKNACKs, repairs deferred behind the paced send) generalised to a schedule of rate, one-way delay and loss, a packet-count queue limit, outages (100% loss), a Gilbert-Elliott loss state (N4: netem `gemodel 1% 15% 60% 0.5%`), a lossy reverse path, and optional stress (27.5). The control, ADAPTIVE (`448b685f`), runs **unmodified** (`include/tickle/pacing_adaptive.h` plus two knobs: the start-rate ceiling and the decimation of round trip samples to the Pi's 1 in 12). Where the model can be checked against the Pi it agrees (ADAPTIVE without a prior, 128 KiB, N3: p50 73 ms in the Pi's 5G run, 73 ms here; N2 55 ms there, 65 ms here; the rate under 0.7x of the capacity for 84-100% of the time on N2/N3 there, 83-100% here), but it is not tuned to them.
+`examples/perf_hil/experiments/adaptive_pacing/algosim/` (27.8; on the branch `ab/algo-2.3`; research tooling, not on the release branch): `algosim.c`, a packet-level model with a 100 us clock. It is the link of `tests/test_adaptive_pacing.c` (paced sender, drop-tail queue served at the link rate, a reader that answers solicitations at its 8 ms poll tick, watermark ACKNACKs, repairs deferred behind the paced send) generalised to a schedule of rate, one-way delay and loss, a packet-count queue limit, outages (100% loss), a Gilbert-Elliott loss state (N4: netem `gemodel 1% 15% 60% 0.5%`), a lossy reverse path, and optional stress (27.5). The control, ADAPTIVE (`448b685f`), runs **unmodified** (`include/tickle/pacing_adaptive.h` plus two knobs: the start-rate ceiling and the decimation of round trip samples to the Pi's 1 in 12). Where the model can be checked against the Pi it agrees (ADAPTIVE without a prior, 128 KiB, N3: p50 73 ms in the Pi's 5G run, 73 ms here; N2 55 ms there, 65 ms here; the rate under 0.7x of the capacity for 84-100% of the time on N2/N3 there, 83-100% here), but it is not tuned to them.
 
 **Feedback models.** (a) *Current*: what the library has, with a round trip sample in 1 of 12 rounds (candidates read the held count, the watermark, the sparse round trip). (b) *Enhanced*: (a) plus a receiver report every 100 ms while data arrives, with the fields each candidate needs (arrival time of the first and last datagram and the bytes in the interval, a 15-sample minimum of the relative one-way delay, new gaps, 5 ms send-group arrival times for GCC, an exact round trip echo; for the train candidates, the first and last arrival of the sample's head). The report is delayed by the one-way delay and may be lost like any datagram. TRAIN1 reads one report per sample instead.
 
@@ -803,7 +803,7 @@ BBR-class estimators (the current ADAPTIVE is one) are built for a dense stream 
 
 ### 27.3 Results, one table per workload family
 
-Each cell is 128 KiB / 1 MiB. `-a` = the current feedback, `-b` = the enhanced feedback. Tables of every candidate including the `_hi` variants, the per-workload numbers and the raw cells are in `algosim/results/`.
+Each cell is 128 KiB / 1 MiB. `-a` = the current feedback, `-b` = the enhanced feedback. Tables of every candidate including the `_hi` variants, the per-workload numbers and the raw cells are in `algosim/results/` on the branch `ab/algo-2.3`.
 
 **Varying bandwidth (P3 P4 P5a P5b P6 P7)**; each cell: 128 KiB / 1 MiB
 
@@ -984,9 +984,11 @@ Everything else the candidates read (the NADA/GCC/BBRv3-b fields) needs this sub
 * The oracle and the fixed arm know the capacity or its mean; TRAIN1 knows neither. The comparison with `fixed` is the one that matters for the recommendation "fixed pacing at 95% of the known bandwidth".
 * NADA, GCC and BBRv3 are re-implementations of the algorithms from their documents, with the deviations of the table in 27.2, not the vendors' code, and tuned by nobody; GCC runs without its probe controller. Their poor result is a statement about a bursty application and these feedback models, not about those algorithms in their home settings.
 * Seeds change the loss draws and the BBR probe timers; the schedules (N1-N4 included) are single draws. 6 seeds per cell.
-* **Guards.** The existing `tests/test_adaptive_pacing.c` checks (frozen state, probe storm, the M2r2/S2r2 replays) pass with the unmodified header, and with a start ceiling of 62.5 Mbit/s (they use caps of 30 Mbit/s and below, so that variant is not stressed by them). They test the ADAPTIVE header, so they do not apply to the other candidates; their model proxies are slow<10% and over>3x in `results/cells.csv`: BBRv3-a is over 3x the capacity 33-45% of the time at 1 MiB (a probe storm), the train candidates 0-3.6% (the outages of N2/N3 and the steps), ADAPTIVE 0-4%.
+* **Guards.** The existing `tests/test_adaptive_pacing.c` checks (frozen state, probe storm, the M2r2/S2r2 replays) pass with the unmodified header, and with a start ceiling of 62.5 Mbit/s (they use caps of 30 Mbit/s and below, so that variant is not stressed by them). They test the ADAPTIVE header, so they do not apply to the other candidates; their model proxies are slow<10% and over>3x in `algosim/results/cells.csv` (on `ab/algo-2.3`): BBRv3-a is over 3x the capacity 33-45% of the time at 1 MiB (a probe storm), the train candidates 0-3.6% (the outages of N2/N3 and the steps), ADAPTIVE 0-4%.
 
 ### 27.8 Reproduce
+
+The model lives on the branch `ab/algo-2.3` (`git checkout ab/algo-2.3`); it is not part of the release branch.
 
 ```
 examples/perf_hil/experiments/adaptive_pacing/algosim/build.sh <repo root> <out dir>     # algosim from the unmodified header
