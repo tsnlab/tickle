@@ -8,6 +8,8 @@ the first round until the rate first sits within +-30 % of capacity for 3 consec
 of the arm below every run of the rival, LOSE = the reverse, else TIE; a run with fewer than 3 delivered samples counts as infinity;
 the A/A VOID rule does not apply, one copy per arm). Usage: wtc_train_score.py <full dir> <rig_results_safe dir> > out.md"""
 import glob, os, re, statistics as st, sys
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from wtc_prematch import prematch  # samples published before the reader matched (coordinator, 2026-12-01)
 F, R = sys.argv[1], sys.argv[2]
 # optional: the earlier full run whose fixed 95 % arm (RS, P3-P7) is reused, and whose AUTO / fmtu arms are the comparison column
 # argv[3:]: earlier full runs to compare against, as label=dir (or a bare dir, label "prev"); the fixed 95 % arm (RS, P3-P7) is reused from
@@ -157,11 +159,12 @@ for size, sd in (("rl128k", "128 KiB"), ("rl1m", "1 MiB")):
         per = {}; rows = []
         for arm in ARMS:
             runs = sorted(arm_glob(w, size, arm))
-            pooled = []; pooled_s = []; summ = False; meds = []; und = 0; pub = 0; rtx = []; first = []; trk = []; sets = []
+            pooled = []; pooled_s = []; summ = False; meds = []; und = 0; pmt = 0; pub = 0; rtx = []; first = []; trk = []; sets = []
             for d in runs:
                 b = d[:-5]; n = kv(b + ".near"); fa = kv(b + ".far")
                 p = int(float(n.get("published", 0) or 0)); dl = int(float(fa.get("delivered", fa.get("scored", 0)) or 0))
-                v, f1 = lats(b); pub += p; und += max(0, p - dl)
+                v, f1 = lats(b); pub += p
+                pm, _ = prematch(b, arm, p); pmt += pm; und += max(0, p - dl - pm)  # pre-match samples: own column, not undelivered
                 if not v and dl > 0 and "latency_median_us" in fa:  # old build without per-sample trace: per-run summaries
                     o = off_ms(b); summ = True
                     r50 = unwrap(float(fa["latency_median_us"])) / 1000 - o
@@ -175,7 +178,7 @@ for size, sd in (("rl128k", "128 KiB"), ("rl1m", "1 MiB")):
                     t, s = tracking(b, w); trk += t
                     if s is not None: sets.append(s)
             per[arm] = meds
-            if not runs: rows.append(f"| {arm} | 0 | no data |||||||||"); continue
+            if not runs: rows.append(f"| {arm} | 0 | no data ||||||||||"); continue
             tk = "- | - | - | -"
             if trk:
                 tot = sum(x[1] for x in trk); acc = 0; med = None
@@ -187,11 +190,11 @@ for size, sd in (("rl128k", "128 KiB"), ("rl1m", "1 MiB")):
             stp = f"{f0(st.median(first)) if first else '-'} ms / " + (f"{st.median(sets):.1f} s" if sets else ("-" if (arm not in ('AUTO','fmtu','448b685f') and "@" not in arm) else "never"))
             lat = (f"{f0(st.median(pooled))} / {f0(pct(pooled,90))} / {f0(max(pooled))}" if pooled else
                    (f"{f0(st.median(x[0] for x in pooled_s))} / p99 {f0(st.median(x[1] for x in pooled_s))}† / {f0(max(x[2] for x in pooled_s))}" if pooled_s else "-"))
-            rows.append(f"| {arm} | {len(runs)} | {und}/{pub} | {lat} | {', '.join(f0(m) for m in meds)} | {f0(st.median(rtx)) if rtx else '-'} | {tk} | {stp} |")
+            rows.append(f"| {arm} | {len(runs)} | {und}/{pub} | {lat} | {', '.join(f0(m) for m in meds)} | {f0(st.median(rtx)) if rtx else '-'} | {tk} | {stp} | {pmt} |")
         print(f"\n### {w}, {sd}\n")
         if (w, size) in NOTE: print(f"*Note: {NOTE[(w, size)]}.*\n")
-        print("| arm | runs | undelivered | p50 / p90 / max ms | per-run p50 ms | retx / run | rate/cap median | within +-30 % | >1.3x | <0.7x | start-up: first sample / settle |")
-        print("|---|---|---|---|---|---|---|---|---|---|---|")
+        print("| arm | runs | undelivered | p50 / p90 / max ms | per-run p50 ms | retx / run | rate/cap median | within +-30 % | >1.3x | <0.7x | start-up: first sample / settle | pre-match (excluded) |")
+        print("|---|---|---|---|---|---|---|---|---|---|---|---|")
         for r in rows: print(r)
         vs = []
         for a in ("AUTO", "fmtu"):

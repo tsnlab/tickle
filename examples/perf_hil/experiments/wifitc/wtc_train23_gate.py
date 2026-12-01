@@ -2,7 +2,8 @@
 """2.3.0 smoke gate (coordinator, 2026-12-01). Inputs: the scorer's markdown (FRESH_DDS=1, compared against 519fd93f) and
 wtc_tap_read.py's JSON. Gate: 0 samples undelivered (TickLE arms); S1 1 MiB p50 <= 2,304 ms on both arms; no cell's p50 more than max(2 %, 1 ms)
 above 519fd93f's (median of its per-run p50) on the same arm; TickLE forward bytes per delivered byte <= both DDS arms in every cell;
-TRAIN heartbeats present in every TickLE run. Exit 0 = pass. Usage: wtc_train23_gate.py <score.md> <tap.json>"""
+TRAIN heartbeats present in every TickLE run. "Undelivered" leaves out samples published before the reader matched (the scorer's
+"pre-match (excluded)" column, wtc_prematch.py: excluded only with evidence; a sample sent then lost or abandoned still counts). Exit 0 = pass. Usage: wtc_train23_gate.py <score.md> <tap.json>"""
 import json, re, statistics as st, sys
 md, tj = open(sys.argv[1]).read(), json.load(open(sys.argv[2]))
 SZ = {"128 KiB": "rl128k", "1 MiB": "rl1m"}
@@ -20,7 +21,7 @@ for (w, sz), arms in sorted(cells.items()):
     if "AUTO" not in arms: continue  # a cell of the reused baselines only
     for a in ("AUTO", "fmtu"):
         if a not in arms: fails.append(f"{w}/{sz}/{a}: no run"); continue
-        r = arms[a]; und, pub = map(int, r[2].split("/")); p50 = num(r[3].split(" / ")[0])
+        r = arms[a]; und, pub = map(int, r[2].split("/")); p50 = num(r[3].split(" / ")[0]); pm = r[-1] if len(r) >= 12 else "0"
         if und: fails.append(f"{w}/{sz}/{a}: {und} undelivered")
         prev = arms.get(f"{a}@519fd93f")
         ref = st.median(num(x) for x in prev[4].split(", ")) if prev else None
@@ -28,7 +29,7 @@ for (w, sz), arms in sorted(cells.items()):
         ok = lim is None or p50 <= lim
         if not ok: fails.append(f"{w}/{sz}/{a}: p50 {p50:,.0f} > max(1.02 x, +1 ms) 519fd93f {ref:,.0f}")
         if (w, sz) == ("S1", "rl1m") and p50 > 2304: fails.append(f"S1/rl1m/{a}: p50 {p50:,.0f} > 2,304")
-        lines.append(f"{w:4s} {sz:6s} {a:5s} p50 {p50:8,.0f} ms; 519fd93f {('%.0f' % ref) if ref else '-':>6s}; undelivered {und}/{pub} {'ok' if ok else 'WORSE'}")
+        lines.append(f"{w:4s} {sz:6s} {a:5s} p50 {p50:8,.0f} ms; 519fd93f {('%.0f' % ref) if ref else '-':>6s}; undelivered {und}/{pub}, pre-match excluded {pm} {'ok' if ok else 'WORSE'}")
 tap = {}
 for r in tj:
     if r["fwd"] and r["delivered"]:
