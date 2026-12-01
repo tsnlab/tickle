@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """2.3.0 smoke gate (coordinator, 2026-12-01). Inputs: the scorer's markdown (FRESH_DDS=1, compared against 519fd93f) and
-wtc_tap_read.py's JSON. Gate: 0 samples undelivered (TickLE arms); S1 1 MiB p50 <= 2,304 ms on both arms; no cell's p50 more than 2 %
+wtc_tap_read.py's JSON. Gate: 0 samples undelivered (TickLE arms); S1 1 MiB p50 <= 2,304 ms on both arms; no cell's p50 more than max(2 %, 1 ms)
 above 519fd93f's (median of its per-run p50) on the same arm; TickLE forward bytes per delivered byte <= both DDS arms in every cell;
 TRAIN heartbeats present in every TickLE run. Exit 0 = pass. Usage: wtc_train23_gate.py <score.md> <tap.json>"""
 import json, re, statistics as st, sys
@@ -24,9 +24,9 @@ for (w, sz), arms in sorted(cells.items()):
         if und: fails.append(f"{w}/{sz}/{a}: {und} undelivered")
         prev = arms.get(f"{a}@519fd93f")
         ref = st.median(num(x) for x in prev[4].split(", ")) if prev else None
-        lim = ref * 1.02 if ref else None
+        lim = max(ref * 1.02, ref + 1.0) if ref else None  # max(2 %, 1 ms): the pooled p50 has 1 ms resolution (coordinator, 2026-12-01)
         ok = lim is None or p50 <= lim
-        if not ok: fails.append(f"{w}/{sz}/{a}: p50 {p50:,.0f} > 1.02 x 519fd93f {ref:,.0f}")
+        if not ok: fails.append(f"{w}/{sz}/{a}: p50 {p50:,.0f} > max(1.02 x, +1 ms) 519fd93f {ref:,.0f}")
         if (w, sz) == ("S1", "rl1m") and p50 > 2304: fails.append(f"S1/rl1m/{a}: p50 {p50:,.0f} > 2,304")
         lines.append(f"{w:4s} {sz:6s} {a:5s} p50 {p50:8,.0f} ms; 519fd93f {('%.0f' % ref) if ref else '-':>6s}; undelivered {und}/{pub} {'ok' if ok else 'WORSE'}")
 tap = {}
