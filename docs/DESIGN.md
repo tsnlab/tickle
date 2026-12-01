@@ -325,7 +325,10 @@ what its readers report, holds the queue short, and never goes above `pacing_rat
 `tt_LARGE_SAMPLES`. One estimator per link, fed by every reader on it: the readers' delivered bytes are pooled, the
 round trip is the least over all of them. It reads each ACKNACK's advance in units held, and a large send on an
 adaptive link solicits a report (a HEARTBEAT) now and then, at most once per round trip and per two units of send time,
-so that a clean stream answers. The round trip is read from the send time of the newest unit a report shows received. Small samples, discovery,
+so that a clean stream answers. The round trip is read from the send time of the newest unit a report shows received. Since 2.2.0
+the link's capacity is also measured from a **packet train**: the first 16-40 datagrams of each large sample go back to back, and the reader
+reports their arrival span (section 3, "Reserved bytes given a meaning"); the rate is set to what the span says, and the estimator above keeps the
+queue short between trains (experiments/adaptive_pacing/DESIGN.md section 28). Small samples, discovery,
 HEARTBEATs and ACKNACKs go at once and are counted, as above. No wire change. **Status: EXPERIMENTAL, opt-in; the default is OFF, the WIFI profile stays unpaced and nothing on the wire changes.** Measured only on `tc`/netem links, not on Wi-Fi; the numbers are in "Wi-Fi tuning" (section 14) and RESULTS section 5. With a `pacing_rate` set it is a prior and the cap: the rate starts at 95% of it, and a prior larger than the real link is harmful. Design, model and the plan to validate it: `examples/perf_hil/experiments/adaptive_pacing/DESIGN.md`.
 
 Refused at creation: a `pacing_rate` below `tt_LINK_RATE_MIN` or above the link's `link_rate`, a `pacing_burst` below
@@ -427,10 +430,10 @@ source. `source` is the context id (1-254); `receiver` an id or `tt_SUBMESSAGE_I
 |---:|---|---|---|
 | 1, 7 | *retired* (UPDATE, UPDATE_PART) | - | never reused |
 | 2 | `DATA` | `tt_DataHeader`: endpoint_id, seq_no, timestamp (u32 us), entity_id - 16 B | one sample in one datagram |
-| 3 | `ACKNACK` | endpoint_id, entity_id, sender_entity_id, seq_no, bitmap_words, bitmap[] - 20 + 8/word B | reader's cumulative ack + missing bitmap |
+| 3 | `ACKNACK` | endpoint_id, entity_id, sender_entity_id, seq_no, bitmap_words, reserved (u16: a packet train's arrival span in 8 us units, 0 = none; below), bitmap[] - 20 + 8/word B | reader's cumulative ack + missing bitmap |
 | 4 | `CALLREQUEST` | endpoint_id, seq_no (u16), retry, client_tag - 8 B | service request; client_tag: which Client of its context (0 = untold) |
 | 5 | `CALLRESPONSE` | endpoint_id, seq_no, retry, return_code - 8 B | service response |
-| 6 | `HEARTBEAT` | endpoint_id, first_available_seq_no, last_seq_no, entity_id, flags, summary_interval (2 B), summary_miss_threshold - 20 B | writer's range; `tt_HEARTBEAT_FLAG_LIVELINESS` = manual liveliness assertion; the last 3 B are the sender's discovery timing on a summary (section 5), zero elsewhere |
+| 6 | `HEARTBEAT` | endpoint_id, first_available_seq_no, last_seq_no, entity_id, flags, summary_interval (2 B), summary_miss_threshold - 20 B | writer's range; `tt_HEARTBEAT_FLAG_LIVELINESS` = manual liveliness assertion; `tt_HEARTBEAT_FLAG_TRAIN` (bit 2) = the first K datagrams of a large sample just went back to back, `last_seq_no` is the last of them, FINAL clear (below); the last 3 B are the sender's discovery timing on a summary (section 5), zero elsewhere |
 | 8 | `FRAG_FIRST` | `tt_DataHeader` + frag_count (u8) - 17 B | first fragment of a sample |
 | 9 | `FRAG_CONT` | entity_id, seq_no, frag_index, frag_count (u8) - 10 B | later fragments |
 | 10 | `SHM_DATA` | - | reserved for good; nothing produces it; refused from a socket |
@@ -487,6 +490,14 @@ timing (section 5) in `tt_HeartbeatHeader`'s 3 reserved bytes; the precedent is 
 round trip exactly (`tt_Context.announce_rtt_ns`) however many were outstanding. An older peer sends 0 and ignores what it
 reads, so nothing is timed with it and nothing else changes. Not byte-identical to the parent's for a default context:
 the wire identity tests mask these two bytes and compare the rest.
+
+The same rule gives the **packet train** (2.2.0, `rate_control = tt_RATE_CONTROL_ADAPTIVE`, experiments/adaptive_pacing/DESIGN.md sections 27 and 28):
+`tt_AckNackHeader.reserved`, written 0 by every build and read by none (`tickle.c` writes it at its two encoders and no receive path reads it; checked
+for v2.1.0 and the 2.2.0 head by `tests/compat_train.sh`), carries the arrival span of a train in 8 us units, and bit 2 of `tt_HeartbeatHeader.flags`,
+which receivers test only for FINAL and LIVELINESS, marks the HEARTBEAT that closes it. A writer sends a train, and reads `reserved`, only on an ADAPTIVE
+link and only while it has a train outstanding to that reader; a reader writes a nonzero `reserved` only in the ACKNACK that answers a TRAIN HEARTBEAT whose
+train it stamped whole and in order. A context that is not ADAPTIVE sends today's bytes, byte for byte, and an older peer on either side answers or ignores
+as it always did.
 
 ## 4. Sending: flush, batching and unicast peers
 
@@ -1292,9 +1303,9 @@ another); it cannot help where the link carries less than the sample rate offers
 otherwise; leave `large_fragmentation` at AUTO (IP and MTU modes can each be worse); and test your own link at your own sample size.
 
 **Which mode.** For a link whose rate you know and that stays put, use the fixed rate above (`rate_control` left OFF, which means FIXED at `pacing_rate`).
-For a link whose rate changes, `rate_control = tt_RATE_CONTROL_ADAPTIVE` is available, **experimental and opt-in** (default OFF; no wire change; it needs a build with
-`tt_LARGE_SAMPLES`), and **without a prior**: leave `pacing_rate` 0 (and `link_rate` at its default) and it searches for the rate the readers report delivered and
-holds the queue short. A `pacing_rate` set under ADAPTIVE is both the prior and the cap (the rate starts at 95% of it and never goes above it). Give one only when it is
+For a link whose rate changes, `rate_control = tt_RATE_CONTROL_ADAPTIVE` is available, **experimental and opt-in** (default OFF; no wire version change; it needs a
+build with `tt_LARGE_SAMPLES`), and **without a prior**: leave `pacing_rate` 0 (and `link_rate` at its default) and it measures the link's capacity from a packet
+train at the head of each large sample, paces at it, and holds the queue short between trains. A `pacing_rate` set under ADAPTIVE is both the prior and the cap (the rate starts at 95% of it and never goes above it). Give one only when it is
 the sustained bandwidth, as for the fixed rate; `rate_min_rate` and `rate_queue_ns` stay at their defaults unless you measure otherwise.
 
 **A prior larger than the real link is harmful**, with a fixed rate and with ADAPTIVE. On the emulated 4 Mbit/s links, ADAPTIVE with a 30 Mbit/s prior delivered 1-11 of 15
@@ -1305,6 +1316,13 @@ a 30 Mbit/s prior delivered 27 of 33 samples in the 4 Mbit/s phase (p50 8.8 s, a
 no real wireless hardware was used). Links: M1 30 Mbit/s, 5 ms each way, 1% loss; M2 30 Mbit/s, 20 ms each way, bursty loss; S1 and S2 the same at 4 Mbit/s. Full tables: RESULTS section 5.
 - Fixed pacing at 95% of the carried rate scored **65 WIN / 31 TIE / 0 LOSE / 16 VOID** against Fast DDS and CycloneDDS (112 verdicts); the unpaced default had LOSEs. 95% is the top of the
   range tested (75-95%), not a found optimum.
+- **ADAPTIVE as 2.2.0 ships it (packet-train capacity estimation, library `519fd93f`; RESULTS section 5, 180 runs, 0 undelivered)**: over 15 workloads (rate step,
+  5G-like N1-N4, varying P3-P7, static M1 M2 S1 S2), WIN / TIE / LOSE against CycloneDDS 14/1/0 and 13/2/0 at 1 MiB (AUTO / forced MTU), 8/5/2 at 128 KiB;
+  against Fast DDS 15/0/0 at 1 MiB, 9/6/0 at 128 KiB; against the fixed 95% rate 3-7 WIN and 3-6 LOSE per arm and size; against the estimator before the
+  packet train (`448b685f`) 5-10 WIN, one LOSE (S1 1 MiB, +1%). 5G-like N2 1 MiB p50 66-73 ms against 221 before. **It does not win in all cases against the
+  DDS stacks, and that is not claimed** (128 KiB N2 and P7 lose to CycloneDDS); it repairs more than the 95% build on some lossy links (1 MiB S2, N4, RS, P4);
+  under AUTO fragmentation the first train comes with the second sample (about 4 s at 0.25 Hz). **The fixed rate at 95% of a known bandwidth is still the best
+  choice when the bandwidth is known.** Emulation only, one reader, 3 runs per cell. The bullets below are the estimator before the packet train (`448b685f`).
 - ADAPTIVE without a prior, on the static links, did not beat the fixed rate (54 / 32 / 1 / 25). On a link stepped 30 -> 4 -> 30 Mbit/s (library `448b685f`, 12 runs at 1 MiB) it followed the change:
   1 MiB p50 338 / 2,269 / 327 ms by phase (CycloneDDS 818 / 2,541 / 818; Fast DDS 1,086 / 23,727 / 1,948; the fixed rate set for the fast link 324 / 6,062 / 324), which no single fixed rate does.
 - **Six time-varying patterns, 144 runs** (RESULTS section 5): against CycloneDDS 8 WIN / 3 TIE / 1 LOSE, against Fast DDS 10 / 0 / 2 (both together 18 / 3 / 3 of 24), **against the fixed 95%: 1 / 2 / 9: the fixed rate is the best
@@ -1312,8 +1330,8 @@ no real wireless hardware was used). Links: M1 30 Mbit/s, 5 ms each way, 1% loss
 - Its limits: it follows slow changes within +-30% of the capacity 72-77% of the time, a 20 s sawtooth 31-49%, and it is over the capacity 33-66% of the time in every pattern; the worst 1 MiB tails are 12-22 s; after a step down it
   needs 17 s to recover at 1 MiB (CycloneDDS 3 s), after a step up 24 s at 128 KiB (the DDS stacks 2 s, the fixed rate 4 s); the rate swings widely; one flow and one reader, one loss pattern, 3 to 12 runs per cell. **Faster
   tracking of bandwidth changes is deferred** (not in 2.2.0; the causes found in the traces and the candidate designs are in `examples/perf_hil/experiments/adaptive_pacing/DESIGN.md`, section 26). An emulation; not Wi-Fi, not 5G.
-- **Synthetic 5G-like links N1-N4, 96 runs** (RESULTS section 5; 100-200 Mbit/s class, library `448b685f`, a `tc`/netem emulation, symmetric, one reader, 3 runs per cell, the fixed arm told the schedule mean, DDS profiles of the earlier stages with `maxMessageSize` 1472, N3 delay changes can reorder): ADAPTIVE without a prior against CycloneDDS 0 WIN / 4 TIE / 4 LOSE, against Fast DDS 3 / 1 / 4 (both together
-  3 / 5 / 8 of 16), against the fixed rate 0 / 1 / 7 of 8; worst tail N3 1 MiB, 1 of 45 undelivered, 18.7 s. **It is not competitive there**: at 128 KiB on N2 and N3 its rate sits at 16-19% of the capacity (cause not established: an offline model with a 62.5 Mbit/s start rate does not reproduce an improvement, N3 128 KiB 75 against 73 ms, so the 8 Mbit/s start rate is probably not the only cause; the model matches the Pi's numbers closely but is not Pi evidence). Use fixed pacing at about 95% of the known bandwidth; ADAPTIVE is an opt-in experiment for Wi-Fi-class (about 30 Mbit/s) links, not for high-rate links.
+- On the synthetic 5G-like links N1-N4 the `448b685f` estimator was not competitive (against CycloneDDS 0 / 4 / 4, Fast DDS 3 / 1 / 4); that finding is
+  about that estimator, and 2.2.0's packet train is the answer to it (first bullet).
 
 ## 15. Configuration reference
 

@@ -580,6 +580,126 @@ Unpaced TickLE (the default), 1 MiB p50: M1 1127, M2 3255, S1 5907, S2 14108 ms.
 tested range, not a found optimum** (97-100% was not tested). The TIEs and VOIDs are delivery at 100% on both sides, p99 outliers (one run in ten has a
 lost tail waiting a repair round) and 128 KiB p50 where CycloneDDS's fastest runs already sit at the link's serialization floor.
 
+#### ADAPTIVE in 2.2.0: packet-train capacity estimation (library `519fd93f`, 180 runs)
+
+What 2.2.0 ships as `rate_control = tt_RATE_CONTROL_ADAPTIVE` (opt-in, **experimental**, default OFF; no wire version change, DESIGN section 3): the
+estimator of `448b685f` (the subsections below) plus a **packet train** - the first K (16-40) datagrams of each large sample go back to back, a HEARTBEAT
+with the TRAIN flag follows, the reader answers with their arrival span in the ACKNACK's reserved field, and the rate is set to the capacity that span
+says (`examples/perf_hil/experiments/adaptive_pacing/DESIGN.md` sections 27-28: the selection, the design, the three smoke rounds that shaped it, and the tuning round).
+Rig: the two Pi 5, `tc netem` in two namespaces joined by a GRE tap; 15 workloads - the rate step (RS), the 5G-like N1-N4, the varying-bandwidth P3-P7,
+the static M1, M2, S1, S2 - at 128 KiB and 1 MiB, 0.25 Hz, one publisher and one reader, 3 runs per cell and arm; two arms: `large_fragmentation`
+AUTO, and forced MTU ("fmtu"). The comparison columns (ADAPTIVE `448b685f`, the fixed rate at 95% of the schedule's mean, CycloneDDS 0.10.5, Fast DDS
+2.14.6 with `maxMessageSize` 1472) are the earlier runs of the same cells (‡ = the `7c6e4fe3` build); "86e92d39" is the build before the tuning round
+(the rate at 95% of the train's estimate, against 100% in `519fd93f`). **0 of 180 runs left a sample undelivered.** Reports
+`WIFI_5G_TRAIN_ADAPTIVE_R2_2026-12-01.md` (this build) and `WIFI_5G_TRAIN_ADAPTIVE_2026-11-30.md` (86e92d39); data `~/rig_results_safe/wtc_train5_20261130`
+and `~/rig_results_safe/wtc_train4_20261130`.
+
+Strict per-run p50 verdicts, WIN / TIE / LOSE over the 15 workloads (the last column: the same arm of 86e92d39):
+
+| payload | arm | vs CycloneDDS | vs Fast DDS | vs fixed 95 % | vs ADAPTIVE 448b685f | vs the same arm of the previous run |
+|---|---|---|---|---|---|---|
+| 128 KiB | AUTO | 8/5/2 | 9/6/0 | 3/6/6 | 5/10/0 | 3/11/1 |
+| 128 KiB | fmtu | 8/5/2 | 9/6/0 | 6/6/3 | 6/9/0 | 5/10/0 |
+| 1 MiB | AUTO | 14/1/0 | 15/0/0 | 5/7/3 | 10/4/1 | 5/10/0 |
+| 1 MiB | fmtu | 13/2/0 | 15/0/0 | 7/5/3 | 8/6/1 | 7/8/0 |
+
+##### 128 KiB: p50 ms (pooled) and verdicts
+
+| workload | AUTO | fmtu | 448b685f | fixed 95 % | CycloneDDS | Fast DDS | AUTO / fmtu at 86e92d39 | AUTO vs C/F/X/448/prev | fmtu vs C/F/X/448/prev |
+|---|---|---|---|---|---|---|---|---|---|
+| RS | 53 | 52 | 84 | 60 | 59 | 91 | 53 / 54 | T/W/W/T/T | T/W/W/T/T |
+| N1 | 42 | 41 | 37 | 35 | 38 | 42 | 39 / 40 | T/T/L/T/T | T/T/T/T/T |
+| N2 | 15 | 14 | 55 | 15 | 14 | 14 | 16 / 19 | L/T/W/W/W | L/T/W/W/W |
+| N3 | 26 | 27 | 73 | 24 | 27 | 27 | 29 / 26 | T/T/L/W/T | T/T/L/W/T |
+| N4 | 125 | 121 | 147 | 109 | 123 | 116 | 118 / 122 | T/T/L/T/T | T/T/T/W/T |
+| P7 | 78 | 84 | 85 | 71 | 74 | 131 | 83 / 77 | L/W/L/W/T | L/W/L/T/T |
+| S1 | 281 | 281 | 281 ‡ | 292 | 307 | 3,574 | 291 / 287 | W/W/W/T/W | W/W/W/T/W |
+| M2 | 82 | 82 | 92 | 76 | 99 | 106 | 84 / 98 | T/W/T/T/T | T/W/T/T/T |
+| P3 | 89 | 84 | 95 | 89 | 101 | 162 | 85 / 81 | W/W/T/T/T | W/W/T/T/T |
+| P4 | 66 | 64 | 76 | 70 | 82 | 131 | 69 / 68 | W/W/T/T/T | W/W/W/W/W |
+| P5a | 94 | 83 | 105 | 71 | 114 | 91 | 88 / 87 | W/T/L/T/T | W/T/T/W/T |
+| P5b | 93 | 84 | 104 | 72 | 113 | 92 | 87 / 87 | W/T/L/W/L | W/T/L/T/T |
+| P6 | 42 | 42 | 44 | 45 | 55 | 91 | 44 / 43 | W/W/T/T/T | W/W/W/T/W |
+| M1 | 42 | 42 | 46 | 44 | 55 | 89 | 43 / 43 | W/W/T/T/T | W/W/W/W/W |
+| S2 | 321 | 310 | 350 ‡ | 321 | 438 | 2,319 | 328 / 338 | W/W/T/W/W | W/W/T/T/T |
+
+##### 128 KiB: undelivered, retransmissions per run, rate tracking (within +-30 % / >1.3x / <0.7x), start-up settle
+
+| workload | undeliv. AUTO / fmtu / 448 | retx AUTO / fmtu / 448 / fixed / AUTO@86e / fmtu@86e | AUTO tracking | fmtu tracking | 448 tracking | settle AUTO / fmtu / 448 |
+|---|---|---|---|---|---|---|
+| RS | 0/102 / 0/102 / 0/170 | 43 / 37 / 46 / 43 / 41 / 38 | 88 % / 1 % / 11 % | 69 % / 19 % / 12 % | 55 % / 23 % / 21 % | 4.0 s / 0.0 s / 4.0 s |
+| N1 | 0/135 / 0/135 / 0/135 | 27 / 21 / 40 / 37 / 30 / 19 | 35 % / 11 % / 54 % | 32 % / 17 % / 52 % | 27 % / 14 % / 59 % | 8.0 s / 4.0 s / 32.0 s |
+| N2 | 0/135 / 0/135 / 0/135 | 45 / 6 / 47 / 55 / 95 / 98 | 69 % / 0 % / 31 % | 66 % / 34 % / 1 % | 0 % / 16 % / 84 % | 8.0 s / 4.0 s / never |
+| N3 | 0/135 / 0/135 / 0/135 | 10 / 4 / 50 / 55 / 55 / 3 | 73 % / 0 % / 27 % | 82 % / 0 % / 18 % | 0 % / 0 % / 100 % | 24.1 s / 8.0 s / never |
+| N4 | 0/135 / 0/135 / 0/135 | 200 / 126 / 180 / 151 / 177 / 165 | 41 % / 7 % / 52 % | 47 % / 8 % / 45 % | 33 % / 10 % / 57 % | 20.0 s / 4.0 s / 16.0 s |
+| P7 | 0/135 / 0/135 / 0/135 | 58 / 46 / 52 / 48 / 51 / 50 | 52 % / 25 % / 24 % | 40 % / 31 % / 29 % | 50 % / 27 % / 23 % | 4.0 s / 0.0 s / 8.0 s |
+| S1 | 0/45 / 0/45 / 0/75 | 23 / 17 / 42 / 15 / 30 / 15 | 74 % / 26 % / 0 % | 92 % / 8 % / 0 % | 80 % / 13 % / 7 % | 4.1 s / 0.1 s / 16.1 s |
+| M2 | 0/45 / 0/45 / 0/45 | 43 / 50 / 42 / 44 / 35 / 58 | 30 % / 0 % / 70 % | 57 % / 0 % / 43 % | 2 % / 0 % / 98 % | 8.1 s / 12.0 s / never |
+| P3 | 0/135 / 0/135 / 0/135 | 48 / 36 / 49 / 47 / 47 / 38 | 92 % / 2 % / 6 % | 96 % / 0 % / 4 % | 76 % / 9 % / 15 % | 4.0 s / 0.0 s / 4.0 s |
+| P4 | 0/135 / 0/135 / 0/135 | 42 / 48 / 58 / 51 / 50 / 41 | 84 % / 12 % / 4 % | 100 % / 0 % / 0 % | 72 % / 9 % / 19 % | 4.1 s / 0.1 s / 8.2 s |
+| P5a | 0/135 / 0/135 / 0/135 | 56 / 43 / 59 / 50 / 49 / 46 | 64 % / 16 % / 19 % | 64 % / 23 % / 14 % | 31 % / 44 % / 25 % | 4.2 s / 0.0 s / 4.0 s |
+| P5b | 0/135 / 0/135 / 0/135 | 54 / 46 / 53 / 50 / 55 / 43 | 84 % / 7 % / 9 % | 79 % / 7 % / 14 % | 58 % / 24 % / 18 % | 4.0 s / 4.0 s / 4.0 s |
+| P6 | 0/114 / 0/114 / 0/114 | 49 / 28 / 46 / 46 / 41 / 40 | 81 % / 3 % / 16 % | 95 % / 5 % / 0 % | 65 % / 13 % / 22 % | 4.0 s / 4.0 s / 4.0 s |
+| M1 | 0/46 / 0/45 / 0/45 | 17 / 13 / 17 / 18 / 18 / 13 | 70 % / 9 % / 22 % | 73 % / 24 % / 2 % | 64 % / 21 % / 15 % | 4.0 s / 0.0 s / 4.0 s |
+| S2 | 0/45 / 0/45 / 0/75 | 91 / 75 / 107 / 80 / 105 / 76 | 90 % / 10 % / 0 % | 54 % / 22 % / 24 % | 49 % / 13 % / 38 % | 4.2 s / 8.2 s / 8.4 s |
+
+##### 1 MiB: p50 ms (pooled) and verdicts
+
+| workload | AUTO | fmtu | 448b685f | fixed 95 % | CycloneDDS | Fast DDS | AUTO / fmtu at 86e92d39 | AUTO vs C/F/X/448/prev | fmtu vs C/F/X/448/prev |
+|---|---|---|---|---|---|---|---|---|---|
+| RS | 314 | 323 | 388 | 450 | 821 | 2,874 | 341 / 323 | W/W/W/W/T | W/W/W/T/T |
+| N1 | 161 | 160 | 243 | 149 | 232 | 391 | 186 / 177 | W/W/L/W/W | W/W/T/W/T |
+| N2 | 73 | 66 | 221 | 67 | 160 | 146 | 66 / 64 | W/W/T/W/T | W/W/T/W/T |
+| N3 | 112 | 104 | 193 | 114 | 214 | 341 | 117 / 112 | W/W/T/W/T | W/W/W/W/W |
+| N4 | 741 | 822 | 891 | 656 | 848 | 3,731 | 764 / 749 | W/W/L/W/T | T/W/L/T/T |
+| P7 | 562 | 568 | 557 | 522 | 819 | 2,220 | 579 / 590 | W/W/L/T/T | W/W/L/T/T |
+| S1 | 2,281 | 2,284 | 2,258 | 2,374 | 2,527 | 30,211 | 2,401 / 2,404 | W/W/W/L/W | W/W/W/L/W |
+| M2 | 371 | 353 | 506 | 371 | 865 | 1,219 | 373 / 381 | W/W/T/W/T | W/W/T/W/W |
+| P3 | 628 | 629 | 634 | 633 | 822 | 2,095 | 631 / 632 | W/W/T/T/T | W/W/W/T/W |
+| P4 | 476 | 468 | 521 | 513 | 820 | 3,921 | 494 / 495 | W/W/W/W/W | W/W/W/W/W |
+| P5a | 886 | 884 | 890 | 833 | 873 | 1,304 | 904 / 932 | T/W/T/T/T | T/W/L/T/T |
+| P5b | 884 | 884 | 884 | 830 | 918 | 3,946 | 880 / 888 | W/W/T/T/T | W/W/T/T/T |
+| P6 | 305 | 303 | 328 | 330 | 818 | 1,088 | 316 / 317 | W/W/W/W/W | W/W/W/W/W |
+| M1 | 305 | 301 | 348 | 323 | 818 | 1,069 | 320 / 316 | W/W/W/W/W | W/W/W/W/W |
+| S2 | 2,390 | 2,391 | 2,641 | 2,499 | 3,785 | 28,977 | 2,504 / 2,504 | W/W/T/W/T | W/W/T/W/T |
+
+##### 1 MiB: undelivered, retransmissions per run, rate tracking (within +-30 % / >1.3x / <0.7x), start-up settle
+
+| workload | undeliv. AUTO / fmtu / 448 | retx AUTO / fmtu / 448 / fixed / AUTO@86e / fmtu@86e | AUTO tracking | fmtu tracking | 448 tracking | settle AUTO / fmtu / 448 |
+|---|---|---|---|---|---|---|
+| RS | 0/102 / 0/102 / 5/408 | 726 / 885 / 3,314 / 13,507 / 539 / 469 | 81 % / 1 % / 18 % | 74 % / 1 % / 25 % | 62 % / 12 % / 26 % | 0.3 s / 0.0 s / 0.2 s |
+| N1 | 0/135 / 0/135 / 0/135 | 321 / 173 / 433 / 453 / 331 / 176 | 43 % / 26 % / 31 % | 46 % / 24 % / 30 % | 27 % / 15 % / 59 % | 4.1 s / 0.0 s / 4.1 s |
+| N2 | 0/135 / 0/135 / 0/135 | 1,906 / 1,897 / 1,773 / 2,033 / 2,408 / 2,216 | 23 % / 29 % / 48 % | 48 % / 23 % / 28 % | 9 % / 24 % / 68 % | 4.0 s / 0.0 s / 4.1 s |
+| N3 | 0/135 / 0/135 / 1/135 | 115 / 29 / 357 / 138 / 185 / 36 | 18 % / 0 % / 82 % | 99 % / 0 % / 1 % | 29 % / 2 % / 68 % | 4.0 s / 0.0 s / 8.0 s |
+| N4 | 0/135 / 0/135 / 0/135 | 1,483 / 2,160 / 2,578 / 2,783 / 1,624 / 1,640 | 63 % / 8 % / 29 % | 48 % / 7 % / 45 % | 42 % / 15 % / 43 % | 0.3 s / 0.1 s / 0.5 s |
+| P7 | 0/135 / 0/135 / 2/135 | 1,873 / 2,077 / 4,465 / 6,135 / 1,636 / 1,469 | 61 % / 9 % / 30 % | 63 % / 9 % / 28 % | 52 % / 16 % / 32 % | 0.2 s / 0.0 s / 0.2 s |
+| S1 | 0/45 / 0/45 / 0/45 | 339 / 311 / 432 / 124 / 430 / 114 | 89 % / 8 % / 3 % | 94 % / 5 % / 1 % | 90 % / 7 % / 2 % | 3.1 s / 2.3 s / 1.9 s |
+| M2 | 0/45 / 0/45 / 0/45 | 344 / 282 / 988 / 282 / 333 / 339 | 56 % / 0 % / 44 % | 75 % / 0 % / 25 % | 32 % / 5 % / 63 % | 4.1 s / 0.1 s / 12.1 s |
+| P3 | 0/135 / 0/135 / 0/135 | 353 / 320 / 940 / 16,819 / 348 / 445 | 96 % / 0 % / 3 % | 89 % / 1 % / 10 % | 77 % / 5 % / 18 % | 0.2 s / 0.3 s / 0.2 s |
+| P4 | 0/135 / 0/135 / 2/135 | 958 / 340 / 1,280 / 9,447 / 363 / 529 | 80 % / 7 % / 13 % | 94 % / 0 % / 5 % | 72 % / 7 % / 21 % | 0.3 s / 0.1 s / 0.4 s |
+| P5a | 0/135 / 0/135 / 0/135 | 3,725 / 4,195 / 4,446 / 11,518 / 4,411 / 3,869 | 49 % / 12 % / 39 % | 79 % / 8 % / 12 % | 49 % / 8 % / 43 % | 0.2 s / 0.0 s / 0.3 s |
+| P5b | 0/135 / 0/135 / 0/135 | 1,762 / 1,678 / 1,916 / 11,137 / 1,608 / 1,679 | 74 % / 6 % / 20 % | 81 % / 5 % / 14 % | 67 % / 6 % / 27 % | 0.2 s / 0.0 s / 0.2 s |
+| P6 | 0/114 / 0/114 / 0/114 | 614 / 1,173 / 2,597 / 2,236 / 781 / 1,105 | 60 % / 7 % / 32 % | 69 % / 7 % / 24 % | 57 % / 15 % / 28 % | 0.2 s / 0.0 s / 0.2 s |
+| M1 | 0/45 / 0/45 / 0/45 | 158 / 116 / 1,016 / 124 / 161 / 253 | 71 % / 1 % / 28 % | 80 % / 0 % / 20 % | 47 % / 12 % / 41 % | 0.3 s / 0.0 s / 0.2 s |
+| S2 | 0/45 / 0/45 / 0/45 | 1,150 / 2,176 / 2,160 / 567 / 1,289 / 781 | 79 % / 10 % / 11 % | 62 % / 18 % / 20 % | 52 % / 24 % / 25 % | 2.6 s / 1.5 s / 1.6 s |
+
+**What it does not do, stated plainly.**
+- **It does not win in all cases against the DDS stacks, and that is not claimed.** At 128 KiB it loses two cells to CycloneDDS in each arm: N2
+  (15 / 14 ms against 14) and P7 (78 / 84 against 74). At 1 MiB it loses none to either.
+- **The fixed rate at 95% of the known bandwidth is still the best choice when the bandwidth is known**: it beats ADAPTIVE in 3-6 cells per arm and
+  size (and it was told the schedule's mean, which a real user does not have).
+- Against the previous estimator (`448b685f`): S1 1 MiB 2,281 / 2,284 against 2,258 ms (+1%, a strict LOSE); no other LOSE.
+- **More repair traffic in some cells** than the 95% build: 1 MiB retransmissions per run S2 fmtu 2,176 (86e92d39: 781), N4 fmtu 2,160 (1,640), RS
+  726-885 (469-539; `448b685f` 3,314), P4 AUTO 958 (363); N2 1 MiB 1,897-1,906 (`448b685f` 1,773, the fixed rate 2,033). Pacing at the full
+  estimate leaves no margin on a lossy, slow link.
+- **Under AUTO fragmentation the first train comes with the second sample** (the hybrid transport first measures the reader's loss one datagram a call,
+  never with a train): about 4 s to settle at 0.25 Hz; with forced MTU the first sample has a train. P5b 128 KiB AUTO is the one cell slower than the
+  95% build (93 against 87 ms).
+- Limits: a `tc`/netem emulation, **not real Wi-Fi or 5G**; symmetric links; **one reader**; 3 runs per cell; the comparison columns come from earlier
+  runs of the same cells, not interleaved with these.
+
+The subsections that follow are the record of the estimator before the packet train (`448b685f`); its numbers are the "448b685f" column above.
+
 #### A link whose rate changes: 30 -> 4 -> 30 Mbit/s (rate-step stage)
 
 One link (M1 delay, 1% loss), the rate stepped to 4 Mbit/s at 45 s and back to 30 Mbit/s at 90 s, 135 s runs, 0.25 Hz (11-12 samples per phase), one
@@ -671,38 +791,12 @@ sample to probe. **Faster tracking is deferred** (candidates and an offline mode
 Limits, stated plainly: a `tc`/netem emulation on two Raspberry Pi 5, **not Wi-Fi and not 5G**; one flow and one reader; one link and loss pattern (1% independent); 3 runs per cell (verdicts over 3 against 3 runs;
 the 1 MiB differences of 5-10% are not always outside the run-to-run spread); a sample's latency includes the sample in flight at each change.
 
-#### ADAPTIVE on synthetic 5G-like links (N1-N4, 96 runs): **not competitive without a prior**
+#### The estimator before the packet train on 5G-like links (N1-N4, `448b685f`)
 
-Library `448b685f`, report `WIFI_ADAPTIVE_5G_2026-11-27.md`, data `~/rig_results_safe/wtc_5g_20261126`; tables, schedules and seeds are in the repository copy on branch `ab/wifi-adaptive-s1`, `examples/perf_hil/experiments/wifitc/results/five_g_tables.txt` and `5g_schedules/N1-N4.json`.
-**Synthetic schedules on an emulated link (`tc netem` in netns on two Raspberry Pi 5), not real 5G and not Wi-Fi**; the parameters follow typical literature figures and were not measured. 4 patterns x 4 arms x 2 sizes x 3 runs, 180 s, 0.25 Hz, one publisher and one subscriber, 0 runs lost.
-N1 mid-band random walk 20-150 Mbit/s, 10 ms, 0.5% loss; N2 mmWave 200 Mbit/s with blockages of 0.2-2 s at 5-10 Mbit/s and outages of 50-100 ms; N3 handover, 100 Mbit/s, an outage of 50-100 ms every 10-15 s after which the delay becomes a new value of 10-25 ms; N4 cell edge, 10-40 Mbit/s drift (mean 17), bursty loss (about 4%), queue 200. The fixed arm is 95% of the schedule's time-weighted mean (N1 75.3, N2 156.7, N3 95.0, N4 16.3 Mbit/s): **an advantage no real user has**. ADAPTIVE had no prior (starts at 8 Mbit/s).
-
-p50 latency (ms), 3 runs pooled; delivered 135 of 135 in every cell except ADAPTIVE N3 1 MiB (134 of 135):
-
-| pattern | ADAPTIVE 1 MiB | fixed 95% | CycloneDDS | Fast DDS | ADAPTIVE 128 KiB | fixed 95% | CycloneDDS | Fast DDS |
-|---|---|---|---|---|---|---|---|---|
-| N1 mid-band | 243 | 149 | 232 | 391 | 37 | 35 | 38 | 42 |
-| N2 mmWave | 221 | 67 | 160 | 146 | 55 | 15 | 14 | 14 |
-| N3 handover | 193 | 114 | 214 | 341 | 73 | 24 | 27 | 27 |
-| N4 cell edge | 891 | 656 | 848 | 3,731 | 147 | 109 | 123 | 116 |
-
-Verdicts (strict rule on per-run p50, 8 cells per rival):
-
-| ADAPTIVE against | WIN | TIE | LOSE |
-|---|---|---|---|
-| CycloneDDS | 0 | 4 | 4 |
-| Fast DDS | 3 | 1 | 4 |
-| both DDS stacks together | **3** | **5** | **8** (of 16) |
-| fixed 95% of the mean | 0 | 1 | **7** (of 8) |
-
-The three WINs are all against Fast DDS at 1 MiB (N1, N3, N4). ADAPTIVE loses to every rival on every 128 KiB cell of N2-N4 and on 1 MiB N2.
-**ADAPTIVE without a prior is not competitive on 100-200 Mbit/s 5G-like links.** At 128 KiB on N2 and N3 its pacing rate sits at 16-19% of the capacity (84-100% of the time under 0.7x; median rate / capacity 0.16 and 0.19), against 0.43-0.74 on the other cells.
-**The cause is not established.** The 5G run inferred the 8 Mbit/s start rate from the rate trace and did not test it. An offline model (branch `ab/algo-select`, `examples/perf_hil/experiments/adaptive_pacing/DESIGN.md` section 27) with a 62.5 Mbit/s start rate does not reproduce an improvement (N3 128 KiB p50 75 against 73 ms), so the start rate is probably not the (only) cause. The model reproduces the Pi's numbers for the current ADAPTIVE closely (N3 73 ms and N2 65 ms against the Pi's 73 and 55 ms) but it is a model, not Pi evidence; no Pi run with a higher start rate or a prior was made.
-Worst tail: N3 1 MiB run 1, 1 of 45 samples undelivered and a maximum of **18.7 s** (the only ADAPTIVE run with undelivered samples); otherwise ADAPTIVE's maximum is 1.0-3.0 s at 1 MiB and 0.1-0.6 s at 128 KiB.
-Unlike the Wi-Fi-like patterns there is no repair-traffic advantage: retransmissions per 1 MiB run, ADAPTIVE against fixed, N1 433 / 453, N2 1,773 / 2,033, N3 357 / 138, N4 2,578 / 2,783.
-**Guidance: fixed pacing at about 95% of the known bandwidth is the recommendation. ADAPTIVE is an opt-in experiment for Wi-Fi-class links (about 30 Mbit/s), not for high-rate links.** ADAPTIVE does not win in all cases against the DDS stacks, and that is not claimed.
-Limits: synthetic schedules, not real 5G; the same rate, delay and loss in both directions (a real link is asymmetric); one publisher and one reader; 3 runs per cell (the 128 KiB N2-N4 gaps are large against the run spread, the N1 and the 1 MiB TIEs are not); the fixed arm is given the schedule mean;
-the DDS profiles are the earlier stages' (UDPv4, `maxMessageSize` 1472, needed for the 1500-byte MTU), not literally the vendors' defaults; the N3 delay changes can reorder packets in flight, which is not a 5G behaviour.
+On the 5G-like links N1-N4 the `448b685f` estimator without a prior was not competitive (against CycloneDDS 0 WIN / 4 TIE / 4 LOSE, against Fast DDS
+3 / 1 / 4 over both sizes; at 128 KiB on N2 and N3 its rate sat at 16-19% of the capacity; report `WIFI_ADAPTIVE_5G_2026-11-27.md`, data
+`~/rig_results_safe/wtc_5g_20261126`). That finding is about that estimator: 2.2.0's ADAPTIVE is the packet-train one above, whose N2 1 MiB p50 is
+66-73 ms against 221 (128 KiB 14-15 against 55).
 
 #### ADAPTIVE on the static links: right prior, no prior, wrong prior
 

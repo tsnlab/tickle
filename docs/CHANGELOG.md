@@ -37,7 +37,7 @@ carry `marks` (an announce tag and its echo); a 2.1.0 node ignores them and a no
   verdicts on four emulated links. **Guideline** (DESIGN "Wi-Fi tuning"): set `tt_LinkOptions.pacing_rate` to about 95% of the
   bandwidth you expect the link to sustain; the library applies no margin itself (T1S alone defaults to 75% of `link_rate`; the WIFI
   profile stays unpaced), and a rate above what the link carries is harmful. For a link whose rate changes, ADAPTIVE rate control
-  (below, experimental) without a prior follows slow changes and fast ones only in part; the fixed rate is best when the bandwidth is known.
+  (below, experimental) measures the link from a packet train; the fixed rate is still best when the bandwidth is known.
 - **Decision (the user, 2026-11-17): the `mac80211_hwsim` + `wmediumd` simulation is not used for any 2.2.0 figure.** Its
   link starts in one of two rate states chosen at bring-up, not by the application (72 of 157 topologies slow at 1.0 Mbit/s,
   85 fast), and the DDS stacks' start-up frames flip a slow link to fast while TickLE's do not, so a scored comparison was
@@ -54,17 +54,20 @@ carry `marks` (an announce tag and its echo); a 2.1.0 node ignores them and a no
 
 ### Added
 
-- **ADAPTIVE rate control, opt-in and EXPERIMENTAL** (`tt_LinkOptions.rate_control = tt_RATE_CONTROL_ADAPTIVE`, `rate_min_rate`,
-  `rate_queue_ns`; DESIGN "Send pacing" and "Wi-Fi tuning"). `rate_control` defaults to OFF (what `pacing_rate` says, as before), the WIFI
-  profile stays unpaced, **no wire change**, and it needs a build with `tt_LARGE_SAMPLES`. The sender finds the rate the readers report delivered
-  and holds the queue short; a `pacing_rate` under it is the prior and the cap (the rate starts at 95% of it). Recommended without a prior; a
-  prior larger than the real link is harmful (emulated 4 Mbit/s links with a 30 Mbit/s prior: 1 MiB delivered 1-11 of 15 on S2). Measured, library `448b685f`
-  (RESULTS section 5, emulation, one flow, one reader, not Wi-Fi or 5G): rate step 30 -> 4 -> 30 Mbit/s, 1 MiB p50 338 / 2,269 / 327 ms by phase, 17 s to recover after the step down (CycloneDDS 3 s), 0 of 12 runs
-  failed; 128 KiB after the step up p50 47 ms but **24 s to recover** (DDS stacks 2 s, fixed rate 4 s). Six time-varying patterns (144 runs): against CycloneDDS 8 WIN / 3 TIE / 1 LOSE, against Fast DDS 10 / 0 / 2 (DDS stacks
-  together 18 / 3 / 3 of 24), against the fixed 95% rate 1 / 2 / 9 (**the fixed rate is best when the bandwidth is known**); within +-30% of the capacity 72-77% of the time for slow changes and 31-49% for a 20 s sawtooth,
-  over the capacity 33-66% of the time, worst 1 MiB tails 12-22 s. **It does not win in all cases against the DDS stacks, and that is not claimed.** Faster tracking is deferred.
-  On synthetic 5G-like links (N1-N4, 100-200 Mbit/s class, 96 runs, emulation, symmetric, one reader, 3 runs per cell; RESULTS section 5) ADAPTIVE without a prior is **not competitive**: against CycloneDDS 0 WIN / 4 TIE / 4 LOSE, against Fast DDS 3 / 1 / 4 (DDS stacks together 3 / 5 / 8 of 16), against the fixed rate 0 / 1 / 7 of 8; at 128 KiB on N2 and N3 its rate sits at 16-19% of the capacity
-  (cause not established: an offline model with a 62.5 Mbit/s start rate does not reproduce an improvement, N3 128 KiB 75 against 73 ms, so the start rate is probably not the only cause; the model reproduces the Pi's current-ADAPTIVE numbers closely, 73 and 65 ms against 73 and 55 ms, but is not Pi evidence); worst tail 18.7 s (N3 1 MiB, 1 of 45 undelivered). Fixed pacing at about 95% of the known bandwidth is the recommendation; ADAPTIVE is for Wi-Fi-class (about 30 Mbit/s) links, not for high-rate ones.
+- **ADAPTIVE rate control, opt-in and EXPERIMENTAL, with packet-train capacity estimation** (`tt_LinkOptions.rate_control =
+  tt_RATE_CONTROL_ADAPTIVE`, `rate_min_rate`, `rate_queue_ns`; DESIGN "Send pacing" and "Wi-Fi tuning"). `rate_control` defaults to OFF (what
+  `pacing_rate` says, as before), the WIFI profile stays unpaced, and it needs a build with `tt_LARGE_SAMPLES`. The first 16-40 datagrams of each large
+  sample go back to back and a HEARTBEAT with the new `tt_HEARTBEAT_FLAG_TRAIN` follows; the reader answers with their arrival span in
+  `tt_AckNackHeader.reserved` (8 us units), and the sender paces at the capacity that span says, its delivery-rate estimator holding the queue
+  short between trains. **No wire version change**: both fields were written zero and read by no build (DESIGN section 3), a v2.1/v2.2 peer
+  ignores them (`tests/compat_train.sh`), and a context that is not ADAPTIVE sends the same bytes as before. A `pacing_rate` under ADAPTIVE is the
+  prior and the cap; a prior larger than the real link is harmful. Measured on the two-Pi `tc`/netem rig (RESULTS section 5; 15 workloads, 128 KiB
+  and 1 MiB, 180 runs, 0 samples undelivered): WIN / TIE / LOSE against CycloneDDS 14/1/0 and 13/2/0 at 1 MiB, 8/5/2 at 128 KiB; against Fast
+  DDS 15/0/0 and 9/6/0; against the fixed 95% rate 3-7 / 5-7 / 3-6; against the estimator before the packet train 5-10 / 4-10 / 0-1 (S1 1 MiB +1%).
+  On the 5G-like N2 link 1 MiB p50 66-73 ms where the earlier estimator took 221. **It does not win in all cases against the DDS stacks, and that
+  is not claimed**: 128 KiB N2 and P7 lose to CycloneDDS; some lossy links repair more (1 MiB S2, N4, RS, P4); under AUTO fragmentation the first train
+  comes with the second sample (about 4 s). **Fixed pacing at about 95% of a known bandwidth stays the recommendation for a link whose rate you know.**
+  An emulation, not Wi-Fi or 5G; one reader; 3 runs per cell. Further tuning is for 2.3.0.
 - **Announce round trip from a tag and its echo, and the reader's first retry interval** (`tt_VERSION` unchanged). Every
   announce carries a tag and a reply echoes the tag it answers, in the 2 bytes of `tt_AnnounceHeader` that were zero and
   read by no build (`marks`; DESIGN.md section 3). The announce's sender times the round trip exactly

@@ -174,11 +174,12 @@ wireless").
 
 ## Later
 
-- **Adaptive repair-burst limiting, beyond the 2.2.0 experimental ADAPTIVE rate control** (the user, 2026-11-15). 2.2.0 ships ADAPTIVE as an
-  opt-in experimental option (default OFF, no wire change; CHANGELOG, DESIGN "Wi-Fi tuning"). Open: **faster tracking of bandwidth changes** (over the capacity 33-66% of the time, 24 s to recover at 128 KiB
-  after a step up, the 1 MiB over-cut after a step down; the traces' causes, the candidate designs and an offline model comparison are in `examples/perf_hil/experiments/adaptive_pacing/DESIGN.md` section 26), the rate swing,
-  several readers, **high-rate links** (on synthetic 100-200 Mbit/s 5G-like links ADAPTIVE without a prior is not competitive; the cause is not established: an offline model suggests the 8 Mbit/s start rate is probably not the only one; RESULTS section 5), and any real Wi-Fi or 5G link (none was ever available). Wi-Fi users set
-  `tt_LinkOptions.pacing_rate` to about 95% of the expected bandwidth (DESIGN "Wi-Fi tuning").
+- **ADAPTIVE beyond 2.2.0** (the user, 2026-12-01: further performance work goes to 2.3.0). 2.2.0 ships ADAPTIVE with packet-train capacity
+  estimation as an opt-in experimental option (default OFF, no wire version change; CHANGELOG, DESIGN "Wi-Fi tuning", RESULTS section 5). Open: the
+  share of the train's estimate the rate is set to (95% left S1 1 MiB 6% slow, 100% raised repairs on S2, N4, RS and P4; a 97% trial is on the rig),
+  the 128 KiB cells that lose to CycloneDDS (N2, P7: the paced tail after the train), the first train under AUTO fragmentation (it waits for the
+  hybrid transport's loss measurement; kept so, the user 2026-12-01), several readers, adaptive repair-burst limiting (the user, 2026-11-15), and any
+  real Wi-Fi or 5G link (none was ever available). Users of a known link set `tt_LinkOptions.pacing_rate` to about 95% of it (DESIGN "Wi-Fi tuning").
 - The time-varying stage moved to Now on 2026-11-08 and is closed for 2.2.0.
 
 ## Parked (only on the user's explicit go)
