@@ -5,7 +5,7 @@ re-train count. Layout <dir>/<W>/<rl1m|rl128k>/rel_large/<profile>/r<n>_<arm>_A.
   client's tap wtcgc (publisher -> subscriber), reverse = the server's tap wtcgs. Offered bytes = sent bytes + dropped frames x the
   mean sent frame size (tc does not count dropped bytes). Bytes are the tap's Ethernet frames (14-byte header included).
 - Per delivered sample: forward frames / delivered; forward bytes / (delivered x payload size).
-- pcap (cli.pcap on wtcgc, captured before the qdisc, so dropped frames are in it): forward frames and bytes from 10.90.0.2, and the
+- pcap (cli.pcap on wtcgc; AF_PACKET sees egress after the qdisc, so it matches tc's sent frames, not offered; a TRAIN heartbeat the shaper dropped is not counted): forward frames and bytes from 10.90.0.2, and the
   HEARTBEATs with tt_HEARTBEAT_FLAG_TRAIN (bit 2), single-header datagrams ('k'/'t' marker, type 6 at byte 3, flags at body + 16)
   and multi-submessage datagrams ("KT"/"TK" magic, then submessage headers) as far as the snap length reaches.
 Usage: wtc_tap_read.py <dir> [--json out.json]  -> markdown table on stdout"""
@@ -89,7 +89,7 @@ for done in sorted(glob.glob(f"{D}/*/*/rel_large/*/r*_A.done")):
     rows.append({"w": w, "size": size, "arm": arm, "run": parts[-1], "delivered": dl, "published": pub, "fwd": fwd, "rev": rev, "pcap": pc})
 if JS: json.dump(rows, open(JS, "w"), indent=1)
 
-print("| workload | size | arm | delivered | fwd frames / sample | fwd bytes / payload byte | rev frames / sample | fwd dropped by the shaper | pcap fwd frames / tc offered | TRAIN heartbeats / sample |")
+print("| workload | size | arm | delivered | fwd frames / sample | fwd bytes / payload byte | rev frames / sample | fwd dropped by the shaper | pcap fwd frames / tc sent | TRAIN heartbeats / sample |")
 print("|---|---|---|---|---|---|---|---|---|---|")
 for r in rows:
     dl = r["delivered"]; f = r["fwd"]; v = r["rev"]; pc = r["pcap"]
@@ -97,5 +97,5 @@ for r in rows:
         print(f"| {r['w']} | {r['size']} | {r['arm']} | {dl}/{r['published']} | no counts |||||| "); continue
     pay = dl * SIZE[r["size"]]
     print(f"| {r['w']} | {r['size']} | {r['arm']} | {dl}/{r['published']} | {f['frames']/dl:,.0f} | {f['bytes']/pay:.3f} | "
-          f"{(v['frames']/dl if v else 0):,.0f} | {f['dropped']:,} | {(pc['frames']/f['frames'] if pc and f['frames'] else float('nan')):.3f} | "
+          f"{(v['frames']/dl if v else 0):,.0f} | {f['dropped']:,} | {(pc['frames']/f['sent_frames'] if pc and f['sent_frames'] else float('nan')):.3f} | "
           f"{(pc['train_hb']/dl if pc else float('nan')):.2f} |")

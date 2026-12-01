@@ -1,0 +1,1 @@
+RESULT fw=fastdds role=pub reliable=1 size=1048576 rate_hz=0.250 depth=10 matched=1 start_ns=7043421475765941 end_ns=7043604612214779 published=45 publish_failed=0 warmup=0 scored=0 received=0 duplicates=0 below_warmup=0 max_seq=0 p50_us=0.0 p90_us=0.0 p99_us=0.0 max_us=0.0 cpu_ms=28720.3 
