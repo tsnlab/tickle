@@ -15,12 +15,12 @@
 //
 // NOT a statement about the Pi: the model has no lumpy readings from the Pi's executor, no absolute latency, and its
 // repairs and RTT samples are cleaner than the rig's (DESIGN.md section 27, limits).
+#include <ctype.h>
 #include <math.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
-#include <ctype.h>
 #include <string.h>
 
 #include <tickle/pacing_adaptive.h> // the unmodified library header plus two knobs (build.sh): g_ap_sparse, g_ap_start_max
@@ -44,7 +44,8 @@ enum cand { C_FIXED, C_ORACLE, C_ADAPT, C_BBR, C_NADA, C_GCC, C_TRAIN, C_TRAIN1,
 // src/tickle.c feeds it (K = 16 until known, then ~10 ms of the estimate in 16..40; the train is charged to the pacer;
 // the reader stamps it and answers the TRAIN HEARTBEAT with the span in 8 us units; the first train's answer is awaited
 // up to 200 ms; three unanswered trains skip 16 samples) - plus the 2.3.0 candidates, chosen by suffix letters:
-//   b  burst budget: an unpaced, uncharged head of B >= K datagrams; B grows by 8 after a sample whose head lost no more
+//   b  burst budget: an unpaced, uncharged head of B >= K datagrams; B grows by 8 after a sample whose head lost no
+//   more
 //      than random loss explains, halves (not under K) otherwise
 //   t  tail repair: the last 2 datagrams of a sample are sent again (paced) right after the last original
 //   f  a reader poll tick of 2 ms instead of 8 (with t: "tail repair with a shorter reader tick")
@@ -1268,8 +1269,8 @@ static void run(void) {
             int64_t unit = -1;
             bool repair = false, tail = false, unpaced = false, charged = true;
             if ((g_cand == C_LIB || g_cand == C_UNP) && sample_next <= sample_end) {
-                unpaced = g_cand == C_UNP ||
-                          lib_unpaced(sample_first, sample_next - sample_first, g_sample_units, &charged);
+                unpaced =
+                    g_cand == C_UNP || lib_unpaced(sample_first, sample_next - sample_first, g_sample_units, &charged);
             }
             if (unpaced) { // back to back at the line rate (1 Gbit/s: 12.3 us a datagram)
                 if (now + STEP_NS <= line_free_ns) {
@@ -1291,8 +1292,7 @@ static void run(void) {
                         break;
                     }
                 }
-                if (unit < 0 && g_cand == C_LIB && g_opt_tail && sample_next > sample_end &&
-                    lt_.tail_sent < LIB_TAIL) {
+                if (unit < 0 && g_cand == C_LIB && g_opt_tail && sample_next > sample_end && lt_.tail_sent < LIB_TAIL) {
                     unit = sample_end - (int64_t)(LIB_TAIL - 1U - lt_.tail_sent);
                     lt_.tail_sent++;
                     tail = true;
@@ -1332,8 +1332,9 @@ static void run(void) {
                 } else if (!repair && !tail && !unpaced) {
                     lt_.paced_sent++;
                 }
-                bool train_end = !repair && !tail &&
-                                 ((lt_.k != 0 && off == (int64_t)lt_.k - 1) || (lt_.rt_hi != 0 && off == lt_.rt_hi - 1));
+                bool train_end =
+                    !repair && !tail &&
+                    ((lt_.k != 0 && off == (int64_t)lt_.k - 1) || (lt_.rt_hi != 0 && off == lt_.rt_hi - 1));
                 if (train_end) { // the TRAIN HEARTBEAT follows the train's last datagram
                     lt_.open = true;
                     lt_.open_k = lt_.k;
@@ -1417,9 +1418,8 @@ static void run(void) {
                 uint64_t at = now + L->delay_ns;
                 at = at < last_rev_at ? last_rev_at : at;
                 last_rev_at = at;
-                rev_[rt] = (struct flight) {
-                    at, (struct pkt) {q.solicit_ns, 0, (int64_t)held_now, (uint64_t)q.last_unit, (int64_t)mark_now,
-                                      span8, 0}};
+                rev_[rt] = (struct flight) {at, (struct pkt) {q.solicit_ns, 0, (int64_t)held_now, (uint64_t)q.last_unit,
+                                                              (int64_t)mark_now, span8, 0}};
                 rt = (rt + 1U) % MAX_DELAY;
                 rn++;
             }
@@ -1449,9 +1449,8 @@ static void run(void) {
                         uint64_t at = now + L->delay_ns;
                         at = at < last_rev_at ? last_rev_at : at;
                         last_rev_at = at;
-                        rev_[rt] = (struct flight) {
-                            at, (struct pkt) {0, 0, (int64_t)held_now, (uint64_t)highest_got, (int64_t)mark_now,
-                                              span8, 0}};
+                        rev_[rt] = (struct flight) {at, (struct pkt) {0, 0, (int64_t)held_now, (uint64_t)highest_got,
+                                                                      (int64_t)mark_now, span8, 0}};
                         rt = (rt + 1U) % MAX_DELAY;
                         rn++;
                     }

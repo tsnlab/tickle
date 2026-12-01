@@ -6,7 +6,9 @@
 # and every build for any other HEARTBEAT, with 0) that
 #   R  a reader answers a HEARTBEAT with bit 2 (and with every unknown high bit) set exactly as without, with and without a
 #      gap, and that the control (FINAL set) differs - the driver can tell an answer from none;
-#   W  a writer treats an ACKNACK with reserved 0xBEEF / 0xFFFF exactly as with 0, and that a different bitmap differs.
+#   W  a writer treats an ACKNACK with reserved 0xBEEF / 0xFFFF exactly as with 0, and that a different bitmap differs;
+#   and a re-train (2.3.0, a train from fragment 256 by a fixed convention) is answered with its span by a build that has
+#   the convention, with 0 by one with only the first train.
 #
 # Usage: tests/compat_train.sh [TREE-ISH ...]     e.g. tests/compat_train.sh v2.1.0 a0dd559a
 # Prints one line per check and exits non-zero if any fails.
@@ -94,6 +96,12 @@ for tree in "${trees[@]}"; do
         expect_reserved "a TRAIN HEARTBEAT is answered with the span (119 units of 8 us)" "$span" 119
         expect_reserved "a train that did not arrive whole is answered with 0" "$short" 0
         expect_reserved "an ordinary HEARTBEAT after a train is answered with 0" "$ordinary" 0
+        retrain=$(printf '%s\n' "$out" | sed -n 's/^R-retrain .*reserved=//p')
+        if printf '%s\n' "$out" | grep -Eq '^R-retrain-conv +yes$'; then
+            expect_reserved "a re-train from fragment 256 is answered with its span (2.3.0 convention)" "$retrain" 119
+        else
+            expect_reserved "a re-train is answered with 0 by a build without the convention" "$retrain" 0
+        fi
     fi
     same "reader ignores HEARTBEAT bit 2" R-ctl R-bit2
     same "reader ignores every unknown HEARTBEAT flag bit" R-ctl R-bit2-hi
