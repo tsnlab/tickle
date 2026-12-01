@@ -10,12 +10,16 @@ the A/A VOID rule does not apply, one copy per arm). Usage: wtc_train_score.py <
 import glob, os, re, statistics as st, sys
 F, R = sys.argv[1], sys.argv[2]
 # optional: the earlier full run whose fixed 95 % arm (RS, P3-P7) is reused, and whose AUTO / fmtu arms are the comparison column
-PREV = sys.argv[3] if len(sys.argv) > 3 else None
-FIXD = PREV or F
+# argv[3:]: earlier full runs to compare against, as label=dir (or a bare dir, label "prev"); the fixed 95 % arm (RS, P3-P7) is reused from
+# the last one given (the run that has it)
+PREVS = [(a.split("=", 1) if "=" in a else ("prev", a)) for a in sys.argv[3:]]
+PREV = PREVS[0][1] if PREVS else None
+FIXD = PREVS[-1][1] if PREVS else F
+PL = [l for l, _ in PREVS]
 CARRIED = 0.991; INF = float("inf")
 STATIC = {"S1": 4.0, "S2": 4.0, "M1": 30.0, "M2": 30.0}
 WL = ["RS", "N1", "N2", "N3", "N4", "P7", "S1", "M2", "P3", "P4", "P5a", "P5b", "P6", "M1", "S2"]
-ARMS = ["AUTO", "fmtu", "448b685f", "fixed95", "cyclonedds", "fastdds"] + (["AUTO@prev", "fmtu@prev"] if PREV else [])
+ARMS = ["AUTO", "fmtu", "448b685f", "fixed95", "cyclonedds", "fastdds"] + [f"{a}@{l}" for l, _ in PREVS for a in ("AUTO", "fmtu")]
 NOTE = {}
 
 def prof(w): return w if (w in STATIC or w.startswith("N")) else "M1"
@@ -24,8 +28,9 @@ def arm_glob(w, size, arm):
     p = prof(w); new = f"{F}/{w}/{size}/rel_large/{p}"; fx = f"{FIXD}/{w}/{size}/rel_large/{p}"
     if arm == "AUTO": return glob.glob(f"{new}/r*_tickle-ad_A.done")
     if arm == "fmtu": return glob.glob(f"{new}/r*_tickle-ad-fmtu_A.done")
-    if arm == "AUTO@prev": return glob.glob(f"{PREV}/{w}/{size}/rel_large/{p}/r*_tickle-ad_A.done")
-    if arm == "fmtu@prev": return glob.glob(f"{PREV}/{w}/{size}/rel_large/{p}/r*_tickle-ad-fmtu_A.done")
+    if "@" in arm:
+        a, l = arm.split("@"); d = dict(PREVS)[l]
+        return glob.glob(f"{d}/{w}/{size}/rel_large/{p}/r*_{'tickle-ad' if a == 'AUTO' else 'tickle-ad-fmtu'}_A.done")
     if w == "RS":
         if arm == "448b685f": return glob.glob(f"{R}/wtc_adaptive_reval2_20261125/RS/{size}/rel_large/M1/r*_tickle-ad_A.done")
         if arm == "fixed95": return glob.glob(f"{fx}/r*_tickle-k*_A.done")
@@ -164,7 +169,7 @@ for size, sd in (("rl128k", "128 KiB"), ("rl1m", "1 MiB")):
                     pooled += v; meds.append(st.median(v) if len(v) >= 3 else INF)
                 if "retransmitted" in n and arm not in ("cyclonedds", "fastdds"): rtx.append(float(n["retransmitted"]))
                 if f1 is not None: first.append(f1)
-                if arm in ("AUTO", "fmtu", "448b685f", "AUTO@prev", "fmtu@prev"):
+                if arm in ("AUTO", "fmtu", "448b685f") or "@" in arm:
                     t, s = tracking(b, w); trk += t
                     if s is not None: sets.append(s)
             per[arm] = meds
@@ -177,7 +182,7 @@ for size, sd in (("rl128k", "128 KiB"), ("rl1m", "1 MiB")):
                     if acc >= tot / 2: med = q; break
                 wi = sum(wt for q, wt in trk if 0.7 <= q <= 1.3) / tot; hi = sum(wt for q, wt in trk if q > 1.3) / tot; lo = sum(wt for q, wt in trk if q < 0.7) / tot
                 tk = f"{med:.2f} | {100*wi:.0f} % | {100*hi:.0f} % | {100*lo:.0f} %"
-            stp = f"{f0(st.median(first)) if first else '-'} ms / " + (f"{st.median(sets):.1f} s" if sets else ("-" if arm not in ('AUTO','fmtu','448b685f','AUTO@prev','fmtu@prev') else "never"))
+            stp = f"{f0(st.median(first)) if first else '-'} ms / " + (f"{st.median(sets):.1f} s" if sets else ("-" if (arm not in ('AUTO','fmtu','448b685f') and "@" not in arm) else "never"))
             lat = (f"{f0(st.median(pooled))} / {f0(pct(pooled,90))} / {f0(max(pooled))}" if pooled else
                    (f"{f0(st.median(x[0] for x in pooled_s))} / p99 {f0(st.median(x[1] for x in pooled_s))}† / {f0(max(x[2] for x in pooled_s))}" if pooled_s else "-"))
             rows.append(f"| {arm} | {len(runs)} | {und}/{pub} | {lat} | {', '.join(f0(m) for m in meds)} | {f0(st.median(rtx)) if rtx else '-'} | {tk} | {stp} |")
@@ -189,7 +194,7 @@ for size, sd in (("rl128k", "128 KiB"), ("rl1m", "1 MiB")):
         vs = []
         for a in ("AUTO", "fmtu"):
             A = per.get(a) or []; parts = []
-            for o in ("cyclonedds", "fastdds", "fixed95", "448b685f") + ((a + "@prev",) if PREV else ()):
+            for o in ("cyclonedds", "fastdds", "fixed95", "448b685f")  + tuple(f"{a}@{l}" for l in PL):
                 O = per.get(o) or []
                 if not A or not O: parts.append(f"{o} n/a"); continue
                 if all(x < y for x in A for y in O): v = "WIN"
@@ -201,8 +206,8 @@ for size, sd in (("rl128k", "128 KiB"), ("rl1m", "1 MiB")):
         print("\n" + "\n".join(vs))
 print("\n† old build without a per-sample trace: median of the per-run p50, median of the per-run p99 (no p90), max of the per-run max.")
 print("\n## Totals (WIN / TIE / LOSE over the 15 workloads, strict per-run p50)\n")
-print("| payload | arm | vs CycloneDDS | vs Fast DDS | vs fixed 95 % | vs ADAPTIVE 448b685f |" + (" vs the same arm of the previous run |" if PREV else ""))
-print("|---|---|---|---|---|---|" + ("---|" if PREV else ""))
+print("| payload | arm | vs CycloneDDS | vs Fast DDS | vs fixed 95 % | vs ADAPTIVE 448b685f |" + "".join(f" vs the same arm at {l} |" for l in PL))
+print("|---|---|---|---|---|---|" + "---|" * len(PL))
 for size, sd in (("rl128k", "128 KiB"), ("rl1m", "1 MiB")):
     for a in ("AUTO", "fmtu"):
-        print(f"| {sd} | {a} | " + " | ".join("/".join(map(str, score.get((size, a, o), [0, 0, 0]))) for o in ("cyclonedds", "fastdds", "fixed95", "448b685f") + ((a + "@prev",) if PREV else ())) + " |")
+        print(f"| {sd} | {a} | " + " | ".join("/".join(map(str, score.get((size, a, o), [0, 0, 0]))) for o in ("cyclonedds", "fastdds", "fixed95", "448b685f") + tuple(f"{a}@{l}" for l in PL)) + " |")
