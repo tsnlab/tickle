@@ -25,7 +25,7 @@
 //   - 2.3.0 (DESIGN.md 29): the loss-aware share, the loss estimate and the burst budget's AIMD; a burst after the
 //   train
 //     unpaced and not charged; a re-train at fragment 256 that the reader stamps by the fixed convention, and an
-//     unanswered re-train counted apart from the head's trains.
+//     unanswered re-train counted apart from the head's trains; a reader that has answered a train is never skipped.
 
 #define tt_MAX_BUFFER_LENGTH 65507
 #define tt_LARGE_SAMPLES 1 // as rmw_tickle builds core
@@ -780,6 +780,23 @@ static void test_unanswered_trains_stop_for_a_while(void) {
     destroy_adaptive();
 }
 
+static void test_a_reader_that_answered_is_never_skipped(void) {
+    // A reader that answered a train has it: its later unanswered trains did not arrive whole (a datagram lost), and
+    // stop nothing - the rig's P3 1 MiB lost every train for 16 samples to three such in a row.
+    create_adaptive(tt_RATE_CONTROL_ADAPTIVE);
+    publish_answering(30U * MBIT, false);
+    for (uint32_t sample_no = 0; sample_no < 4; sample_no++) {
+        sent_n = 0;
+        publish_and_send(); // unanswered
+        EXPECT_EQ_U32(1, count_trains());
+    }
+    EXPECT_EQ_U32(0, node.rate[0].train_skip);
+    EXPECT_EQ_U32(0, node.rate[0].train_skips);
+    struct tt_PeerAck* ack = find_peer_ack(&pub, PEER_ID, PEER_ENTITY);
+    EXPECT_EQ_U32(0, ack->train_misses);
+    destroy_adaptive();
+}
+
 static void test_no_train_off_an_adaptive_link_or_for_a_short_sample(void) {
     create_adaptive(tt_RATE_CONTROL_OFF);
     publish_and_send();
@@ -866,9 +883,13 @@ static void test_a_retrain_at_fragment_256_and_its_misses_apart(void) {
     }
     EXPECT_EQ_U32(first_seq + 256U + k - 1U, retrain_last); // closes the train from fragment 256
     EXPECT_EQ_U64(2, node.rate[0].ap.train_applied);        // both answers read
+    EXPECT_EQ_U32(1, node.rate[0].retrains_sent);
+    EXPECT_EQ_U32(1, node.rate[0].retrain_answers);
+    destroy_adaptive();
     // A reader that answers the head's trains only (an older one): its re-trains go unanswered. Two in a row stop them
     // for TRAIN_SKIP_SAMPLES samples; the head's trains go on, and nothing counts against them.
-    sent_n = 0;
+    create_adaptive(tt_RATE_CONTROL_ADAPTIVE);
+    sample_len = 600U * 1024U;
     publish_answering(30U * MBIT, true); // head answered, re-train not
     EXPECT_EQ_U32(2, count_trains());
     sent_n = 0;
@@ -879,6 +900,7 @@ static void test_a_retrain_at_fragment_256_and_its_misses_apart(void) {
     publish_answering(30U * MBIT, true); // finds the second: no re-train
     EXPECT_EQ_U32(1, count_trains());
     EXPECT_EQ_U32(TRAIN_SKIP_SAMPLES - 1U, node.rate[0].retrain_skip);
+    EXPECT_EQ_U32(1, node.rate[0].retrain_skips);
     struct tt_PeerAck* ack = find_peer_ack(&pub, PEER_ID, PEER_ENTITY);
     EXPECT_EQ_U32(0, ack->train_misses);
     EXPECT_EQ_U32(0, node.rate[0].train_skip);
@@ -922,6 +944,7 @@ int main(void) {
     test_the_burst_budget();
     test_a_burst_follows_the_train_unpaced_and_uncharged();
     test_a_retrain_at_fragment_256_and_its_misses_apart();
+    test_a_reader_that_answered_is_never_skipped();
     if (test_failures != 0) {
         printf("test_train: %d check(s) failed\n", test_failures);
         return 1;
