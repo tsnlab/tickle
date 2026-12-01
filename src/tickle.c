@@ -13454,7 +13454,7 @@ static void rate_sample_close(struct tt_RateControl* rate) {
     rate->cur_valid = false;
     uint32_t paced = rate->cur_count > rate->cur_burst ? (uint32_t)(rate->cur_count - rate->cur_burst) : 0U;
     rate->loss_ppm = ap_loss_ewma(rate->loss_ppm, rate->paced_lost, paced);
-    rate->tripped = rate->ap.train_late_trips != rate->trips0;
+    rate->tripped = rate->ap.queue_trips + rate->ap.drop_trips != rate->trips0;
     rate->burst_budget =
         ap_burst_next(rate->burst_budget, rate->cur_k, rate->head_lost, rate->cur_burst, rate->loss_ppm);
 }
@@ -13513,7 +13513,7 @@ static uint32_t train_head(struct tt_RateControl* rate, const struct tt_LargeRec
     rate->cur_k = (uint16_t)k;
     rate->head_lost = 0;
     rate->paced_lost = 0;
-    rate->trips0 = rate->ap.train_late_trips;
+    rate->trips0 = rate->ap.queue_trips + rate->ap.drop_trips;
     ap_train_carry(&rate->ap, tt_get_ns());
     if (rate->retrain_skip != 0) {
         rate->retrain_skip--;

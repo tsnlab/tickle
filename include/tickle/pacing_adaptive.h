@@ -142,7 +142,7 @@
                               // than the link's random loss explains, and halves otherwise
 #define AP_BURST_MAX 4096U    // nor more than this (a whole 4 MiB sample in MTU units)
 #define AP_LOSS_MIN_UNITS 20U // a sample's paced part shorter than this says nothing of the loss
-#define AP_SHARE_LOSS_MAX_PPM 200000U // the loss-aware share reads at most this much loss (100 / 0.8 = 125 %)
+#define AP_SHARE_LOSS_MAX_PPM 50000U // the loss-aware share reads at most this much loss (100 / 0.95 = 105 %)
 #define AP_RTT_OUTLIER_X \
     16U // and so is one above this many times the estimate, once there are three (a queue of a few times the path
         // is the signal the queue guard reads and stays)
@@ -920,9 +920,11 @@ static inline uint64_t ap_train_pct(const struct ap_pacer* ctl) {
 }
 
 // The loss-aware share (DESIGN.md 29): AP_TRAIN_RATE_PCT / (1 - p), p the paced part's loss in ppm (at most
-// AP_SHARE_LOSS_MAX_PPM), unless the last sample tripped a guard, which says the loss was the queue's. A datagram a
-// random loss takes takes no link time after it is lost (netem's loss, ahead of its queue), so the link carries
-// 1 / (1 - p) of what arrives; on a link whose lost frames do take air time this reads high, and the guards answer it.
+// AP_SHARE_LOSS_MAX_PPM), unless the last sample tripped a guard (any, queue or drop), which says the loss was the
+// queue's. At 20 % the share fed itself on S2 (the rig's second 2.3.0 smoke): 125 % overflowed the queue, the drops
+// read as loss, and the round cap (the estimate x the share) let rounds read 5.1 Mbit/s on a 4 Mbit/s link. A datagram
+// a random loss takes takes no link time after it is lost (netem's loss, ahead of its queue), so the link carries 1 /
+// (1 - p) of what arrives; on a link whose lost frames do take air time this reads high, and the guards answer it.
 static inline uint32_t ap_loss_share_pct(uint32_t loss_ppm, bool tripped) {
     if (tripped || loss_ppm == 0U) {
         return AP_TRAIN_RATE_PCT;

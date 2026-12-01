@@ -492,7 +492,7 @@ static void test_the_loss_aware_share(void) {
     EXPECT_EQ_U32(AP_TRAIN_RATE_PCT, ap_loss_share_pct(0, false));
     EXPECT_EQ_U32(101, ap_loss_share_pct(10000U, false)); // 1 %: 100 / 0.99
     EXPECT_EQ_U32(105, ap_loss_share_pct(50000U, false));
-    EXPECT_EQ_U32(125, ap_loss_share_pct(600000U, false));             // read at most 20 %
+    EXPECT_EQ_U32(105, ap_loss_share_pct(600000U, false));             // read at most 5 %
     EXPECT_EQ_U32(AP_TRAIN_RATE_PCT, ap_loss_share_pct(50000U, true)); // a guard tripped: the loss was the queue's
     struct ap_pacer ap;
     new_pacer(&ap);

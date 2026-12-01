@@ -1132,8 +1132,9 @@ point only (the rig's round 3: fewer repairs, S1 1 MiB +3% against 100%).
   part's loss), halved otherwise, never under K, at most 4096. It starts at K, so the first samples are as before. The
   head's units are kept out of the queue guard as the train's are (`ap_note_train_units(B)`).
 * **s - loss-aware share** (`ap_loss_share_pct()`, `ap_loss_ewma()`). The share of a train's estimate is
-  AP_TRAIN_RATE_PCT / (1 - p), p the paced part's loss (EWMA over samples, a quarter of the newest; at most 20 %), or
-  AP_TRAIN_RATE_PCT when the last sample tripped a guard after its train settled. Reasoning: netem draws its loss
+  AP_TRAIN_RATE_PCT / (1 - p), p the paced part's loss (EWMA over samples, a quarter of the newest; at most 5 % since
+  29.6, 20 % before), or AP_TRAIN_RATE_PCT when the last sample tripped a guard (any since 29.6; after its train settled
+  before). Reasoning: netem draws its loss
   ahead of its queue, so a lost datagram takes no link time and the link carries 1 / (1 - p) of what arrives. **On a
   real Wi-Fi link a lost frame does take air time; there this reads high and the guards must answer it.** Part of its
   model gain (S2 1 MiB) is therefore emulator-specific.
@@ -1201,3 +1202,22 @@ applied, the freshness is extended to that sample's start + 5 s (`ap_train_carry
 blocked. Cost: on a link that rose during a
 missed train, probes wait one more sample (the next answered train lifts it anyway, bounded by the 1.5 x rise limit as
 before). To be pushed only after the smoke on 813a6058 is scored (one variable at a time).
+
+### 29.6 The second smoke (813a6058): S2 1 MiB, and two fixes (prepared, not pushed)
+
+P3 1 MiB (625 / 632 ms), N4 1 MiB (651 / 696, better than 519fd93f's 741 / 775) and P5a 128 KiB (59 / 47) passed; S2
+1 MiB failed on both arms (`ab/wifi-adaptive-s1` e25e89f6, `TRAIN23_SMOKE2_GATE_FAIL.md`), P6 128 KiB AUTO by 1 ms.
+
+* **S2 fmtu: the loss-aware share fed itself.** Its rounds read 5,078 and 5,713 kbit/s on a 4 Mbit/s link from 8 s on,
+  while the train estimate held 4,064: 5,078 is 4,064 x 1.25, the round cap at the 20 % ceiling. The share overflowed the
+  40-packet queue, its drops read as the paced part's loss, and the guard that should hold the share counted only trips
+  after a train settled. **Fix (commit 1):** the share reads at most 5 % (105 %; S2's Gilbert-Elliott mean is 5.2 %),
+  and any queue or drop trip in a sample holds it at AP_TRAIN_RATE_PCT for the next.
+* **S2 AUTO: the link's first three trains went unanswered** (Gilbert-Elliott bursts, 70 % loss in the bad state), the
+  reader had never answered, so the older-reader stop ran 16 samples - the whole 60 s run - and the estimator alone
+  swung 1.0-8.0 Mbit/s (58 drop trips). **Fix (commit 2):** an unanswered train counts toward the stop only if it
+  arrived whole as far as the writer can tell: a train with a datagram the reader asked for again was lost, and an older
+  reader never asks for one more than anyone does. The miss of an intact train - an older reader, or a lost HEARTBEAT
+  or ACKNACK - still counts.
+* S2 fmtu's sample 0 undelivered, and AUTO's sample 2: not diagnosed from the writer's side (the reader's `.far` is
+  needed); AUTO's followed a rate of 1.1 Mbit/s for a 1 MiB sample every 5 s.
