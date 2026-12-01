@@ -1,4 +1,5 @@
 name S2
 dur_ms 100000
-limit_pkts 100
+limit_pkts 40
+ge 20000 250000 700000 1000
 0 4000 20 30000
