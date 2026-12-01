@@ -4041,8 +4041,11 @@ static void rate_train_answer(struct tt_Context* node, struct tt_RateControl* ra
     UNUSED(node);
     ack->train_open = false;
     ack->train_misses = 0;
+    ack->train_capable = true;
     if (ack->train_retrain) {
         rate->retrain_misses = 0; // the reader stamps re-trains
+        rate->retrain_answers++;
+        ack->retrain_capable = true;
         ack->train_retrain = false;
     }
     uint64_t span_ns = (uint64_t)span_units * TRAIN_UNIT_US * tt_MICROSECOND;
@@ -6660,6 +6663,8 @@ static struct tt_PeerAck* claim_peer_ack(struct tt_Publisher* pub, uint8_t node_
             pub->peer_acks[i].train_open = false; // no packet train sent to it
             pub->peer_acks[i].train_misses = 0;
             pub->peer_acks[i].train_retrain = false;
+            pub->peer_acks[i].train_capable = false;
+            pub->peer_acks[i].retrain_capable = false;
             pub->peer_acks[i].train_k = 0;              // nor its first ACKNACK a train's answer
             pub->peer_acks[i].rate_units_valid = false; // its first ACKNACK is the rate estimate's baseline
 #endif
@@ -13469,21 +13474,31 @@ static void rate_note_resent(struct tt_Context* node, const struct tt_Peer* targ
     }
 }
 
-// A train left open to the reader of `ack` when its next one is decided: unanswered. A re-train's miss is counted on
-// its own (an older reader stamps only a sample's first fragments and answers none): two in a row stop re-trains for
-// TRAIN_SKIP_SAMPLES samples, and the trains at a sample's head go on.
+// A train left open to the reader of `ack` when its next one is decided: unanswered. A reader that has answered one
+// before has the train: its unanswered ones did not arrive whole (a reader answers 0 for a train with a datagram lost:
+// 20 % of them at 1 % loss and K = 20) and stop nothing - three in a row stopped every train for 16 samples on the
+// rig's P3 1 MiB (2.3.0 smoke), and the estimator alone overshot the falling link. Only a reader that never answered,
+// an older one, is counted. A re-train's miss is counted on its own the same way (an older reader stamps only a
+// sample's first fragments): two in a row stop re-trains for TRAIN_SKIP_SAMPLES samples, and the trains at a sample's
+// head go on.
 static void train_note_unanswered(struct tt_RateControl* rate, struct tt_PeerAck* ack) {
     ack->train_open = false;
     if (ack->train_retrain) {
         ack->train_retrain = false;
+        if (ack->retrain_capable) {
+            return;
+        }
         rate->retrain_misses++;
         if (rate->retrain_misses >= TRAIN_RETRAIN_MISS_LIMIT) {
             rate->retrain_misses = 0;
             rate->retrain_skip = TRAIN_SKIP_SAMPLES;
+            rate->retrain_skips++;
         }
         return;
     }
-    ack->train_misses = (uint8_t)(ack->train_misses + 1U);
+    if (!ack->train_capable) {
+        ack->train_misses = (uint8_t)(ack->train_misses + 1U);
+    }
 }
 
 // The sample's head to the current destination (its first, the counted one): its share, burst and bookkeeping.
@@ -13553,6 +13568,7 @@ static void train_begin(struct tt_Context* node, struct tt_Publisher* pub, const
     }
     if (misses >= TRAIN_MISS_LIMIT) {
         rate->train_skip = TRAIN_SKIP_SAMPLES;
+        rate->train_skips++;
         for (int i = 0; i < tt_MAX_ACK_ENTRIES; i++) {
             pub->peer_acks[i].train_misses = 0;
         }
@@ -13566,6 +13582,7 @@ static void train_begin(struct tt_Context* node, struct tt_Publisher* pub, const
     cursor->train_left = (uint8_t)k;
     cursor->train_k = (uint8_t)k;
     cursor->burst_left = (uint16_t)(burst - k);
+    rate->trains_sent++;
     ap_note_train_units(&rate->ap, burst);
 }
 
@@ -13600,6 +13617,7 @@ static void train_retrain(struct tt_Context* node, struct tt_Publisher* pub, con
     }
     cursor->train_left = cursor->train_k;
     cursor->train_start = (uint16_t)index;
+    rate->retrains_sent++;
     ap_note_train_units(&rate->ap, cursor->train_k);
 }
 

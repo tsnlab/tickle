@@ -1159,7 +1159,7 @@ the regressions above. Wire bytes per delivered byte rise most on S2 1 MiB (1.09
 
 ### 29.2 Tests
 
-`tests/test_train.c` (35 tests): the share, the loss estimate and the AIMD (pure functions); a burst of 48 after a
+`tests/test_train.c` (36 tests): the share, the loss estimate and the AIMD (pure functions); a burst of 48 after a
 train of 16, back to back, the 49th datagram waiting for the train's debt only; a re-train at fragment 256 whose
 HEARTBEAT names fragment 256 + K - 1, both answers applied; a reader that answers heads only - re-train misses
 counted apart, two stop re-trains for 16 samples, the head's trains and `train_skip` untouched; a reader that stamps a
@@ -1170,3 +1170,23 @@ re-train from fragment 256. `tests/compat_train.sh`: a re-train is answered with
 
 The Pis. Multi-destination samples (the burst and share are decided on the first destination; the others get the
 same burst). Real Wi-Fi air-time loss (s reads high there).
+
+### 29.4 The rig's smoke (d52145db, 2026-12-01): P3 1 MiB AUTO, and the fix
+
+The smoke (`ab/wifi-adaptive-s1` be5e923f, `TRAIN23_SMOKE_GATE_FAIL.md`) passed S1 1 MiB (AUTO 2,255, fmtu 2,261 ms
+against 2,281), delivery (0 undelivered) and the wire (forward bytes per delivered byte below both DDS arms in all 10
+cells, 1.050-1.224), and failed the 2% rule on three AUTO cells: P3 1 MiB (662 against 628-633 ms, 3,098
+retransmissions against 353), N4 1 MiB (797 against 740-743) and P5a 128 KiB (100 against 84-113, inside 519fd93f's
+spread).
+
+**P3 1 MiB AUTO: every train stopped for 16 samples.** Its RATETRACE shows probe-up rounds (ph 1) in every sample
+from 40 s to 120 s - 16 samples at 0.2 Hz - and none before or after: no train was fresh, so the estimator ran alone and
+overshot the falling link (rounds read 34-43 Mbit/s on a 21 Mbit/s link). Three unanswered trains in a row start
+TRAIN_SKIP_SAMPLES, meant for an older reader. But a reader with the train answers 0 for a train with one datagram lost:
+at 1 % loss and K = 20, with the HEARTBEAT and the ACKNACK, about 20 % of trains, so three in a row somewhere in a
+39-train run is likely (about 1 in 4). Not new in 2.3.0 (519fd93f has the same rule); the fmtu run was spared by
+chance. **Fix:** a reader that has answered a train (`tt_PeerAck.train_capable`) has it, and its unanswered trains stop
+nothing; the same for re-trains (`retrain_capable`). An older reader never answers and is skipped as before. New
+counters for the bench: `tt_RateControl.trains_sent`, `retrains_sent`, `retrain_answers`, `train_skips`,
+`retrain_skips`. N4 1 MiB (GE loss: more trains lost) can be the same mechanism; P5a 128 KiB is within the spread.
+Still open: a sample after an unanswered train is not fresh either (AP_TRAIN_FRESH_NS 5 s against a 5 s period).

@@ -1397,6 +1397,13 @@ struct tt_RateControl {
     uint64_t trips0;
     uint8_t retrain_misses;
     uint16_t retrain_skip;
+    // Counters (diagnostics): trains and re-trains sent, re-trains answered, and the times trains or re-trains were
+    // stopped for unanswered ones.
+    uint32_t trains_sent;
+    uint32_t retrains_sent;
+    uint32_t retrain_answers;
+    uint32_t train_skips;
+    uint32_t retrain_skips;
 };
 
 #if tt_LARGE_SAMPLES
@@ -3239,6 +3246,10 @@ struct tt_PeerAck {
     uint8_t train_misses;
     bool train_open;
     bool train_retrain; // the open train is a re-train (2.3.0): unanswered, it is not counted in train_misses
+    // This reader has answered a train (a re-train) with a span: it has the packet train (the re-train convention),
+    // and an unanswered one is a train that did not arrive whole, not an older reader - it stops nothing.
+    bool train_capable;
+    bool retrain_capable;
 #endif
 };
 
