@@ -120,8 +120,7 @@
 #define AP_TRAIN_MAX_JUMP_X 16U // nor one above 16 x the last estimate (a 4 -> 30 Mbit/s rise is 7.5 x)
 #define AP_TRAIN_RISE_PCT 150U  // a rise of more than this over the last estimate needs a second train to agree
 #define AP_TRAIN_RATE_PCT \
-    100U                           // the rate is this share of the capacity: the train measured what the link carries
-                                   // (95 left S1 1 MiB 6% slower than 448b685f, which converged on the link rate)
+    97U // the rate is this share of the capacity (95: S1 1 MiB 6% slow; 100: S2/N4/RS/P4 repairs up; 2.3.0 trial)
 #define AP_TRAIN_BAD_TRIPS 2U      // guard trips (queue + drop) in the sample after a train: the train read too high
 #define AP_TRAIN_BAD_SAMPLES 2U    // that many such samples in a row block rises ...
 #define AP_TRAIN_BLOCK_SAMPLES 16U // ... for this many samples
