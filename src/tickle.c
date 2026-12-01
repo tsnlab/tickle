@@ -13514,6 +13514,7 @@ static uint32_t train_head(struct tt_RateControl* rate, const struct tt_LargeRec
     rate->head_lost = 0;
     rate->paced_lost = 0;
     rate->trips0 = rate->ap.train_late_trips;
+    ap_train_carry(&rate->ap, tt_get_ns());
     if (rate->retrain_skip != 0) {
         rate->retrain_skip--;
     }

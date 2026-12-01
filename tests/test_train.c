@@ -194,6 +194,28 @@ static void test_a_believed_prior_is_corrected_only_when_wrong(void) {
     EXPECT_TRUE(within_pct(ap.rate_bps, 10500000ULL, 2));
 }
 
+static void test_a_train_stays_fresh_over_one_missed_one(void) {
+    struct ap_pacer ap;
+    new_pacer(&ap);
+    EXPECT_TRUE(sample(&ap, 1, 30U * MBIT)); // applied at 10 s: fresh until 15 s
+    EXPECT_EQ_U64(15U * tt_SECOND, ap.train_fresh_until_ns);
+    ap_train_carry(&ap, 14U * tt_SECOND); // a sample at 14 s (its train will go unanswered): fresh through 19 s
+    EXPECT_EQ_U64(19U * tt_SECOND, ap.train_fresh_until_ns);
+    ap_train_carry(&ap, 18U * tt_SECOND); // a second: still within 10 s of the train
+    EXPECT_EQ_U64(23U * tt_SECOND, ap.train_fresh_until_ns);
+    ap_train_carry(&ap, 22U * tt_SECOND); // a third: 12 s after it - no longer carried
+    EXPECT_EQ_U64(23U * tt_SECOND, ap.train_fresh_until_ns);
+    struct ap_pacer none;
+    new_pacer(&none);
+    ap_train_carry(&none, 14U * tt_SECOND); // no train yet: nothing to carry
+    EXPECT_EQ_U64(0, none.train_fresh_until_ns);
+    none.train_est_bps = 30U * MBIT;
+    none.train_applied_ns = 10U * tt_SECOND;
+    none.train_block = 3U; // blocked trains hold nothing back
+    ap_train_carry(&none, 14U * tt_SECOND);
+    EXPECT_EQ_U64(0, none.train_fresh_until_ns);
+}
+
 static void test_no_train_is_no_change(void) {
     struct ap_pacer ap;
     new_pacer(&ap);
@@ -918,6 +940,7 @@ int main(void) {
     test_trains_that_read_too_high_are_blocked();
     test_a_believed_prior_is_corrected_only_when_wrong();
     test_no_train_is_no_change();
+    test_a_train_stays_fresh_over_one_missed_one();
     test_a_round_reads_no_more_than_a_fresh_train();
     test_a_trains_own_units_are_not_the_queue_guards();
     test_guard_trips_while_the_train_settles_do_not_count();

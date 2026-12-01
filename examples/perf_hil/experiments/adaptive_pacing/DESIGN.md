@@ -1159,7 +1159,7 @@ the regressions above. Wire bytes per delivered byte rise most on S2 1 MiB (1.09
 
 ### 29.2 Tests
 
-`tests/test_train.c` (36 tests): the share, the loss estimate and the AIMD (pure functions); a burst of 48 after a
+`tests/test_train.c` (37 tests): the share, the loss estimate and the AIMD (pure functions); a burst of 48 after a
 train of 16, back to back, the 49th datagram waiting for the train's debt only; a re-train at fragment 256 whose
 HEARTBEAT names fragment 256 + K - 1, both answers applied; a reader that answers heads only - re-train misses
 counted apart, two stop re-trains for 16 samples, the head's trains and `train_skip` untouched; a reader that stamps a
@@ -1190,3 +1190,14 @@ nothing; the same for re-trains (`retrain_capable`). An older reader never answe
 counters for the bench: `tt_RateControl.trains_sent`, `retrains_sent`, `retrain_answers`, `train_skips`,
 `retrain_skips`. N4 1 MiB (GE loss: more trains lost) can be the same mechanism; P5a 128 KiB is within the spread.
 Still open: a sample after an unanswered train is not fresh either (AP_TRAIN_FRESH_NS 5 s against a 5 s period).
+
+### 29.5 Prepared, not pushed: a train's freshness carried over one missed train
+
+A train is fresh (round cap at its estimate, the floor, probes held) for AP_TRAIN_FRESH_NS = 5 s from its answer; the
+rig publishes every 4-5 s, so the sample after an unanswered train (about one in five at 1 % loss) runs on the estimator
+alone. **Change:** when a sample with a train begins less than AP_TRAIN_CARRY_NS = 10 s after the last train was
+applied, the freshness is extended to that sample's start + 5 s (`ap_train_carry()`, from `train_head()`): at the rig's
+4-5 s period one or two missed trains are carried, never more than 10 s after the train; nothing while trains are
+blocked. Cost: on a link that rose during a
+missed train, probes wait one more sample (the next answered train lifts it anyway, bounded by the 1.5 x rise limit as
+before). To be pushed only after the smoke on 813a6058 is scored (one variable at a time).

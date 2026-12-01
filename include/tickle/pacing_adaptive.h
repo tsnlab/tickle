@@ -132,6 +132,9 @@
 #define AP_TRAIN_SETTLE_NS \
     200000000ULL         // guard trips sooner than this (and two RTprop) after a train are its own queue's
 #define AP_TRAIN_HIST 3U // the trains the median reads
+#define AP_TRAIN_CARRY_NS \
+    10000000000ULL // a sample that begins this soon after the last train was applied keeps it fresh for one more
+                   // AP_TRAIN_FRESH_NS (its own train may go unanswered: a datagram of it lost)
 // 2.3.0 (adaptive_pacing/DESIGN.md 29), set by the writer once a sample from what the last one showed:
 #define AP_PPM 1000000U
 #define AP_BURST_STEP \
@@ -224,6 +227,7 @@ struct ap_pacer {
     uint32_t train_block;
     uint64_t train_trips0;
     uint64_t train_fresh_until_ns;
+    uint64_t train_applied_ns; // when the last train was applied (0: never)
     bool train_confirmed; // a round after the train settled delivered at least half its estimate: not a burst's reading
     uint64_t
         train_delivered_bps; // the most a round delivered after a train settled, at most the estimate: the floor's base
@@ -970,6 +974,7 @@ static inline void ap_train_apply(struct ap_pacer* ctl, uint64_t now, uint64_t e
     ctl->train_est_bps = estimate;
     ctl->train_trips0 = ctl->train_late_trips;
     ctl->train_fresh_until_ns = now + AP_TRAIN_FRESH_NS;
+    ctl->train_applied_ns = now;
     ctl->train_settle_ns = now + AP_TRAIN_SETTLE_NS + (2U * ap_rtprop_ns(ctl));
     ctl->train_confirmed = false;
     ctl->train_delivered_bps = ap_min_u64(ctl->train_delivered_bps, estimate);
@@ -1040,6 +1045,19 @@ static inline uint64_t ap_train_choose(const struct ap_pacer* ctl, uint64_t cand
 static inline void ap_note_train_units(struct ap_pacer* ctl, uint32_t count) {
     ctl->train_unit_lo = ctl->units_sent;
     ctl->train_unit_hi = ctl->units_sent + (2U * (uint64_t)count);
+}
+
+// A sample with a train begins at `now` (the writer). A train applied less than AP_TRAIN_CARRY_NS ago stays fresh
+// through it: the freshness (round cap, floor, probe hold) lasted AP_TRAIN_FRESH_NS, the rig's sample period, so the
+// sample after a train that went unanswered - one in five at 1 % loss - ran on the estimator alone and probed past a
+// falling link (2.3.0 smoke, DESIGN.md 29.5). Never more than AP_TRAIN_CARRY_NS after the train (one or two missed
+// trains at the rig's 4-5 s period), and not while trains are blocked.
+static inline void ap_train_carry(struct ap_pacer* ctl, uint64_t now) {
+    if (ctl->train_est_bps == 0 || ctl->train_block != 0 || ctl->train_applied_ns == 0 ||
+        now - ctl->train_applied_ns >= AP_TRAIN_CARRY_NS) {
+        return;
+    }
+    ctl->train_fresh_until_ns = ap_max_u64(ctl->train_fresh_until_ns, now + AP_TRAIN_FRESH_NS);
 }
 
 // One reader's train of `round`: `sample_bps` on the wire over a span of `span_ns`. True when it was read.
