@@ -819,6 +819,25 @@ static void test_a_reader_that_answered_is_never_skipped(void) {
     destroy_adaptive();
 }
 
+static void test_lost_trains_do_not_stop_trains(void) {
+    // A train the reader asked a datagram of again was lost, not unread: three such in a row stop nothing (S2's
+    // Gilbert-Elliott bursts took a link's first three trains on the rig). An intact one still counts (the test above).
+    create_adaptive(tt_RATE_CONTROL_ADAPTIVE);
+    struct tt_Peer reader = {PEER_ID, PEER_IP, 8282};
+    for (uint32_t sample_no = 0; sample_no < 4; sample_no++) {
+        uint32_t first_seq = pub.seq_no + 1U;
+        sent_n = 0;
+        publish_and_send(); // unanswered
+        EXPECT_EQ_U32(1, count_trains());
+        rate_note_resent(&node, &reader, large_find(&pub, first_seq), 3); // the reader asked for its fourth datagram
+        EXPECT_TRUE(node.rate[0].train_hit);
+    }
+    EXPECT_EQ_U32(0, node.rate[0].train_skips);
+    struct tt_PeerAck* ack = find_peer_ack(&pub, PEER_ID, PEER_ENTITY);
+    EXPECT_EQ_U32(0, ack->train_misses);
+    destroy_adaptive();
+}
+
 static void test_no_train_off_an_adaptive_link_or_for_a_short_sample(void) {
     create_adaptive(tt_RATE_CONTROL_OFF);
     publish_and_send();
@@ -968,6 +987,7 @@ int main(void) {
     test_a_burst_follows_the_train_unpaced_and_uncharged();
     test_a_retrain_at_fragment_256_and_its_misses_apart();
     test_a_reader_that_answered_is_never_skipped();
+    test_lost_trains_do_not_stop_trains();
     if (test_failures != 0) {
         printf("test_train: %d check(s) failed\n", test_failures);
         return 1;

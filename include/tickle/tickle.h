@@ -1397,6 +1397,11 @@ struct tt_RateControl {
     uint64_t trips0;
     uint8_t retrain_misses;
     uint16_t retrain_skip;
+    // The sample's train and its latest re-train (from fragment retrain_lo) had a datagram a reader asked for again: an
+    // answer of 0 to it is the loss's, not an older reader's.
+    bool train_hit;
+    bool retrain_hit;
+    uint16_t retrain_lo;
     // Counters (diagnostics): trains and re-trains sent, re-trains answered, and the times trains or re-trains were
     // stopped for unanswered ones.
     uint32_t trains_sent;
