@@ -1,0 +1,44 @@
+N2   rl128k AUTO  p50       14 ms; 519fd93f     15; undelivered 0/45, pre-match excluded 0 ok
+N2   rl128k fmtu  p50       14 ms; 519fd93f     14; undelivered 0/45, pre-match excluded 0 ok
+N4   rl1m   AUTO  p50      680 ms; 519fd93f    741; undelivered 0/45, pre-match excluded 0 ok
+N4   rl1m   fmtu  p50      665 ms; 519fd93f    775; undelivered 0/45, pre-match excluded 0 ok
+P3   rl1m   AUTO  p50      633 ms; 519fd93f    628; undelivered 0/45, pre-match excluded 0 ok
+P3   rl1m   fmtu  p50      625 ms; 519fd93f    629; undelivered 0/45, pre-match excluded 0 ok
+P4   rl128k AUTO  p50       76 ms; 519fd93f     66; undelivered 0/45, pre-match excluded 0 WORSE
+P4   rl128k fmtu  p50       70 ms; 519fd93f     64; undelivered 0/45, pre-match excluded 0 WORSE
+P5a  rl128k AUTO  p50       56 ms; 519fd93f     84; undelivered 0/45, pre-match excluded 0 ok
+P5a  rl128k fmtu  p50       52 ms; 519fd93f     84; undelivered 0/45, pre-match excluded 0 ok
+P5a  rl1m   AUTO  p50      883 ms; 519fd93f    889; undelivered 0/45, pre-match excluded 0 ok
+P5a  rl1m   fmtu  p50      834 ms; 519fd93f    883; undelivered 0/45, pre-match excluded 0 ok
+P5b  rl1m   AUTO  p50      883 ms; 519fd93f    884; undelivered 0/45, pre-match excluded 0 ok
+P5b  rl1m   fmtu  p50      883 ms; 519fd93f    884; undelivered 0/45, pre-match excluded 0 ok
+P6   rl128k AUTO  p50       42 ms; 519fd93f     42; undelivered 0/38, pre-match excluded 0 ok
+P6   rl128k fmtu  p50       42 ms; 519fd93f     42; undelivered 0/38, pre-match excluded 0 ok
+S1   rl1m   AUTO  p50    2,262 ms; 519fd93f   2281; undelivered 0/15, pre-match excluded 0 ok
+S1   rl1m   fmtu  p50    2,268 ms; 519fd93f   2280; undelivered 0/15, pre-match excluded 0 ok
+S2   rl1m   AUTO  p50    2,357 ms; 519fd93f   2389; undelivered 0/15, pre-match excluded 0 ok
+S2   rl1m   fmtu  p50    2,275 ms; 519fd93f   2565; undelivered 0/15, pre-match excluded 0 ok
+N2   rl128k tickle-ad       fwd bytes/payload byte 1.050 (Cyclone 1.054, Fast DDS 3.021); TRAIN heartbeats 44
+N2   rl128k tickle-ad-fmtu  fwd bytes/payload byte 1.051 (Cyclone 1.054, Fast DDS 3.021); TRAIN heartbeats 45
+N4   rl1m   tickle-ad       fwd bytes/payload byte 1.092 (Cyclone 1.545, Fast DDS 87.594); TRAIN heartbeats 95
+N4   rl1m   tickle-ad-fmtu  fwd bytes/payload byte 1.104 (Cyclone 1.545, Fast DDS 87.594); TRAIN heartbeats 89
+P3   rl1m   tickle-ad       fwd bytes/payload byte 1.080 (Cyclone 2.088, Fast DDS 109.254); TRAIN heartbeats 95
+P3   rl1m   tickle-ad-fmtu  fwd bytes/payload byte 1.069 (Cyclone 2.088, Fast DDS 109.254); TRAIN heartbeats 95
+P4   rl128k tickle-ad       fwd bytes/payload byte 1.059 (Cyclone 1.169, Fast DDS 6.634); TRAIN heartbeats 44
+P4   rl128k tickle-ad-fmtu  fwd bytes/payload byte 1.062 (Cyclone 1.169, Fast DDS 6.634); TRAIN heartbeats 45
+P5a  rl128k tickle-ad       fwd bytes/payload byte 1.060 (Cyclone 1.204, Fast DDS 5.617); TRAIN heartbeats 44
+P5a  rl128k tickle-ad-fmtu  fwd bytes/payload byte 1.061 (Cyclone 1.204, Fast DDS 5.617); TRAIN heartbeats 43
+P5a  rl1m   tickle-ad       fwd bytes/payload byte 1.165 (Cyclone 1.988, Fast DDS 52.391); TRAIN heartbeats 84
+P5a  rl1m   tickle-ad-fmtu  fwd bytes/payload byte 1.173 (Cyclone 1.988, Fast DDS 52.391); TRAIN heartbeats 77
+P5b  rl1m   tickle-ad       fwd bytes/payload byte 1.105 (Cyclone 1.977, Fast DDS 78.245); TRAIN heartbeats 84
+P5b  rl1m   tickle-ad-fmtu  fwd bytes/payload byte 1.125 (Cyclone 1.977, Fast DDS 78.245); TRAIN heartbeats 83
+P6   rl128k tickle-ad       fwd bytes/payload byte 1.059 (Cyclone 1.162, Fast DDS 3.989); TRAIN heartbeats 37
+P6   rl128k tickle-ad-fmtu  fwd bytes/payload byte 1.062 (Cyclone 1.162, Fast DDS 3.989); TRAIN heartbeats 38
+S1   rl1m   tickle-ad       fwd bytes/payload byte 1.081 (Cyclone 4.874, Fast DDS 477.701); TRAIN heartbeats 38
+S1   rl1m   tickle-ad-fmtu  fwd bytes/payload byte 1.064 (Cyclone 4.874, Fast DDS 477.701); TRAIN heartbeats 33
+S2   rl1m   tickle-ad       fwd bytes/payload byte 1.144 (Cyclone 8.077, Fast DDS 474.724); TRAIN heartbeats 23
+S2   rl1m   tickle-ad-fmtu  fwd bytes/payload byte 1.106 (Cyclone 8.077, Fast DDS 474.724); TRAIN heartbeats 26
+fails 2
+FAIL P4/rl128k/AUTO: p50 76 > max(1.02 x, +1 ms) 519fd93f 66
+FAIL P4/rl128k/fmtu: p50 70 > max(1.02 x, +1 ms) 519fd93f 64
+GATE FAIL
