@@ -21,7 +21,11 @@
 //   rest is
 //     paced after the train's debt; an answer sets the rate; an answer of 0 (an older reader), or one with no train
 //     outstanding, changes nothing; three unanswered trains stop them for TRAIN_SKIP_SAMPLES samples; no train goes on
-//     a link that is not ADAPTIVE.
+//     a link that is not ADAPTIVE;
+//   - 2.3.0 (DESIGN.md 29): the loss-aware share, the loss estimate and the burst budget's AIMD; a burst after the
+//   train
+//     unpaced and not charged; a re-train at fragment 256 that the reader stamps by the fixed convention, and an
+//     unanswered re-train counted apart from the head's trains.
 
 #define tt_MAX_BUFFER_LENGTH 65507
 #define tt_LARGE_SAMPLES 1 // as rmw_tickle builds core
@@ -80,8 +84,8 @@ static void test_first_sample_sets_the_rate(void) {
     EXPECT_TRUE(sample(&ap, 1, 30U * MBIT));
     EXPECT_TRUE(ap.state == AP_CRUISE);
     EXPECT_EQ_U64(30U * MBIT, ap.train_est_bps);
-    EXPECT_EQ_U64(29100000ULL, ap.rate_bps); // 97 % of the capacity
-    EXPECT_EQ_U64(29100000ULL, ap_btlbw_bps(&ap));
+    EXPECT_EQ_U64(30000000ULL, ap.rate_bps); // 100 % of the capacity
+    EXPECT_EQ_U64(30000000ULL, ap_btlbw_bps(&ap));
     EXPECT_TRUE(ap.train_fresh_until_ns > 10U * tt_SECOND); // probes wait
 }
 
@@ -91,7 +95,7 @@ static void test_a_drop_is_taken_at_once_and_a_rise_is_bounded(void) {
     EXPECT_TRUE(sample(&ap, 1, 30U * MBIT));
     EXPECT_TRUE(sample(&ap, 2, 4U * MBIT)); // one train says the link fell: believed at once
     EXPECT_EQ_U64(4U * MBIT, ap.train_est_bps);
-    EXPECT_EQ_U64(3880000ULL, ap.rate_bps);
+    EXPECT_EQ_U64(4000000ULL, ap.rate_bps);
     EXPECT_TRUE(sample(&ap, 3, 4U * MBIT));
     // A real step up: 4 -> 30. Median of (4, 4, 30) is 4: one train raises it by 1.5x only; the next agrees, and it is
     // taken.
@@ -99,7 +103,7 @@ static void test_a_drop_is_taken_at_once_and_a_rise_is_bounded(void) {
     EXPECT_EQ_U64(6U * MBIT, ap.train_est_bps);
     EXPECT_TRUE(sample(&ap, 5, 30U * MBIT));
     EXPECT_EQ_U64(30U * MBIT, ap.train_est_bps);
-    EXPECT_EQ_U64(29100000ULL, ap.rate_bps);
+    EXPECT_EQ_U64(30000000ULL, ap.rate_bps);
 }
 
 static void test_a_one_train_dip_recovers_at_the_next(void) {
@@ -169,7 +173,7 @@ static void test_trains_that_read_too_high_are_blocked(void) {
     EXPECT_EQ_U64(28U * MBIT, ap_btlbw_bps(&ap)); // the train's 900 does not raise it
     // But a train that reads lower than that is still believed.
     EXPECT_TRUE(sample(&ap, 5, 10U * MBIT));
-    EXPECT_EQ_U64(9700000ULL, ap_btlbw_bps(&ap));
+    EXPECT_EQ_U64(10000000ULL, ap_btlbw_bps(&ap));
     // And the block ends: AP_TRAIN_BLOCK_SAMPLES rounds on, a train rises again (by the bounded step).
     for (uint32_t round = 6; round < 6U + AP_TRAIN_BLOCK_SAMPLES; round++) {
         EXPECT_TRUE(sample(&ap, round, 10U * MBIT));
@@ -211,8 +215,8 @@ static void test_a_round_reads_no_more_than_a_fresh_train(void) {
     ap.round_sent = 1000000U;
     ap.delivered = ap.round_delivered + 1000000U; // 1 MB in 50 ms: 160 Mbit/s, capped at 1.5 x the rate
     ap_end_round(&ap, T_APPLY + (50U * MS_NS));
-    EXPECT_TRUE(ap_btlbw_bps(&ap) <= 29100000ULL);
-    EXPECT_TRUE(ap.rate_bps <= 29100000ULL);
+    EXPECT_TRUE(ap_btlbw_bps(&ap) <= 30000000ULL);
+    EXPECT_TRUE(ap.rate_bps <= 30000000ULL);
 }
 
 static void test_a_trains_own_units_are_not_the_queue_guards(void) {
@@ -267,8 +271,8 @@ static void test_a_collapsed_rate_is_lifted_by_the_next_train(void) {
     ap_filter_reset(&ap.bw, 500000U, ap.rounds);
     ap.rate_bps = 500000U;
     EXPECT_TRUE(sample(&ap, 2, 30U * MBIT));
-    EXPECT_EQ_U64(29100000ULL, ap_btlbw_bps(&ap));
-    EXPECT_EQ_U64(29100000ULL, ap.rate_bps);
+    EXPECT_EQ_U64(30000000ULL, ap_btlbw_bps(&ap));
+    EXPECT_EQ_U64(30000000ULL, ap.rate_bps);
     // And the bound against implausible rises is the most the recent trains said, not a collapsed estimate.
     ap.train_est_bps = 500000U;
     EXPECT_TRUE(sample(&ap, 3, 30U * MBIT));
@@ -447,6 +451,50 @@ static void test_reader_keeps_a_slot_a_writer(void) {
     EXPECT_EQ_U32(119, train_rx_take(&rx, 99, 0x999));
 }
 
+static void test_reader_stamps_a_retrain_at_fragment_256(void) {
+    rx_reset();
+    uint64_t t0 = test_mock_now;
+    for (uint32_t i = 0; i < 300U; i++) { // a sample's fragments 0..299, 50 us apart, the first at seq_no 1000
+        test_mock_now = t0 + (i * 50000ULL);
+        train_rx_note(&rx, 5, 0x77, 1000U + i, i);
+    }
+    train_rx_close(&rx, 5, 0x77, 1000U + 256U + 19U); // a re-train of 20 from fragment 256
+    EXPECT_EQ_U32(119, train_rx_take(&rx, 5, 0x77));  // 19 gaps of 50 us, as a head train's
+    train_rx_close(&rx, 5, 0x77, 1000U + 19U);        // the head's fragments are no longer the slot's: none
+    EXPECT_EQ_U32(0, train_rx_take(&rx, 5, 0x77));
+}
+
+// ---- 2.3.0: the loss-aware share, the loss estimate, the burst budget
+
+static void test_the_loss_aware_share(void) {
+    EXPECT_EQ_U32(AP_TRAIN_RATE_PCT, ap_loss_share_pct(0, false));
+    EXPECT_EQ_U32(101, ap_loss_share_pct(10000U, false)); // 1 %: 100 / 0.99
+    EXPECT_EQ_U32(105, ap_loss_share_pct(50000U, false));
+    EXPECT_EQ_U32(125, ap_loss_share_pct(600000U, false));             // read at most 20 %
+    EXPECT_EQ_U32(AP_TRAIN_RATE_PCT, ap_loss_share_pct(50000U, true)); // a guard tripped: the loss was the queue's
+    struct ap_pacer ap;
+    new_pacer(&ap);
+    ap.train_pct = 105U;
+    EXPECT_TRUE(sample(&ap, 1, 30U * MBIT));
+    EXPECT_TRUE(within_pct(ap.rate_bps, 31500000ULL, 1));
+}
+
+static void test_the_loss_estimate(void) {
+    EXPECT_EQ_U32(10000, ap_loss_ewma(0, 1, 100));      // the first sample is taken
+    EXPECT_EQ_U32(15000, ap_loss_ewma(10000U, 3, 100)); // then a quarter of each
+    EXPECT_EQ_U32(10000, ap_loss_ewma(10000U, 5, 10));  // too short a paced part says nothing
+    EXPECT_EQ_U32(AP_PPM, ap_loss_ewma(0, 500, 100));   // more asked for than sent (repairs of repairs): all of it
+}
+
+static void test_the_burst_budget(void) {
+    EXPECT_EQ_U32(24, ap_burst_next(0, 16, 0, 16, 0));          // a whole head: one step up from the train
+    EXPECT_EQ_U32(40, ap_burst_next(32, 16, 1, 32, 0));         // one loss is random loss's
+    EXPECT_EQ_U32(20, ap_burst_next(40, 16, 2, 40, 0));         // two halve it
+    EXPECT_EQ_U32(16, ap_burst_next(20, 16, 5, 20, 0));         // never under the train
+    EXPECT_EQ_U32(108, ap_burst_next(100, 16, 3, 100, 10000U)); // 1 % of 100, twice, and one: 3 is random
+    EXPECT_EQ_U32(AP_BURST_MAX, ap_burst_next(AP_BURST_MAX, 16, 0, 100, 0));
+}
+
 // ---- The writer on an ADAPTIVE link
 
 static struct tt_InitOptions one_link(uint8_t profile) {
@@ -593,6 +641,36 @@ static void publish_and_send(void) {
     EXPECT_TRUE(!large_unsent());
 }
 
+// As run_until_sent(), answering the reader's open train between events as a reader at `bps` would - all of them, or
+// (heads_only) a sample's head trains only, as an older reader does.
+static uint16_t span_for(const struct tt_PeerAck* ack, uint64_t bps);
+static void run_until_sent_answering(uint64_t bps, bool heads_only) {
+    struct tt_PeerAck* ack = find_peer_ack(&pub, PEER_ID, PEER_ENTITY);
+    uint64_t give_up = test_mock_now + (120ULL * tt_SECOND);
+    uint32_t entries = 0;
+    while (large_unsent() && test_mock_now < give_up && entries < 1000000U) {
+        if (ack != NULL && ack->train_open && !(heads_only && ack->train_retrain)) {
+            rate_acknack(&node, PEER_IP, PEER_ID, ack, ack->train_seq + 1U, ack->train_seq + 1U, span_for(ack, bps));
+        }
+        uint64_t next = 0;
+        bool has_next = false;
+        if (!sched_next_time(&node, &next)) {
+            break;
+        }
+        test_mock_now = next > test_mock_now ? next : test_mock_now;
+        if (run_due_entry(&node, test_mock_now, &has_next, &next)) {
+            entries++;
+        }
+    }
+}
+
+static void publish_answering(uint64_t bps, bool heads_only) {
+    uint8_t data[8] = {0};
+    EXPECT_EQ_INT(tt_RET_OK, tt_Publisher_publish(&pub, (struct tt_Data*)data));
+    run_until_sent_answering(bps, heads_only);
+    EXPECT_TRUE(!large_unsent());
+}
+
 static uint32_t count_trains(void) {
     uint32_t trains = 0;
     for (uint32_t i = 0; i < sent_n; i++) {
@@ -660,7 +738,7 @@ static void test_an_answer_sets_the_rate_and_zero_or_a_stray_one_does_not(void) 
     rate_acknack(&node, PEER_IP, PEER_ID, ack, 20, 20, span_for(ack, 30U * MBIT));
     EXPECT_TRUE(!ack->train_open);
     EXPECT_TRUE(within_pct(node.rate[0].ap.train_est_bps, 30U * MBIT, 2));
-    EXPECT_TRUE(within_pct(node.rate[0].ap.rate_bps, 29100000ULL, 2));
+    EXPECT_TRUE(within_pct(node.rate[0].ap.rate_bps, 30000000ULL, 2));
     EXPECT_TRUE(node.rate[0].ap.state == AP_CRUISE);
     EXPECT_EQ_U64(node.rate[0].ap.rate_bps, node.rate[0].applied_bps); // the bucket has it
     // No train is outstanding now: a reserved field that is not zero is not read (a hand-built ACKNACK leaves it so).
@@ -738,6 +816,75 @@ static void test_the_train_grows_with_the_link(void) {
     EXPECT_EQ_U32(tt_TRAIN_MAX_K, train_length(&rate));
 }
 
+static void test_a_burst_follows_the_train_unpaced_and_uncharged(void) {
+    create_adaptive(tt_RATE_CONTROL_ADAPTIVE);
+    publish_and_send();              // the link's first train (waited for once)
+    node.rate[0].burst_budget = 40U; // a head that lost nothing: 48 next
+    sent_n = 0;
+    publish_and_send();
+    EXPECT_EQ_U32(48, node.rate[0].cur_burst);
+    uint32_t fragments = 0;
+    uint32_t last_burst = UINT32_MAX;
+    uint32_t next_paced = UINT32_MAX;
+    uint32_t train_heartbeat = UINT32_MAX;
+    for (uint32_t i = 0; i < sent_n; i++) {
+        if (sent_log[i].kind == SENT_HEARTBEAT && (sent_log[i].flags & tt_HEARTBEAT_FLAG_TRAIN) != 0) {
+            train_heartbeat = fragments; // after this many fragments
+        }
+        if (sent_log[i].kind != SENT_FRAGMENT) {
+            continue;
+        }
+        fragments++;
+        if (fragments == 48U) {
+            last_burst = i;
+        } else if (fragments == 49U) {
+            next_paced = i;
+        }
+    }
+    EXPECT_EQ_U32(16, train_heartbeat);                           // the train is the burst's first 16
+    EXPECT_EQ_U64(sent_log[0].at_ns, sent_log[last_burst].at_ns); // the 48 back to back
+    // The 49th waits for the train's debt only, not the burst's: 16 datagrams at the rate, not 48.
+    EXPECT_TRUE(node.rate[0].applied_bps != 0);
+    uint64_t unit_ns = ((uint64_t)node.rate[0].unit_wire * 8U * tt_SECOND) /
+                       (node.rate[0].applied_bps != 0 ? node.rate[0].applied_bps : 1U);
+    EXPECT_TRUE(sent_log[next_paced].at_ns - sent_log[0].at_ns < 32U * unit_ns);
+    destroy_adaptive();
+}
+
+static void test_a_retrain_at_fragment_256_and_its_misses_apart(void) {
+    create_adaptive(tt_RATE_CONTROL_ADAPTIVE);
+    sample_len = 600U * 1024U; // 439 fragments: a re-train at 256 (and none at 512)
+    uint32_t first_seq = pub.seq_no + 1U;
+    publish_answering(30U * MBIT, false);
+    EXPECT_EQ_U32(2, count_trains());
+    uint32_t k = node.rate[0].cur_k;
+    uint32_t retrain_last = 0;
+    for (uint32_t i = 0; i < sent_n; i++) {
+        if (sent_log[i].kind == SENT_HEARTBEAT && (sent_log[i].flags & tt_HEARTBEAT_FLAG_TRAIN) != 0) {
+            retrain_last = sent_log[i].seq_no;
+        }
+    }
+    EXPECT_EQ_U32(first_seq + 256U + k - 1U, retrain_last); // closes the train from fragment 256
+    EXPECT_EQ_U64(2, node.rate[0].ap.train_applied);        // both answers read
+    // A reader that answers the head's trains only (an older one): its re-trains go unanswered. Two in a row stop them
+    // for TRAIN_SKIP_SAMPLES samples; the head's trains go on, and nothing counts against them.
+    sent_n = 0;
+    publish_answering(30U * MBIT, true); // head answered, re-train not
+    EXPECT_EQ_U32(2, count_trains());
+    sent_n = 0;
+    publish_answering(30U * MBIT, true); // finds one re-train miss; this one's re-train goes unanswered too
+    EXPECT_EQ_U32(2, count_trains());
+    EXPECT_EQ_U32(1, node.rate[0].retrain_misses);
+    sent_n = 0;
+    publish_answering(30U * MBIT, true); // finds the second: no re-train
+    EXPECT_EQ_U32(1, count_trains());
+    EXPECT_EQ_U32(TRAIN_SKIP_SAMPLES - 1U, node.rate[0].retrain_skip);
+    struct tt_PeerAck* ack = find_peer_ack(&pub, PEER_ID, PEER_ENTITY);
+    EXPECT_EQ_U32(0, ack->train_misses);
+    EXPECT_EQ_U32(0, node.rate[0].train_skip);
+    destroy_adaptive();
+}
+
 int main(void) {
     tt_current_log_level = TT_LOG_NONE;
     test_first_sample_sets_the_rate();
@@ -769,6 +916,12 @@ int main(void) {
     test_no_train_off_an_adaptive_link_or_for_a_short_sample();
     test_no_train_while_the_hybrid_transport_measures_the_reader();
     test_the_train_grows_with_the_link();
+    test_reader_stamps_a_retrain_at_fragment_256();
+    test_the_loss_aware_share();
+    test_the_loss_estimate();
+    test_the_burst_budget();
+    test_a_burst_follows_the_train_unpaced_and_uncharged();
+    test_a_retrain_at_fragment_256_and_its_misses_apart();
     if (test_failures != 0) {
         printf("test_train: %d check(s) failed\n", test_failures);
         return 1;

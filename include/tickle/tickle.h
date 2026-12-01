@@ -1378,6 +1378,25 @@ struct tt_RateControl {
     uint16_t train_skip;  // samples still to go without a train (the last ones went unanswered)
     bool train_waited; // the link's first train has been waited for (once: a link whose trains are never read pays it
                        // once)
+    // 2.3.0 (adaptive_pacing/DESIGN.md 29). The burst budget: datagrams of a sample's head sent unpaced, the train's
+    // first (AIMD on the head's completeness, ap_burst_next()); the paced part's loss (ppm, EWMA over samples); whether
+    // the last sample tripped a guard (the loss-aware share holds then). The sample being counted: its first seq_no,
+    // datagrams, unpaced head, train length, the head's and the paced part's datagrams asked for again, and the guard
+    // trips when it began. Re-trains (a train at every tt_TRAIN_RETRAIN_EVERY-th datagram) unanswered in a row, and
+    // samples still to go without one.
+    uint32_t burst_budget;
+    uint32_t loss_ppm;
+    bool tripped;
+    bool cur_valid;
+    uint32_t cur_seq;
+    uint16_t cur_count;
+    uint16_t cur_burst;
+    uint16_t cur_k;
+    uint32_t head_lost;
+    uint32_t paced_lost;
+    uint64_t trips0;
+    uint8_t retrain_misses;
+    uint16_t retrain_skip;
 };
 
 #if tt_LARGE_SAMPLES
@@ -1386,6 +1405,10 @@ struct tt_RateControl {
 // us[i] microseconds after fragment 0, when bit i of valid is set. pending is the span of the train its HEARTBEAT
 // closed, in 8 us units, for the next ACKNACK to that writer (0: none).
 #define tt_TRAIN_MAX_K 40U
+// A re-train (2.3.0, a fixed convention between writer and reader, no wire change): a writer may send a train again
+// from fragment j x tt_TRAIN_RETRAIN_EVERY of a large sample (j >= 1); a reader stamps those fragments as it stamps a
+// sample's first ones, and the TRAIN HEARTBEAT that names the re-train's last fragment closes it.
+#define tt_TRAIN_RETRAIN_EVERY 256U
 #define tt_TRAIN_RX_WRITERS 4U
 struct tt_TrainRx {
     uint8_t source; // the writer's context id; tt_CONTEXT_ID_INVALID (0) = unused
@@ -3114,6 +3137,12 @@ struct tt_LargeCursor {
     uint8_t train_left;
     uint8_t train_k;
     uint8_t train_for; // the destination (index + 1) a train was decided for, in this sample: 0 = none yet
+    // 2.3.0: the fragment the current train began at (0, or a re-train's j x tt_TRAIN_RETRAIN_EVERY), the one a
+    // re-train was last decided at (it is decided once), and the burst's datagrams after the train still to send
+    // unpaced and uncharged
+    uint16_t train_start;
+    uint16_t retrain_at;
+    uint16_t burst_left;
     uint64_t
         train_wait_ns; // the link's first train: the rest of the sample waits for its answer until then (0: no wait)
 #if tt_HYBRID_TRANSPORT
@@ -3209,6 +3238,7 @@ struct tt_PeerAck {
     uint8_t train_k;
     uint8_t train_misses;
     bool train_open;
+    bool train_retrain; // the open train is a re-train (2.3.0): unanswered, it is not counted in train_misses
 #endif
 };
 
