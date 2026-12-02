@@ -1129,7 +1129,7 @@ point only (the rig's round 3: fewer repairs, S1 1 MiB +3% against 100%).
   unpaced: the train's K first, charged to the bucket as before, then B - K more that are **not** charged (the bucket
   is put back as it was before them). B is AIMD on the head's completeness, decided when the next sample begins:
   +8 after a head that lost no more than random loss explains (1 + 2 x p x B datagrams asked for again, p the paced
-  part's loss), halved otherwise, never under K, at most 4096. It starts at K, so the first samples are as before. The
+  part's loss), halved otherwise, never under K, at most 64 (4096 before 29.7). It starts at K, so the first samples are as before. The
   head's units are kept out of the queue guard as the train's are (`ap_note_train_units(B)`).
 * **s - loss-aware share** (`ap_loss_share_pct()`, `ap_loss_ewma()`). The share of a train's estimate is
   AP_TRAIN_RATE_PCT / (1 - p), p the paced part's loss (EWMA over samples, a quarter of the newest; at most 5 % since
@@ -1221,3 +1221,29 @@ P3 1 MiB (625 / 632 ms), N4 1 MiB (651 / 696, better than 519fd93f's 741 / 775) 
   or ACKNACK - still counts.
 * S2 fmtu's sample 0 undelivered, and AUTO's sample 2: not diagnosed from the writer's side (the reader's `.far` is
   needed); AUTO's followed a rate of 1.1 Mbit/s for a 1 MiB sample every 5 s.
+
+### 29.7 The full benchmark (bdec801c): P3 retransmissions, and the burst's ceiling (prepared, not pushed)
+
+The 360-run benchmark (`ab/wifi-adaptive-s1` 2c63ac70, `WIFI_5G_TRAIN_ADAPTIVE_23.md`): 0 samples undelivered; at
+1 MiB AUTO 13/1/1 against fresh CycloneDDS and 15/0/0 against Fast DDS, fmtu 12/2/1 and 15/0/0; at 128 KiB AUTO 11/4/0 and
+13/2/0, fmtu 9/6/0 and 14/1/0; against 519fd93f no loss at 1 MiB and one sub-ms loss at 128 KiB (M1 fmtu); forward tap
+bytes per payload byte 1.039-1.222, below both DDS arms in all 30 cells. Left: P5a 1 MiB against CycloneDDS (883 vs
+842 ms, both arms), and retransmissions above 519fd93f's at 1 MiB on P3 (AUTO 756-1,086 against 346-379; fmtu 617-626
+against 317-796), P5a fmtu, RS AUTO and P6 AUTO.
+
+**P3: the burst's AIMD cycles against the 100-packet queue.** The rate is not the cause (RATETRACE: rounds over
+1.3 x the capacity only in AUTO's first 20 s, before its first trains; none after, either arm). 519fd93f's ~350 is the
+link's 1 % of 32,535 datagrams. The burst grows 8 a sample while its head loses no more than random loss explains, past
+the queue (about 100 datagrams on these links), overflows, halves, and grows again - each cycle a few dozen drops. The
+model shows the same: `lib100+bsr` sends 177 datagrams more than `lib100` on P3 1 MiB (6 seeds), b being the part
+(r and s alone: -33 to -40). **Change:** AP_BURST_MAX 4096 -> 64. In the model (10 seeds, `lib100+bsr` against
+`lib100`): P3 1 MiB +10.3 -> -1.6 ms and its extra datagrams 177 -> -32; P4 128 KiB +5.4 -> -1.0; P6 128 KiB +4.2 ->
++0.2; M1 +2.9 / +3.1 -> +1.2 / +0.7; the gains kept (P5a/P5b 1 MiB -223, P5a/P5b 128 KiB -19/-17, N1 128 KiB -6.4, N4
+-7/-22, P7 1 MiB -32, S2 -18/-93). Alternatives measured and not taken: a cap of 48 (loses N1 128 KiB and P7 1 MiB), a
+cap in ms of the train's estimate (20-40 ms: loses P5a/P5b 128 KiB, whose gain is a burst after a step up while the
+estimate is still the old one), and halving on two losses in the head's last quarter (keeps the P3 rise at +29). A
+fixed 64 is a constant against the rig's 100-packet queues: a real access point's queue is usually longer, so it
+is conservative there; a link with a shorter one (S, 40) is found by the AIMD below it as before.
+
+Reproduce: algosim reads BURST_CAP (datagrams), BURST_MS (ms of the train estimate) and BURST_TAIL (losses in the
+head last quarter that halve it) from the environment; `ARMS=lib100,lib100+bsr BURST_CAP=64 run23.py ...`.

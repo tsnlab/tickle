@@ -1028,6 +1028,7 @@ static struct {
     bool waited;           // the first train's answer was awaited
     uint64_t wait_until;   // ... until then (paced sending holds)
     int64_t rt_lo, rt_hi;  // r: the re-train in progress (offsets in the sample), lo = hi = 0 for none
+    int64_t first;         // the sample's first unit
     uint32_t tail_sent;    // t: datagrams of the tail sent again
     double loss;           // s, b: the paced part's loss, EWMA over samples
     uint64_t trips0;       // s: guard trips at the sample's start
@@ -1065,6 +1066,7 @@ static void lib_sample_begin(int64_t first, uint32_t units) {
         g_ap_train_pct = (uint64_t)(pct + 0.5);
     }
     lt_.trips0 = lib_trips();
+    lt_.first = first;
     if (lt_.skip != 0) {
         lt_.skip--;
         return;
@@ -1089,6 +1091,14 @@ static void lib_sample_begin(int64_t first, uint32_t units) {
         if (lt_.budget < (double)k) {
             lt_.budget = (double)k;
         }
+        if (getenv("BURST_CAP") != NULL && lt_.budget > atof(getenv("BURST_CAP"))) {
+            lt_.budget = atof(getenv("BURST_CAP"));
+        }
+        if (getenv("BURST_MS") != NULL && ap_.train_est_bps != 0) { // at most this many ms of the link
+            double cap = (double)ap_.train_est_bps * atof(getenv("BURST_MS")) / 1000.0 / (UNIT_WIRE * 8.0);
+            cap = cap < (double)k ? (double)k : cap;
+            lt_.budget = lt_.budget > cap ? cap : lt_.budget;
+        }
         lt_.burst = lt_.budget > (double)units ? units : (uint32_t)lt_.budget;
     }
     ap_note_train_units(&ap_, g_opt_burst ? lt_.burst : k);
@@ -1107,7 +1117,15 @@ static void lib_sample_end(void) {
     lt_.tripped = lib_trips() != lt_.trips0;
     if (g_opt_burst && lt_.k != 0) {
         double expect = 1.0 + 2.0 * lt_.loss * (double)lt_.burst;
-        if ((double)lt_.head_lost <= expect) {
+        bool grow = (double)lt_.head_lost <= expect;
+        if (getenv("BURST_TAIL") != NULL) { // overflow: losses in the last quarter of the head (tail drop)
+            uint32_t tail = 0;
+            for (uint32_t o = lt_.burst - lt_.burst / 4U; o < lt_.burst; o++) {
+                tail += repaired_[lt_.first + o] ? 1U : 0U;
+            }
+            grow = tail < (uint32_t)atoi(getenv("BURST_TAIL"));
+        }
+        if (grow) {
             lt_.budget += 8.0;
         } else {
             lt_.budget = lt_.budget / 2.0;
