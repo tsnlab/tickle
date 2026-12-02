@@ -1,0 +1,3 @@
+P4 128 KiB AUTO: per-run p50 67, 70, 66 -> median 67 ms; 519fd93f median 66 (limit 67.3); undelivered 0/135, pre-match excluded 0 -> ok
+P4 128 KiB fmtu: per-run p50 66, 65, 63 -> median 65 ms; 519fd93f median 64 (limit 65.3); undelivered 0/135, pre-match excluded 0 -> ok
+P4 GATE PASS
