@@ -324,7 +324,7 @@ static void print_discovery(const struct tt_Context* node) {
         "rate_drop_trips=%llu rate_stall_restarts=%llu rate_rtt_samples=%llu rate_units_sent=%llu rate_held_units=%llu "
         "rate_mark_units=%llu rate_jump_units=%llu rate_jump_events=%llu rate_delivered_bytes=%llu "
         "train_samples=%llu train_applied=%llu train_rejected=%llu train_block=%u train_bad=%u train_est_bps=%llu "
-        "trains_sent=%u retrains_sent=%u retrain_answers=%u train_skips=%u retrain_skips=%u",
+        "trains_sent=%u retrains_sent=%u retrain_answers=%u train_skips=%u retrain_skips=%u burst_budget=%llu cur_burst=%llu",
         (unsigned)node->opts.net.links[0].rate_control, (unsigned long long)rate->ap.rate_bps,
         (unsigned long long)ap_btlbw_bps(&rate->ap), (unsigned long long)ap_rtprop_ns(&rate->ap),
         (unsigned long long)rate->ap.samples, (unsigned long long)rate->ap.queue_trips,
@@ -336,7 +336,8 @@ static void print_discovery(const struct tt_Context* node) {
         (unsigned long long)rate->ap.train_applied, (unsigned long long)rate->ap.train_rejected,
         (unsigned)rate->ap.train_block, (unsigned)rate->ap.train_bad, (unsigned long long)rate->ap.train_est_bps,
         (unsigned)rate->trains_sent, (unsigned)rate->retrains_sent, (unsigned)rate->retrain_answers,
-        (unsigned)rate->train_skips, (unsigned)rate->retrain_skips);
+        (unsigned)rate->train_skips, (unsigned)rate->retrain_skips, (unsigned long long)rate->burst_budget,
+        (unsigned long long)rate->cur_burst);
 }
 
 static void print_large(const struct tt_Context* node) {
