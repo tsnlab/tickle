@@ -1160,7 +1160,7 @@ the regressions above. Wire bytes per delivered byte rise most on S2 1 MiB (1.09
 
 ### 29.2 Tests
 
-`tests/test_train.c` (38 tests): the share, the loss estimate and the AIMD (pure functions); a burst of 48 after a
+`tests/test_train.c` (39 tests): the share, the loss estimate and the AIMD (pure functions); a burst of 48 after a
 train of 16, back to back, the 49th datagram waiting for the train's debt only; a re-train at fragment 256 whose
 HEARTBEAT names fragment 256 + K - 1, both answers applied; a reader that answers heads only - re-train misses
 counted apart, two stop re-trains for 16 samples, the head's trains and `train_skip` untouched; a reader that stamps a
@@ -1247,3 +1247,29 @@ is conservative there; a link with a shorter one (S, 40) is found by the AIMD be
 
 Reproduce: algosim reads BURST_CAP (datagrams), BURST_MS (ms of the train estimate) and BURST_TAIL (losses in the
 head last quarter that halve it) from the environment; `ARMS=lib100,lib100+bsr BURST_CAP=64 run23.py ...`.
+
+### 29.8 P5a 1 MiB against CycloneDDS: why 883 ms, and an A/B candidate (branch `ab/algo-2.3-p5a`)
+
+P5a 1 MiB sits at 883-884 ms in all six runs of the full benchmark (CycloneDDS 841-849). 18 of 45 samples go in the
+10 Mbit/s phase and finish at its floor (883-885 ms; CycloneDDS takes 995 there). Nine start about 0.1 s before a
+30 -> 10 Mbit/s step; about half of them take 1.0-1.6 s. With those, the 23rd-fastest sample is a floor sample: to
+beat 842 ms, five of the nine must finish under it (their physical minimum is about 0.69 s). In the 30 Mbit/s phase
+TickLE's median is 364-518 ms against CycloneDDS's 818. 519fd93f shows the same late samples.
+
+In such a sample (run 1, step at 30 s) the drop guard halves the rate 30.6 -> 15.3 Mbit/s within 90 ms of the step; 80 ms
+later two rounds read 23 and 30.5 Mbit/s and the max filter takes the rate back to 30.5, so the queue overflows a second
+time. The writer has every unit counted as held by 0.46-0.66 s; the reader delivers at 1.0-1.6 s (2,002 of its 2,335
+recoveries took 65 ms or more). The readings are high because `rate_units_held()` counts the units a reader leaves out of
+its bitmap while their repair is on its way (answer_ack_request()) as held: after a loss burst of ~100 units, one
+ACKNACK moves the count by that much. algosim does not reproduce the second overflow (its straddling samples finish in
+695-710 ms with the sample offset of the rig), so it cannot show the gain.
+
+**Candidate (this branch only):** a drop guard's cut while a train estimate is in force caps the rounds' readings at the
+cut until the next train (re-train or next sample) - `ap_pacer.train_cut_bps`. In algosim (10 seeds, against the same
+build without it): S2 1 MiB +10.8 ms and +3.2 % wire, N4 1 MiB +3.7, M2 1 MiB -3.0, the rest within 1 ms; the risk is
+bursty random loss read as a drop. The rig A/B (P5a, S2, N4 1 MiB, 3 runs an arm, against 8d4a5d71) decides.
+
+**The deeper fix, modelled only:** count as held only what was received. In algosim (the library's count against an
+exact one, 10 seeds) it removes most of S2's overshoot (rounds over 1.3 x the link 8.9 -> 2.8 %, wire -4.7 %) but costs
+S2 1 MiB +31 ms, P7 1 MiB +23, P4 1 MiB +9; counting only the watermark (contiguous) is worse (more overshoot: the
+watermark jumps). Not ready: the count also feeds the round's delivery, which the exact count makes lumpy.

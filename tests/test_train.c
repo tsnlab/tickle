@@ -241,6 +241,28 @@ static void test_a_round_reads_no_more_than_a_fresh_train(void) {
     EXPECT_TRUE(ap.rate_bps <= 30000000ULL);
 }
 
+static void test_a_drop_guard_cut_holds_until_the_next_train(void) {
+    // P5a (DESIGN.md 29.8): a drop guard's cut under a train's estimate caps what rounds read until the next train -
+    // the readings after a loss burst count repairs on their way as held, and read above the link just cut.
+    struct ap_pacer ap;
+    new_pacer(&ap);
+    EXPECT_TRUE(ap_train_sample(&ap, T_APPLY, 1, 30U * MBIT, 1U * MS_NS));
+    ap.round_sent = 250000U; // most of a round's bytes were repairs: the drop guard
+    ap.round_repair = 200000U;
+    struct ap_round round = {.sample_bps = 10U * MBIT};
+    uint64_t lowered = ap_drop_guard(&ap, &round, ap_btlbw_bps(&ap));
+    EXPECT_TRUE(lowered < 30U * MBIT);
+    EXPECT_EQ_U64(lowered, ap.train_cut_bps);
+    uint64_t now = T_APPLY + tt_SECOND;
+    ap_round_begin(&ap, now);
+    ap.round_sent = 400000U;
+    ap.delivered = ap.round_delivered + 375000U; // a reading of 30 Mbit/s: repairs counted as held
+    ap_end_round(&ap, now + (100U * MS_NS));
+    EXPECT_TRUE(ap_btlbw_bps(&ap) <= lowered);
+    EXPECT_TRUE(ap_train_sample(&ap, now + tt_SECOND, 2, 10U * MBIT, 1U * MS_NS)); // the next train clears it
+    EXPECT_EQ_U64(0, ap.train_cut_bps);
+}
+
 static void test_a_trains_own_units_are_not_the_queue_guards(void) {
     for (int marked = 1; marked >= 0; marked--) {
         struct ap_pacer ap;
@@ -962,6 +984,7 @@ int main(void) {
     test_a_train_stays_fresh_over_one_missed_one();
     test_a_round_reads_no_more_than_a_fresh_train();
     test_a_trains_own_units_are_not_the_queue_guards();
+    test_a_drop_guard_cut_holds_until_the_next_train();
     test_guard_trips_while_the_train_settles_do_not_count();
     test_a_collapsed_rate_is_lifted_by_the_next_train();
     test_the_floor_holds_only_a_train_the_link_confirmed();

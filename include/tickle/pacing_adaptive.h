@@ -228,6 +228,7 @@ struct ap_pacer {
     uint64_t train_trips0;
     uint64_t train_fresh_until_ns;
     uint64_t train_applied_ns; // when the last train was applied (0: never)
+    uint64_t train_cut_bps; // the drop guard's cut since the last train, 0 = none: rounds read no more until the next
     bool train_confirmed; // a round after the train settled delivered at least half its estimate: not a burst's reading
     uint64_t
         train_delivered_bps; // the most a round delivered after a train settled, at most the estimate: the floor's base
@@ -623,6 +624,13 @@ static inline uint64_t ap_drop_guard(struct ap_pacer* ctl, const struct ap_round
     ctl->train_late_trips += ctl->round_end_ns >= ctl->train_settle_ns ? 1U : 0U;
     uint64_t lowered = ap_max_u64(round->sample_bps, bandwidth / AP_BW_RESET_FRACTION);
     ap_filter_reset(&ctl->bw, lowered, ctl->rounds);
+    if (ctl->train_est_bps != 0) {
+        // The link dropped under a train's estimate (P5a, 2.3.0 DESIGN.md 29.8): until the next train, rounds read no
+        // more than the cut. The readings that follow a loss burst count the repairs on their way as held (the reader
+        // leaves them out of its bitmap: rate_units_held()), and read 23-30 Mbit/s on a link just cut to 10 - the max
+        // filter took them and overflowed the queue a second time.
+        ctl->train_cut_bps = ctl->train_cut_bps != 0 ? ap_min_u64(ctl->train_cut_bps, lowered) : lowered;
+    }
     ctl->low_rounds = 0;
     ctl->phase = AP_PH_CRUISE;
     ctl->rounds_since_probe = 0;
@@ -977,6 +985,7 @@ static inline void ap_train_apply(struct ap_pacer* ctl, uint64_t now, uint64_t e
     ctl->train_trips0 = ctl->train_late_trips;
     ctl->train_fresh_until_ns = now + AP_TRAIN_FRESH_NS;
     ctl->train_applied_ns = now;
+    ctl->train_cut_bps = 0;
     ctl->train_settle_ns = now + AP_TRAIN_SETTLE_NS + (2U * ap_rtprop_ns(ctl));
     ctl->train_confirmed = false;
     ctl->train_delivered_bps = ap_min_u64(ctl->train_delivered_bps, estimate);
@@ -1128,6 +1137,9 @@ static inline void ap_end_round(struct ap_pacer* ctl, uint64_t now) {
         // Mbit/s link, rig smoke run): the max filter took it, the rate followed, and the queue it built tripped the
         // guards.
         round.sample_bps = ap_min_u64(round.sample_bps, ctl->train_est_bps * ap_train_pct(ctl) / AP_PERCENT);
+        if (ctl->train_cut_bps != 0) {
+            round.sample_bps = ap_min_u64(round.sample_bps, ctl->train_cut_bps);
+        }
     }
     uint64_t bandwidth = ap_btlbw_bps(ctl);
     ctl->samples++;
