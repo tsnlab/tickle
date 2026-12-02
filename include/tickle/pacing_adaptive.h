@@ -140,7 +140,7 @@
 #define AP_BURST_STEP \
     8U                        // the burst budget grows by this many datagrams after a sample whose head lost no more
                               // than the link's random loss explains, and halves otherwise
-#define AP_BURST_MAX 4096U    // nor more than this (a whole 4 MiB sample in MTU units)
+#define AP_BURST_MAX 64U      // nor more than this: past it the burst overflows a 100-packet queue (DESIGN.md 29.7)
 #define AP_LOSS_MIN_UNITS 20U // a sample's paced part shorter than this says nothing of the loss
 #define AP_SHARE_LOSS_MAX_PPM 50000U // the loss-aware share reads at most this much loss (100 / 0.95 = 105 %)
 #define AP_RTT_OUTLIER_X \

@@ -509,11 +509,11 @@ static void test_the_loss_estimate(void) {
 }
 
 static void test_the_burst_budget(void) {
-    EXPECT_EQ_U32(24, ap_burst_next(0, 16, 0, 16, 0));          // a whole head: one step up from the train
-    EXPECT_EQ_U32(40, ap_burst_next(32, 16, 1, 32, 0));         // one loss is random loss's
-    EXPECT_EQ_U32(20, ap_burst_next(40, 16, 2, 40, 0));         // two halve it
-    EXPECT_EQ_U32(16, ap_burst_next(20, 16, 5, 20, 0));         // never under the train
-    EXPECT_EQ_U32(108, ap_burst_next(100, 16, 3, 100, 10000U)); // 1 % of 100, twice, and one: 3 is random
+    EXPECT_EQ_U32(24, ap_burst_next(0, 16, 0, 16, 0));       // a whole head: one step up from the train
+    EXPECT_EQ_U32(40, ap_burst_next(32, 16, 1, 32, 0));      // one loss is random loss's
+    EXPECT_EQ_U32(20, ap_burst_next(40, 16, 2, 40, 0));      // two halve it
+    EXPECT_EQ_U32(16, ap_burst_next(20, 16, 5, 20, 0));      // never under the train
+    EXPECT_EQ_U32(58, ap_burst_next(50, 16, 2, 50, 10000U)); // 1 % of 50, twice, and one: 2 is random
     EXPECT_EQ_U32(AP_BURST_MAX, ap_burst_next(AP_BURST_MAX, 16, 0, 100, 0));
 }
 
