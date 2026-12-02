@@ -137,6 +137,8 @@
                    // AP_TRAIN_FRESH_NS (its own train may go unanswered: a datagram of it lost)
 // 2.3.0 (adaptive_pacing/DESIGN.md 29), set by the writer once a sample from what the last one showed:
 #define AP_PPM 1000000U
+#define AP_START_CUT_FLOOR_DIV \
+    4U // START's overshoot cut stops at the start rate over this (8 -> 2 Mbit/s; DESIGN.md 29.11)
 #define AP_BURST_STEP \
     8U                        // the burst budget grows by this many datagrams after a sample whose head lost no more
                               // than the link's random loss explains, and halves otherwise
@@ -598,6 +600,7 @@ static inline uint64_t ap_drop_guard(struct ap_pacer* ctl, const struct ap_round
         return bandwidth;
     }
     bool drop = ctl->round_repair * AP_PERCENT > ctl->round_sent * AP_DROP_REPAIR_PCT && ctl->state == AP_CRUISE;
+    bool start_cut = false;
     if (ctl->state == AP_START && ctl->round_repair * AP_PERCENT > ctl->round_sent * AP_START_DROP_REPAIR_PCT &&
         ctl->rate_bps > 2U * round->sample_bps && round->sample_bps != 0 && ctl->round_repair >= AP_MIN_SAMPLE_BYTES) {
         // START overshot: the rate is more than twice what the round delivered and the round went on repairs - at least
@@ -606,6 +609,7 @@ static inline uint64_t ap_drop_guard(struct ap_pacer* ctl, const struct ap_round
         // test 6, 1 MiB M2: 180 Mbit/s on a 30 Mbit/s link, 70 % of every sample lost, START held because every round
         // was application-limited). The search is over; BtlBw comes down.
         drop = true;
+        start_cut = true;
         ctl->state = AP_CRUISE;
         ctl->stalls = 0;
         ctl->prev_round_bps = 0;
@@ -622,6 +626,13 @@ static inline uint64_t ap_drop_guard(struct ap_pacer* ctl, const struct ap_round
     ctl->drop_trips++;
     ctl->train_late_trips += ctl->round_end_ns >= ctl->train_settle_ns ? 1U : 0U;
     uint64_t lowered = ap_max_u64(round->sample_bps, bandwidth / AP_BW_RESET_FRACTION);
+    if (start_cut) {
+        // START's overshoot cut ends the search; it does not take the rate under a quarter of the start rate (DESIGN.md
+        // 29.11): a round read in a loss storm with repairs on their way (150 kbit/s on S2's 4 Mbit/s link) is no
+        // measure of the link, and the rate sat there 17 s, three samples dropped from the send ring. The guards in
+        // CRUISE still go lower on a link that is.
+        lowered = ap_max_u64(lowered, ap_min_u64(ap_start_rate_bps(ctl) / AP_START_CUT_FLOOR_DIV, ctl->cap_bps));
+    }
     ap_filter_reset(&ctl->bw, lowered, ctl->rounds);
     ctl->low_rounds = 0;
     ctl->phase = AP_PH_CRUISE;
@@ -1132,7 +1143,11 @@ static inline void ap_end_round(struct ap_pacer* ctl, uint64_t now) {
     uint64_t bandwidth = ap_btlbw_bps(ctl);
     ctl->samples++;
     bool quiet = round.quiet; // a gap between samples
-    if (!round.idle && (!round.app_limited || round.sample_bps > bandwidth || !quiet)) {
+    // An application-limited round does not set BtlBw from nothing (2.3.0, DESIGN.md 29.11): what it read is the
+    // application's pace, not the link's - the rig's S2 1 MiB AUTO read 23 kbit/s over the 2 s before the first
+    // publish, and BtlBw, at 0, took it.
+    bool from_nothing = bandwidth == 0 && round.app_limited;
+    if (!round.idle && !from_nothing && (!round.app_limited || round.sample_bps > bandwidth || !quiet)) {
         // The quiet round between two samples (nothing to send, little read) does not age the filter: it did, and a
         // 128 KiB sample every 4 s on S1 left BtlBw 0 in 10 rounds (Pi quick test 6).
         ctl->rounds++;

@@ -1303,9 +1303,11 @@ static void run(void) {
             }
         }
         if (g_cand == C_LIB && lt_.wait_until != 0 && now >= lt_.wait_until) {
+#ifdef AP_TRAIN_CAUTIOUS_BPS // fix a (branch ab/algo-2.3-s2a)
             if (ap_.train_est_bps == 0 && getenv("FIX_A") != NULL) {
                 ap_train_first_unanswered(&ap_); // fix a: the first train unanswered: a cautious rate until one is
             }
+#endif
             lt_.wait_until = 0;
         }
         while (sampling) {
