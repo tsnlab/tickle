@@ -35,12 +35,16 @@
 
 ## 2. What failed: a start-up collapse on S2 1 MiB AUTO (2e200dcf, settle round 2)
 - **Samples lost:** samples 1, 2 and 3 were abandoned from the writer's send ring (`large_tail_abandoned=3`). Sample 0 took 19.9 s; sample 1 took 7.3 s (the latency is recorded although the sample counts as abandoned).
-- **The rate collapse:** right after the link's first train (t = 0.16 s, st = 1), the delivery estimate was 150 kbit/s and the rate 100 kbit/s on the 4 Mbit/s link, about 1/40 of capacity.
+- **The rate collapse:** at t = 0.16 s (the second writer round) the delivery estimate was 150 kbit/s and the rate 100 kbit/s on the 4 Mbit/s link, about 1/40 of capacity.
   - It stays at 0.1-0.2 Mbit/s until about 17 s, then 3.4 Mbit/s at 20 s and 4.1-4.3 from 28 s.
   - Counters: trains 11 sent / 8 applied; re-trains 8 sent / 2 answered; 715 deferred repairs; 919 retransmissions.
 - **How rare:** 1 of 9 S2 runs on 2e200dcf. It was never seen in the 13 S2 runs of 8d4a5d71 or the 7 of bdec801c.
-- **Likely cause (from the writer's counters only, to be confirmed from the pcaps):** fix (b) answers a train that lost one datagram. If the span it reports includes a late arrival, such as the repaired datagram or the closing HEARTBEAT, the estimate comes out far too low, and the rate is held there.
-- **Proposed fixes (sent to the implementer):**
-  - (1) In (b), take the span from the train's original datagrams only, never extended by a repair.
-  - (2) A lower plausibility bound on a train estimate, mirroring the 16x upper bound.
+- **Cause (corrected 2026-12-03, from the implementer's reading of the pcap and RATETRACE): not fix (b), and no train was involved.**
+  - There is no TRAIN heartbeat and no train answer in the first 3 s of the pcap. AUTO sends no train while the hybrid layer is still measuring the reader.
+  - The first writer round spans the ~2 s idle before the first publish (2,062 ms, 41 sent, 4 held), so it reads 23 kbit/s. With the bandwidth estimate still at zero, that idle-inflated reading was taken.
+  - In the next round, START's overshoot guard (8 Mbit/s against a 150 kbit/s reading) moved the controller to its steady state (st = 1) at 100-150 kbit/s.
+  - Probes then climbed 25 % at a time with no trains, taking about 17 s, and samples 1-3 overflowed the send ring.
+  - This START path predates 2.3.0; 2e200dcf does not touch it.
+  - My first reading (a train answered with too long a span) was wrong: I had taken st = 1 to mean a train in force.
+- **Fix candidate (implementer, model only until decided):** a round that mostly spans idle time may not set the bandwidth estimate from zero (or a sample's first round starts at its first send), and START's overshoot drop never goes below a floor tied to the start rate. My two train-side proposals do not apply.
 - **Next:** a frequency check is running, S2 1 MiB, 2e200dcf against 8d4a5d71, 4 rounds per arm interleaved, pcaps on.
