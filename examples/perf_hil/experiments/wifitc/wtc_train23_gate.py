@@ -8,6 +8,8 @@ import json, re, statistics as st, sys
 md, tj = open(sys.argv[1]).read(), json.load(open(sys.argv[2]))
 # optional: --refs 519fd93f,bdec801c (default 519fd93f) and --retx W:size:arm:limit (e.g. P3:rl1m:AUTO:600)
 REFS = sys.argv[sys.argv.index("--refs") + 1].split(",") if "--refs" in sys.argv else ["519fd93f"]
+# --except W:size:arm[,...]: accepted exceptions (coordinator decisions), reported but not failed (e.g. P5a:rl128k:fmtu, 2026-12-03)
+EXC = set(tuple(x.split(":")) for x in sys.argv[sys.argv.index("--except") + 1].split(",")) if "--except" in sys.argv else set()
 RETX = None
 if "--retx" in sys.argv:
     q = sys.argv[sys.argv.index("--retx") + 1].split(":"); RETX = ((q[0], q[1], q[2]), float(q[3]))
@@ -38,7 +40,9 @@ for (w, sz), arms in sorted(cells.items()):
             rr = st.median(num(x) for x in prev[4].split(", ")); lim = max(rr * 1.02, rr + 1.0)
             if lab == "519fd93f": ref = rr
             if p50 > lim:
-                ok = False; fails.append(f"{w}/{sz}/{a}: p50 {p50:,.0f} > max(1.02 x, +1 ms) {lab} {rr:,.0f}")
+                ok = False
+                if (w, sz, a) in EXC: lines.append(f"{w} {sz} {a}: ACCEPTED EXCEPTION, p50 {p50:,.0f} > max(1.02 x, +1 ms) {lab} {rr:,.0f}")
+                else: fails.append(f"{w}/{sz}/{a}: p50 {p50:,.0f} > max(1.02 x, +1 ms) {lab} {rr:,.0f}")
         if RETX and (w, sz, a) == RETX[0]:
             rx = num(r[5])
             if rx > RETX[1]: fails.append(f"{w}/{sz}/{a}: retransmissions {rx:,.0f} per run (median) > {RETX[1]:,.0f}")
