@@ -397,7 +397,7 @@ static void test_reader_span_of_a_complete_train(void) {
 
 static void test_reader_gives_none_for_a_bad_train(void) {
     rx_reset();
-    // a fragment missing
+    // one fragment missing in the middle: answered, its span scaled by 19 / 18 (950 us -> 1,002.8 us = 125 units of 8)
     uint64_t t0 = test_mock_now;
     for (uint32_t i = 0; i < 20; i++) {
         if (i != 7U) {
@@ -406,7 +406,21 @@ static void test_reader_gives_none_for_a_bad_train(void) {
         }
     }
     train_rx_close(&rx, 5, 0x77, 119);
-    EXPECT_EQ_U32(0, train_rx_take(&rx, 5, 0x77));
+    EXPECT_EQ_U32(125, train_rx_take(&rx, 5, 0x77));
+    // two missing, or the last: none
+    static const uint32_t gaps[2][2] = {{7U, 11U}, {19U, 19U}};
+    for (uint32_t g = 0; g < 2U; g++) {
+        rx_reset();
+        t0 = test_mock_now;
+        for (uint32_t i = 0; i < 20; i++) {
+            if (i != gaps[g][0] && i != gaps[g][1]) {
+                test_mock_now = t0 + (i * 50000ULL);
+                train_rx_note(&rx, 5, 0x77, 100 + i, i);
+            }
+        }
+        train_rx_close(&rx, 5, 0x77, 119);
+        EXPECT_EQ_U32(0, train_rx_take(&rx, 5, 0x77));
+    }
     // reordered: fragment 9 stamped before fragment 8
     rx_reset();
     t0 = test_mock_now;
