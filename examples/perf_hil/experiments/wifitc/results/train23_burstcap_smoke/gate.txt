@@ -1,0 +1,65 @@
+M1   rl128k AUTO  p50       42 ms; 519fd93f     42; undelivered 0/15, pre-match excluded 0 ok
+M1   rl128k fmtu  p50       42 ms; 519fd93f     42; undelivered 0/15, pre-match excluded 0 ok
+N2   rl128k AUTO  p50       14 ms; 519fd93f     15; undelivered 0/45, pre-match excluded 0 ok
+N2   rl128k fmtu  p50       14 ms; 519fd93f     14; undelivered 0/45, pre-match excluded 0 ok
+N4   rl1m   AUTO  p50      704 ms; 519fd93f    741; undelivered 0/45, pre-match excluded 0 WORSE
+N4   rl1m   fmtu  p50      763 ms; 519fd93f    775; undelivered 0/45, pre-match excluded 0 WORSE
+P3 rl1m AUTO retransmissions per run (median of 3 runs) 354 (limit 600)
+P3   rl1m   AUTO  p50      626 ms; 519fd93f    628; undelivered 0/135, pre-match excluded 0 ok
+P3   rl1m   fmtu  p50      626 ms; 519fd93f    629; undelivered 0/135, pre-match excluded 0 ok
+P4   rl128k AUTO  p50       66 ms; 519fd93f     66; undelivered 0/135, pre-match excluded 0 ok
+P4   rl128k fmtu  p50       66 ms; 519fd93f     64; undelivered 0/135, pre-match excluded 0 WORSE
+P5a  rl128k AUTO  p50       56 ms; 519fd93f     84; undelivered 0/45, pre-match excluded 0 WORSE
+P5a  rl128k fmtu  p50       60 ms; 519fd93f     84; undelivered 0/45, pre-match excluded 0 WORSE
+P5a  rl1m   AUTO  p50      883 ms; 519fd93f    889; undelivered 0/45, pre-match excluded 0 ok
+P5a  rl1m   fmtu  p50      884 ms; 519fd93f    883; undelivered 0/45, pre-match excluded 0 ok
+P5b  rl1m   AUTO  p50      866 ms; 519fd93f    884; undelivered 0/45, pre-match excluded 0 ok
+P5b  rl1m   fmtu  p50      884 ms; 519fd93f    884; undelivered 0/45, pre-match excluded 0 ok
+P6   rl128k AUTO  p50       42 ms; 519fd93f     42; undelivered 0/38, pre-match excluded 0 ok
+P6   rl128k fmtu  p50       42 ms; 519fd93f     42; undelivered 0/38, pre-match excluded 0 ok
+P6   rl1m   AUTO  p50      299 ms; 519fd93f    304; undelivered 0/38, pre-match excluded 0 ok
+P6   rl1m   fmtu  p50      301 ms; 519fd93f    303; undelivered 0/38, pre-match excluded 0 ok
+RS   rl1m   AUTO  p50      304 ms; 519fd93f    312; undelivered 0/34, pre-match excluded 0 ok
+RS   rl1m   fmtu  p50      306 ms; 519fd93f    315; undelivered 0/34, pre-match excluded 0 ok
+S1   rl1m   AUTO  p50    2,246 ms; 519fd93f   2281; undelivered 0/15, pre-match excluded 0 ok
+S1   rl1m   fmtu  p50    2,254 ms; 519fd93f   2280; undelivered 0/15, pre-match excluded 0 ok
+S2   rl1m   AUTO  p50    2,492 ms; 519fd93f   2389; undelivered 0/15, pre-match excluded 0 WORSE
+S2   rl1m   fmtu  p50    3,507 ms; 519fd93f   2565; undelivered 0/15, pre-match excluded 0 WORSE
+M1   rl128k tickle-ad       fwd bytes/payload byte 1.067 (Cyclone 1.115, Fast DDS 3.659); TRAIN heartbeats 14
+M1   rl128k tickle-ad-fmtu  fwd bytes/payload byte 1.059 (Cyclone 1.115, Fast DDS 3.659); TRAIN heartbeats 15
+N2   rl128k tickle-ad       fwd bytes/payload byte 1.049 (Cyclone 1.055, Fast DDS 3.023); TRAIN heartbeats 44
+N2   rl128k tickle-ad-fmtu  fwd bytes/payload byte 1.053 (Cyclone 1.055, Fast DDS 3.023); TRAIN heartbeats 45
+N4   rl1m   tickle-ad       fwd bytes/payload byte 1.086 (Cyclone 1.478, Fast DDS 88.377); TRAIN heartbeats 78
+N4   rl1m   tickle-ad-fmtu  fwd bytes/payload byte 1.092 (Cyclone 1.478, Fast DDS 88.377); TRAIN heartbeats 100
+P3   rl1m   tickle-ad       fwd bytes/payload byte 1.057 (Cyclone 2.223, Fast DDS 108.980); TRAIN heartbeats 106
+P3   rl1m   tickle-ad-fmtu  fwd bytes/payload byte 1.060 (Cyclone 2.223, Fast DDS 108.980); TRAIN heartbeats 106
+P4   rl128k tickle-ad       fwd bytes/payload byte 1.064 (Cyclone 1.139, Fast DDS 6.781); TRAIN heartbeats 43
+P4   rl128k tickle-ad-fmtu  fwd bytes/payload byte 1.059 (Cyclone 1.139, Fast DDS 6.781); TRAIN heartbeats 45
+P5a  rl128k tickle-ad       fwd bytes/payload byte 1.061 (Cyclone 1.157, Fast DDS 5.576); TRAIN heartbeats 44
+P5a  rl128k tickle-ad-fmtu  fwd bytes/payload byte 1.064 (Cyclone 1.157, Fast DDS 5.576); TRAIN heartbeats 44
+P5a  rl1m   tickle-ad       fwd bytes/payload byte 1.176 (Cyclone 1.983, Fast DDS 67.638); TRAIN heartbeats 102
+P5a  rl1m   tickle-ad-fmtu  fwd bytes/payload byte 1.160 (Cyclone 1.983, Fast DDS 67.638); TRAIN heartbeats 101
+P5b  rl1m   tickle-ad       fwd bytes/payload byte 1.092 (Cyclone 1.971, Fast DDS 78.082); TRAIN heartbeats 107
+P5b  rl1m   tickle-ad-fmtu  fwd bytes/payload byte 1.077 (Cyclone 1.971, Fast DDS 78.082); TRAIN heartbeats 109
+P6   rl128k tickle-ad       fwd bytes/payload byte 1.064 (Cyclone 1.169, Fast DDS 4.490); TRAIN heartbeats 37
+P6   rl128k tickle-ad-fmtu  fwd bytes/payload byte 1.058 (Cyclone 1.169, Fast DDS 4.490); TRAIN heartbeats 38
+P6   rl1m   tickle-ad       fwd bytes/payload byte 1.068 (Cyclone 1.969, Fast DDS 35.761); TRAIN heartbeats 82
+P6   rl1m   tickle-ad-fmtu  fwd bytes/payload byte 1.061 (Cyclone 1.969, Fast DDS 35.761); TRAIN heartbeats 84
+RS   rl1m   tickle-ad       fwd bytes/payload byte 1.078 (Cyclone 2.156, Fast DDS 111.411); TRAIN heartbeats 77
+RS   rl1m   tickle-ad-fmtu  fwd bytes/payload byte 1.064 (Cyclone 2.156, Fast DDS 111.411); TRAIN heartbeats 78
+S1   rl1m   tickle-ad       fwd bytes/payload byte 1.089 (Cyclone 4.877, Fast DDS 474.597); TRAIN heartbeats 38
+S1   rl1m   tickle-ad-fmtu  fwd bytes/payload byte 1.065 (Cyclone 4.877, Fast DDS 474.597); TRAIN heartbeats 37
+S2   rl1m   tickle-ad       fwd bytes/payload byte 1.132 (Cyclone 7.974, Fast DDS 463.560); TRAIN heartbeats 18
+S2   rl1m   tickle-ad-fmtu  fwd bytes/payload byte 1.174 (Cyclone 7.974, Fast DDS 463.560); TRAIN heartbeats 22
+fails 10
+FAIL N4/rl1m/AUTO: p50 704 > max(1.02 x, +1 ms) bdec801c 687
+FAIL N4/rl1m/fmtu: p50 763 > max(1.02 x, +1 ms) bdec801c 732
+FAIL P4/rl128k/fmtu: p50 66 > max(1.02 x, +1 ms) 519fd93f 64
+FAIL P4/rl128k/fmtu: p50 66 > max(1.02 x, +1 ms) bdec801c 63
+FAIL P5a/rl128k/AUTO: p50 56 > max(1.02 x, +1 ms) bdec801c 52
+FAIL P5a/rl128k/fmtu: p50 60 > max(1.02 x, +1 ms) bdec801c 50
+FAIL S2/rl1m/AUTO: p50 2,492 > max(1.02 x, +1 ms) 519fd93f 2,389
+FAIL S2/rl1m/AUTO: p50 2,492 > max(1.02 x, +1 ms) bdec801c 2,320
+FAIL S2/rl1m/fmtu: p50 3,507 > max(1.02 x, +1 ms) 519fd93f 2,565
+FAIL S2/rl1m/fmtu: p50 3,507 > max(1.02 x, +1 ms) bdec801c 2,304
+GATE FAIL
