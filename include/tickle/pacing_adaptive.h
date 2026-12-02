@@ -137,6 +137,9 @@
                    // AP_TRAIN_FRESH_NS (its own train may go unanswered: a datagram of it lost)
 // 2.3.0 (adaptive_pacing/DESIGN.md 29), set by the writer once a sample from what the last one showed:
 #define AP_PPM 1000000U
+#define AP_START_RTT_X 2U      // START reads a round's delivery only while the newest round trip is under this x RTprop
+#define AP_DRAIN_FLOOR_DIV 2U  // queue trips during one drain cut BtlBw no lower than its start over this
+#define AP_START_JUMP_PCT 125U // nor raises the rate on a reading this much over the last one while repairs are about
 #define AP_START_CUT_FLOOR_DIV \
     4U // START's overshoot cut stops at the start rate over this (8 -> 2 Mbit/s; DESIGN.md 29.11)
 #define AP_BURST_STEP \
@@ -245,6 +248,7 @@ struct ap_pacer {
     // counters
     uint64_t samples;
     uint64_t queue_trips;
+    uint64_t drain_floor_bps; // a drain's lowest BtlBw: AP_DRAIN_FLOOR_DIV under where it began (2.3.0)
     uint64_t drop_trips;
     uint64_t stall_restarts;
     uint64_t jump_events; // reports that moved the watermark past what was sent
@@ -686,9 +690,10 @@ static inline void ap_restart_search(struct ap_pacer* ctl, uint64_t now) {
 }
 
 // START: the rate doubles while the delivery rate still grows, and BtlBw is found when it stops growing.
-static inline void ap_start_round(struct ap_pacer* ctl, const struct ap_round* round, uint64_t bandwidth) {
-    if (round->idle) {
-        return;
+static inline void ap_start_round(struct ap_pacer* ctl, const struct ap_round* round, uint64_t bandwidth,
+                                  bool distrusted) {
+    if (round->idle || distrusted) {
+        return; // (ap_start_distrusts(): a reading START does not act on - the rate stays where it is)
     }
     if (round->app_limited) {
         // Nothing to send, or less than the rate allows: no evidence about the link. The rate is held - it used to
@@ -724,6 +729,26 @@ static inline void ap_start_round(struct ap_pacer* ctl, const struct ap_round* r
         }
         ctl->rate_bps = ap_clamp_rate(ctl, doubled);
     }
+}
+
+// Whether START leaves a round's reading alone (2.3.0, DESIGN.md 29.12): taken while its own queue built - the newest
+// round trip over AP_START_RTT_X x RTprop - or a rise of more than AP_START_JUMP_PCT on the round before while repairs
+// are about. On the rig's S1 1 MiB AUTO (4 Mbit/s, a 40-packet queue) START read 6.9-7.7 Mbit/s at a 93 ms round trip
+// against 12 ms - units whose repairs were on their way counted held - took the rate to 10 Mbit/s and left START at
+// 7.6, and the queue it built held the rate at 0.6-0.8 Mbit/s for 10 s; two samples were dropped from the send ring.
+static inline bool ap_start_distrusts(const struct ap_pacer* ctl, const struct ap_round* round, uint64_t now) {
+    if (ctl->state != AP_START || round->idle) {
+        return false;
+    }
+    uint64_t rtprop = ap_rtprop_ns(ctl);
+    uint64_t newest = ctl->recent_n != 0 ? ctl->recent_rtt[(ctl->recent_n - 1U) % AP_RECENT_RTTS] : 0;
+    if (newest != 0 && rtprop != 0 && newest > AP_START_RTT_X * rtprop) {
+        return true;
+    }
+    bool repairs = ctl->round_repair != 0 ||
+                   (ctl->last_repair_ns != 0 && now - ctl->last_repair_ns < 2U * ap_max_u64(rtprop, AP_MIN_ROUND_NS));
+    return repairs && ctl->prev_round_bps != 0 &&
+           round->sample_bps * AP_PERCENT > ctl->prev_round_bps * AP_START_JUMP_PCT;
 }
 
 // CRUISE: BtlBw, a probe round now and then, and a drain round after a probe that found nothing.
@@ -824,6 +849,7 @@ static inline void ap_queue_guard(struct ap_pacer* ctl, uint64_t now) {
             true; // a queue on a believed prior: ap_anchor_round() decides, when it lasts into a second round
         return;
     }
+    bool again = ctl->draining && ctl->drain_floor_bps != 0;
     ctl->phase = AP_PH_CRUISE;
     ctl->draining = true;
     ctl->drain_rounds = 0;
@@ -833,8 +859,17 @@ static inline void ap_queue_guard(struct ap_pacer* ctl, uint64_t now) {
     uint64_t elapsed = now - ctl->round_start_ns;
     uint64_t sample = ap_delivery_rate_bps(ctl, elapsed);
     uint64_t bandwidth = ap_btlbw_bps(ctl);
+    if (!again) {
+        ctl->drain_floor_bps = bandwidth / AP_DRAIN_FLOOR_DIV;
+    }
     if (sample != 0 && sample < bandwidth && elapsed >= ap_rtprop_ns(ctl) / 2U) {
-        ap_filter_reset(&ctl->bw, ap_max_u64(sample, bandwidth / AP_BW_RESET_FRACTION), ctl->rounds);
+        // A trip while already draining cuts no lower than AP_DRAIN_FLOOR_DIV under where the drain began (2.3.0,
+        // DESIGN.md 29.12): the round trips that follow a cut still carry the queue it drains and the repairs of what
+        // the queue lost, and each trip cut BtlBw to the round's delivery again - on the rig's S1 1 MiB AUTO the rate
+        // sat at 0.6-0.8 Mbit/s of 4 for 10 s on 175 ms round trips.
+        uint64_t target = ap_max_u64(sample, bandwidth / AP_BW_RESET_FRACTION);
+        target = again ? ap_max_u64(target, ap_min_u64(ctl->drain_floor_bps, bandwidth)) : target;
+        ap_filter_reset(&ctl->bw, target, ctl->rounds);
         bandwidth = ap_btlbw_bps(ctl);
     }
     ctl->rate_bps = ap_clamp_rate(ctl, (bandwidth != 0 ? bandwidth : ctl->rate_bps) * AP_DRAIN_GAIN_PCT / AP_PERCENT);
@@ -1147,7 +1182,8 @@ static inline void ap_end_round(struct ap_pacer* ctl, uint64_t now) {
     // application's pace, not the link's - the rig's S2 1 MiB AUTO read 23 kbit/s over the 2 s before the first
     // publish, and BtlBw, at 0, took it.
     bool from_nothing = bandwidth == 0 && round.app_limited;
-    if (!round.idle && !from_nothing && (!round.app_limited || round.sample_bps > bandwidth || !quiet)) {
+    bool distrusted = ap_start_distrusts(ctl, &round, now);
+    if (!round.idle && !from_nothing && !distrusted && (!round.app_limited || round.sample_bps > bandwidth || !quiet)) {
         // The quiet round between two samples (nothing to send, little read) does not age the filter: it did, and a
         // 128 KiB sample every 4 s on S1 left BtlBw 0 in 10 rounds (Pi quick test 6).
         ctl->rounds++;
@@ -1179,7 +1215,7 @@ static inline void ap_end_round(struct ap_pacer* ctl, uint64_t now) {
     }
     bandwidth = ap_drop_guard(ctl, &round, bandwidth);
     if (ctl->state == AP_START) {
-        ap_start_round(ctl, &round, bandwidth);
+        ap_start_round(ctl, &round, bandwidth, distrusted);
     } else if (bandwidth == 0 && !round.idle) {
         ap_restart_search(ctl, now); // CRUISE on an estimate of nothing: never sit at the floor
         return;
