@@ -1160,7 +1160,7 @@ the regressions above. Wire bytes per delivered byte rise most on S2 1 MiB (1.09
 
 ### 29.2 Tests
 
-`tests/test_train.c` (38 tests): the share, the loss estimate and the AIMD (pure functions); a burst of 48 after a
+`tests/test_train.c` (40 tests): the share, the loss estimate and the AIMD (pure functions); a burst of 48 after a
 train of 16, back to back, the 49th datagram waiting for the train's debt only; a re-train at fragment 256 whose
 HEARTBEAT names fragment 256 + K - 1, both answers applied; a reader that answers heads only - re-train misses
 counted apart, two stop re-trains for 16 samples, the head's trains and `train_skip` untouched; a reader that stamps a
@@ -1283,3 +1283,26 @@ the per-run p50 moves little (RS 1 MiB 320 -> 322-389, P3 128 KiB 82 -> 88-96). 
 the seeds whose first train lost one datagram into answered ones (P3 / RS 1 MiB 957 -> 323); it does not help when two
 are lost, or the HEARTBEAT or the answer is (S2's bursts). algosim does not reproduce the 12 s repair stall (its
 repairs are not held to two bursts a request): its S2 forced-miss first sample is 2.4-3.2 s.
+
+### 29.11 The START collapse on S2 1 MiB AUTO (2e200dcf settle run), and its fix (branch `ab/algo-2.3-start`)
+
+One of nine S2 1 MiB AUTO runs on 2e200dcf (`wtc_s2settle_20261203`, round 2) fell to 0.1-0.15 Mbit/s for 17 s right at
+its start; three samples were dropped from the send ring (`large_tail_abandoned` 3). No train was involved: the pcap
+holds no TRAIN HEARTBEAT and no ACKNACK with a span before it - AUTO's first samples measure the reader one datagram a
+call, without trains. The cause is START:
+* its first round spanned the 2 s between the context's start and the first publish (el 2,062 ms, 41 sent, 4 held) and
+  read 23 kbit/s; BtlBw was 0, and an application-limited reading larger than BtlBw is taken - so it was;
+* the next round went on repairs in a loss storm and read 150 kbit/s (the reader leaves repairs on their way out of its
+  held count); START's overshoot guard cut to max(150k, 23k / 4) and CRUISE sat there, probing up 25 % at a time.
+
+**Fix:** (1) an application-limited round does not set BtlBw from nothing (`ap_end_round()`); (2) START's overshoot cut
+stops at the start rate / AP_START_CUT_FLOOR_DIV (8 / 4 = 2 Mbit/s; `ap_drop_guard()`); the drop guard in CRUISE still
+goes lower on a slower link. Not built, though asked: reading a sample's first round from its first send. In the
+replay it made START take the first round's reading - 4 units held one round trip in, 0.8 Mbit/s - and cut 8 to
+1.6 Mbit/s at once; (1) keeps the idle out without it. Tests: the 2 s idle-then-publish replay (BtlBw stays 0, START at
+8 Mbit/s) and the overshoot cut (2 Mbit/s, then lower in CRUISE).
+
+algosim (10 seeds, `lib100+bsr`, BURST_CAP 64, TRAIN_RX one; S2 S1 N2 P3 N4 M2 P5a P5b at 128 KiB and 1 MiB): no change
+in any cell when the first train falls as it may; with the link's first train forced unanswered, S2 128 KiB p50 +11.5 ms
+(4 seeds faster, 6 slower) and S2 1 MiB undelivered 4 -> 3, the rest 0. The model starts its first sample at t = 0 and
+has no hybrid measurement, so it does not reproduce the collapse itself.

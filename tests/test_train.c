@@ -241,6 +241,45 @@ static void test_a_round_reads_no_more_than_a_fresh_train(void) {
     EXPECT_TRUE(ap.rate_bps <= 30000000ULL);
 }
 
+static void test_the_idle_before_the_first_publish_sets_no_btlbw(void) {
+    // DESIGN.md 29.11, the rig's S2 1 MiB AUTO (2e200dcf, settle round 2): the context starts, its first publish comes
+    // 2 s later, and the first round - 41 units sent, 4 shown held 62 ms on - read 23 kbit/s over the 2 s. BtlBw was 0
+    // and took it. An application-limited round no longer sets BtlBw from nothing: START goes on at its rate.
+    struct ap_pacer ap;
+    ap_init(&ap, 100000ULL, 1000000000ULL, 0, 40U * MS_NS, 1538U);
+    uint64_t now = tt_SECOND;
+    ap_on_feedback(&ap, now, 0, 0); // the round starts at the context's start
+    now = 3U * tt_SECOND;
+    for (uint32_t unit = 0; unit < 41U; unit++) {
+        ap_note_send(&ap, now, 1538U, false);
+        ap_note_data_sent(&ap, now, 1538U, 1U);
+        now += 1538000ULL; // 8 Mbit/s
+    }
+    now = (3U * tt_SECOND) + (62U * MS_NS);
+    ap_on_feedback(&ap, now, 4U, 4U);
+    EXPECT_EQ_U64(0, ap_btlbw_bps(&ap));
+    EXPECT_TRUE(ap.state == AP_START);
+    EXPECT_EQ_U64(8000000ULL, ap.rate_bps);
+}
+
+static void test_starts_overshoot_cut_stops_at_a_quarter_of_the_start_rate(void) {
+    // DESIGN.md 29.11: the round after it went on repairs and read 150 kbit/s (repairs on their way not counted held);
+    // START's overshoot cut took the rate to 100 kbit/s and it sat there 17 s. The cut now stops at 8 / 4 = 2 Mbit/s.
+    struct ap_pacer ap;
+    ap_init(&ap, 100000ULL, 1000000000ULL, 0, 40U * MS_NS, 1538U);
+    EXPECT_TRUE(ap.state == AP_START);
+    ap.round_sent = 126000U;
+    ap.round_repair = 80000U;
+    struct ap_round round = {.sample_bps = 150000ULL};
+    uint64_t lowered = ap_drop_guard(&ap, &round, 23000ULL);
+    EXPECT_TRUE(ap.state == AP_CRUISE);
+    EXPECT_EQ_U64(ap_start_rate_bps(&ap) / AP_START_CUT_FLOOR_DIV, lowered);
+    // In CRUISE the drop guard still goes under it on a link that is slower.
+    ap.round_sent = 126000U;
+    ap.round_repair = 80000U;
+    EXPECT_TRUE(ap_drop_guard(&ap, &round, lowered) < lowered);
+}
+
 static void test_a_trains_own_units_are_not_the_queue_guards(void) {
     for (int marked = 1; marked >= 0; marked--) {
         struct ap_pacer ap;
@@ -976,6 +1015,8 @@ int main(void) {
     test_a_train_stays_fresh_over_one_missed_one();
     test_a_round_reads_no_more_than_a_fresh_train();
     test_a_trains_own_units_are_not_the_queue_guards();
+    test_the_idle_before_the_first_publish_sets_no_btlbw();
+    test_starts_overshoot_cut_stops_at_a_quarter_of_the_start_rate();
     test_guard_trips_while_the_train_settles_do_not_count();
     test_a_collapsed_rate_is_lifted_by_the_next_train();
     test_the_floor_holds_only_a_train_the_link_confirmed();
