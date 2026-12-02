@@ -1,0 +1,23 @@
+S2 rl1m AUTO: 2e200dcf 9 runs median 2,323 (2358, 2288, 2326, 2299, 2300, 2274, 2323, 2406, 2404); bdec801c 7 runs median 2,320 (2293, 2342, 2320, 2357, 2301, 2384, 2300); limit 2,366.4 -> ok; undelivered 3
+S2 rl1m fmtu: 2e200dcf 9 runs median 2,327 (2413, 2284, 2431, 2818, 2450, 2238, 2262, 2293, 2327); bdec801c 7 runs median 2,322 (2304, 2295, 2367, 2275, 2322, 2375, 2337); limit 2,368.1 -> ok; undelivered 0
+N4 rl1m AUTO: 2e200dcf 4 runs median 674 (750, 647, 662, 686); bdec801c 4 runs median 687 (686, 687, 708, 680); limit 700.4 -> ok; undelivered 0
+N4 rl1m fmtu: 2e200dcf 4 runs median 673 (632, 661, 686, 685); bdec801c 4 runs median 732 (839, 732, 732, 665); limit 746.4 -> ok; undelivered 0
+P5b rl1m AUTO: 2e200dcf 4 runs median 847 (883, 688, 884, 810); bdec801c 4 runs median 866 (850, 881, 413, 883); limit 882.9 -> ok; undelivered 0
+P5b rl1m fmtu: 2e200dcf 4 runs median 869 (884, 827, 883, 856); bdec801c 4 runs median 883 (883, 883, 883, 883); limit 901.0 -> ok; undelivered 0
+P5a rl128k AUTO: 2e200dcf 4 runs median 52 (53, 53, 51, 51); bdec801c 4 runs median 53 (52, 53, 52, 56); limit 53.9 -> ok; undelivered 0
+P5a rl128k fmtu: 2e200dcf 4 runs median 55 (54, 58, 47, 56); bdec801c 4 runs median 51 (72, 50, 50, 52); limit 52.4 -> ACCEPTED EXCEPTION (coordinator 2026-12-03); undelivered 0
+
+S2 1 MiB burst budget at the end of each new run (RESULT burst_budget / cur_burst):
+  2e200dcf AUTO r1: burst_budget=24 cur_burst=24 retransmitted=987
+  2e200dcf AUTO r2: burst_budget=48 cur_burst=48 retransmitted=919
+  2e200dcf AUTO r3: burst_budget=24 cur_burst=24 retransmitted=1075
+  2e200dcf fmtu r1: burst_budget=31 cur_burst=31 retransmitted=856
+  2e200dcf fmtu r2: burst_budget=32 cur_burst=32 retransmitted=688
+  2e200dcf fmtu r3: burst_budget=17 cur_burst=17 retransmitted=618
+  bdec801c AUTO r1: burst_budget=32 cur_burst=32 retransmitted=982
+  bdec801c AUTO r2: burst_budget=48 cur_burst=48 retransmitted=1718
+  bdec801c AUTO r3: burst_budget=31 cur_burst=31 retransmitted=960
+  bdec801c fmtu r1: burst_budget=32 cur_burst=32 retransmitted=693
+  bdec801c fmtu r2: burst_budget=24 cur_burst=24 retransmitted=668
+  bdec801c fmtu r3: burst_budget=40 cur_burst=40 retransmitted=1117
+GATE2 FAIL S2/AUTO: 3 undelivered
