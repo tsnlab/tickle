@@ -1,3 +1,5 @@
+**Correction (2026-12-03):** the column earlier labelled "start-up train in force at" is the time of the first RATETRACE round with st != 0, i.e. when the rate controller left its START state. It is not when a train estimate came into force (st is the controller state, not a train flag). The p50, retransmission and counter figures are unaffected.
+
 # ADAPTIVE 2.3.0: P5a A/B, noise check on 8d4a5d71, S2 start-up A/B (2026-12-02/03)
 
 ## Setup
@@ -8,7 +10,7 @@
 - **No full benchmark** was started. No library change from me; the candidate builds were made from throwaway merges that are on no branch.
 - **Columns in the tables:**
   - p50 = median of the per-sample latency in a run; "median p50" = the median over the 3 runs.
-  - "start-up train in force at" = the first writer round with a train estimate in force (RATETRACE st != 0), in seconds from the first round.
+  - "left START at" = the first writer round with RATETRACE st != 0 (the rate controller left START; not a train), in seconds from the first round.
   - "deferred repairs" = the bench's `pacing_repairs_deferred`.
   - `repair_holds` (only (b)+(c)) = times new data waited for repairs. It was added to that build's bench in its throwaway tree only.
 - **Scripts:** `wtc_ab_summary.py` reads the run files directly. The scorer's tables are also in each directory.
@@ -59,7 +61,7 @@
 
 **P5a 1 MiB**
 
-| build | arm | per-run p50 (ms) | median p50 | first sample (ms, per run) | start-up train in force at (s, per run) | trains sent / applied | retx / run (median) | deferred repairs (median) | repair_holds | fwd bytes / payload byte |
+| build | arm | per-run p50 (ms) | median p50 | first sample (ms, per run) | left START at (s, per run; RATETRACE st != 0) | trains sent / applied | retx / run (median) | deferred repairs (median) | repair_holds | fwd bytes / payload byte |
 |---|---|---|---|---|---|---|---|---|---|---|
 | 8d4a5d71 | AUTO | 884, 880, 884 | **884** | 382, 368, 370 | 0.2, 0.2, 0.2 | 44/44/44 ; 84/81/68 | 4,314 | 52,483 | - | 1.179 |
 | 8d4a5d71 | fmtu | 827, 884, 876 | **876** | 320, 321, 326 | 0.0, 0.0, 0.0 | 45/45/45 ; 80/89/70 | 3,666 | 63,182 | - | 1.159 |
@@ -70,7 +72,7 @@
 
 **S2 1 MiB**
 
-| build | arm | per-run p50 (ms) | median p50 | first sample (ms, per run) | start-up train in force at (s, per run) | trains sent / applied | retx / run (median) | deferred repairs (median) | repair_holds | fwd bytes / payload byte |
+| build | arm | per-run p50 (ms) | median p50 | first sample (ms, per run) | left START at (s, per run; RATETRACE st != 0) | trains sent / applied | retx / run (median) | deferred repairs (median) | repair_holds | fwd bytes / payload byte |
 |---|---|---|---|---|---|---|---|---|---|---|
 | 8d4a5d71 | AUTO | 2,314, 2,324, 2,404 | **2,324** | 2,390, 2,227, 4,741 | 0.4, 0.4, 0.3 | 14/14/14 ; 21/25/16 | 1,010 | 2,429 | - | 1.140 |
 | 8d4a5d71 | fmtu | 2,251, 2,762, 2,277 | **2,277** | 2,372, 4,252, 2,365 | 0.6, 0.3, 0.6 | 15/15/15 ; 25/17/18 | 1,013 | 1,984 | - | 1.147 |
@@ -81,7 +83,7 @@
 
 **N4 1 MiB**
 
-| build | arm | per-run p50 (ms) | median p50 | first sample (ms, per run) | start-up train in force at (s, per run) | trains sent / applied | retx / run (median) | deferred repairs (median) | repair_holds | fwd bytes / payload byte |
+| build | arm | per-run p50 (ms) | median p50 | first sample (ms, per run) | left START at (s, per run; RATETRACE st != 0) | trains sent / applied | retx / run (median) | deferred repairs (median) | repair_holds | fwd bytes / payload byte |
 |---|---|---|---|---|---|---|---|---|---|---|
 | 8d4a5d71 | AUTO | 696, 630, 691 | **691** | 564, 532, 582 | 0.3, 4.3, 0.4 | 44/44/44 ; 74/65/82 | 1,518 | 621 | - | 1.091 |
 | 8d4a5d71 | fmtu | 640, 691, 692 | **691** | 640, 685, 490 | 0.0, 0.4, 0.0 | 45/45/45 ; 76/68/83 | 1,598 | 452 | - | 1.094 |
@@ -111,7 +113,7 @@
 
 **S2 1 MiB**
 
-| build | arm | per-run p50 (ms) | median p50 | first sample (ms, per run) | start-up train in force at (s, per run) | trains sent / applied | retx / run (median) | deferred repairs (median) | repair_holds | fwd bytes / payload byte |
+| build | arm | per-run p50 (ms) | median p50 | first sample (ms, per run) | left START at (s, per run; RATETRACE st != 0) | trains sent / applied | retx / run (median) | deferred repairs (median) | repair_holds | fwd bytes / payload byte |
 |---|---|---|---|---|---|---|---|---|---|---|
 | 8d4a5d71 (noise) | AUTO | 2,320, 2,278, 2,556 | **2,320** | 3,959, 2,382, 2,556 | 0.4, 0.3, 0.3 | 14/14/14 ; 14/17/12 | 1,016 | 1,455 | - | 1.143 |
 | 8d4a5d71 (noise) | fmtu | 2,362, 2,368, 2,388 | **2,368** | 2,384, 2,404, - | 0.0, 0.0, 0.6 | 15/15/15 ; 26/10/13 | 674 | 143 | - | 1.110 |
@@ -128,7 +130,7 @@
 
 **N4 1 MiB**
 
-| build | arm | per-run p50 (ms) | median p50 | first sample (ms, per run) | start-up train in force at (s, per run) | trains sent / applied | retx / run (median) | deferred repairs (median) | repair_holds | fwd bytes / payload byte |
+| build | arm | per-run p50 (ms) | median p50 | first sample (ms, per run) | left START at (s, per run; RATETRACE st != 0) | trains sent / applied | retx / run (median) | deferred repairs (median) | repair_holds | fwd bytes / payload byte |
 |---|---|---|---|---|---|---|---|---|---|---|
 | 8d4a5d71 (noise) | AUTO | 680, 652, 689 | **680** | 567, 543, 513 | 0.4, 0.4, 4.1 | 44/44/44 ; 70/72/79 | 1,572 | 1,495 | - | 1.093 |
 | 8d4a5d71 (noise) | fmtu | 664, 700, 631 | **664** | 538, 475, 458 | 0.0, 0.0, 0.0 | 45/45/45 ; 80/72/67 | 1,514 | 231 | - | 1.091 |
@@ -145,7 +147,7 @@
 
 **P5a 128 KiB**
 
-| build | arm | per-run p50 (ms) | median p50 | first sample (ms, per run) | start-up train in force at (s, per run) | trains sent / applied | retx / run (median) | deferred repairs (median) | repair_holds | fwd bytes / payload byte |
+| build | arm | per-run p50 (ms) | median p50 | first sample (ms, per run) | left START at (s, per run; RATETRACE st != 0) | trains sent / applied | retx / run (median) | deferred repairs (median) | repair_holds | fwd bytes / payload byte |
 |---|---|---|---|---|---|---|---|---|---|---|
 | 8d4a5d71 (noise) | AUTO | 52, 55, 52 | **52** | 97, 98, 113 | 4.0, 4.0, 4.0 | 44/44/44 ; 37/35/34 | 44 | 0 | - | 1.062 |
 | 8d4a5d71 (noise) | fmtu | 55, 58, 56 | **56** | 294, 65, 60 | 4.0, 0.0, 0.0 | 45/45/45 ; 37/37/39 | 41 | 0 | - | 1.062 |
@@ -160,7 +162,7 @@
 
 **P4 128 KiB**
 
-| build | arm | per-run p50 (ms) | median p50 | first sample (ms, per run) | start-up train in force at (s, per run) | trains sent / applied | retx / run (median) | deferred repairs (median) | repair_holds | fwd bytes / payload byte |
+| build | arm | per-run p50 (ms) | median p50 | first sample (ms, per run) | left START at (s, per run; RATETRACE st != 0) | trains sent / applied | retx / run (median) | deferred repairs (median) | repair_holds | fwd bytes / payload byte |
 |---|---|---|---|---|---|---|---|---|---|---|
 | 8d4a5d71 (noise) | AUTO | 65, 66, 63 | **65** | 281, 284, 280 | 4.0, 4.0, 4.0 | 44/44/44 ; 37/38/34 | 43 | 0 | - | 1.061 |
 | 8d4a5d71 (noise) | fmtu | 63, 63, 63 | **63** | 294, 432, 293 | 0.0, 4.0, 0.0 | 45/45/45 ; 37/36/39 | 42 | 0 | - | 1.062 |
@@ -175,7 +177,7 @@
 
 **S2 1 MiB, 8d4a5d71 noise runs: per-sample latency (ms) and the start-up train**
 
-| arm | run | samples 0-14 (ms) | first train in force at (s) | trains sent / applied |
+| arm | run | samples 0-14 (ms) | left START at (s) | trains sent / applied |
 |---|---|---|---|---|
 | AUTO | r1 | 3,959, 2,999, 2,609, 2,450, 2,211, 3,144, 2,364, 2,257, 2,273, 2,256, 2,240, 2,237, 2,229, 2,320, 2,527 | 0.4 | 14 / 14 |
 | AUTO | r2 | 2,382, 2,367, 2,252, 2,256, 2,229, 2,211, 2,284, 2,459, 2,255, 2,213, 2,329, 2,285, 2,278, 2,211, 2,332 | 0.3 | 14 / 17 |
@@ -188,7 +190,7 @@
 
 **S2 1 MiB**
 
-| build | arm | per-run p50 (ms) | median p50 | first sample (ms, per run) | start-up train in force at (s, per run) | trains sent / applied | retx / run (median) | deferred repairs (median) | repair_holds | fwd bytes / payload byte |
+| build | arm | per-run p50 (ms) | median p50 | first sample (ms, per run) | left START at (s, per run; RATETRACE st != 0) | trains sent / applied | retx / run (median) | deferred repairs (median) | repair_holds | fwd bytes / payload byte |
 |---|---|---|---|---|---|---|---|---|---|---|
 | 8d4a5d71 base | AUTO | 2,302, 3,245, 2,327 | **2,327** | 3,644, 3,863, 3,219 | 0.5, 0.4, 0.6 | 14/4/14 ; 17/0/15 | 1,227 | 6,002 | - | 1.160 |
 | 8d4a5d71 base | fmtu | 2,463, 2,451, 2,319 | **2,451** | 2,652, 6,794, 2,399 | 0.0, 0.5, 0.0 | 15/15/15 ; 17/19/23 | 712 | 151 | - | 1.114 |
@@ -201,7 +203,7 @@
 
 **S1 1 MiB**
 
-| build | arm | per-run p50 (ms) | median p50 | first sample (ms, per run) | start-up train in force at (s, per run) | trains sent / applied | retx / run (median) | deferred repairs (median) | repair_holds | fwd bytes / payload byte |
+| build | arm | per-run p50 (ms) | median p50 | first sample (ms, per run) | left START at (s, per run; RATETRACE st != 0) | trains sent / applied | retx / run (median) | deferred repairs (median) | repair_holds | fwd bytes / payload byte |
 |---|---|---|---|---|---|---|---|---|---|---|
 | 8d4a5d71 base | AUTO | 2,263, 2,261, 2,248 | **2,261** | 2,272, 2,330, 2,683 | 0.4, 0.3, 0.4 | 15/14/14 ; 29/15/32 | 299 | 71 | - | 1.079 |
 | 8d4a5d71 base | fmtu | 2,254, 2,257, 2,271 | **2,257** | 2,254, 2,274, 2,247 | 0.0, 0.0, 0.0 | 15/15/15 ; 36/30/28 | 125 | 16 | - | 1.064 |
@@ -214,7 +216,7 @@
 
 **N2 1 MiB**
 
-| build | arm | per-run p50 (ms) | median p50 | first sample (ms, per run) | start-up train in force at (s, per run) | trains sent / applied | retx / run (median) | deferred repairs (median) | repair_holds | fwd bytes / payload byte |
+| build | arm | per-run p50 (ms) | median p50 | first sample (ms, per run) | left START at (s, per run; RATETRACE st != 0) | trains sent / applied | retx / run (median) | deferred repairs (median) | repair_holds | fwd bytes / payload byte |
 |---|---|---|---|---|---|---|---|---|---|---|
 | 8d4a5d71 base | AUTO | 65, 68, 62 | **65** | 232, 255, 230 | 4.0, 4.0, 4.0 | 44/44/44 ; 70/73/73 | 1,877 | 30,742 | - | 1.096 |
 | 8d4a5d71 base | fmtu | 62, 62, 64 | **62** | 80, 78, 78 | 0.0, 0.0, 0.0 | 45/45/45 ; 74/78/74 | 1,892 | 31,456 | - | 1.101 |
@@ -227,7 +229,7 @@
 
 **P3 1 MiB**
 
-| build | arm | per-run p50 (ms) | median p50 | first sample (ms, per run) | start-up train in force at (s, per run) | trains sent / applied | retx / run (median) | deferred repairs (median) | repair_holds | fwd bytes / payload byte |
+| build | arm | per-run p50 (ms) | median p50 | first sample (ms, per run) | left START at (s, per run; RATETRACE st != 0) | trains sent / applied | retx / run (median) | deferred repairs (median) | repair_holds | fwd bytes / payload byte |
 |---|---|---|---|---|---|---|---|---|---|---|
 | 8d4a5d71 base | AUTO | 637, 630, 622 | **630** | 372, 430, 381 | 0.2, 0.3, 0.2 | 44/44/44 ; 92/93/86 | 460 | 18 | - | 1.061 |
 | 8d4a5d71 base | fmtu | 625, 632, 626 | **626** | 323, 322, 550 | 0.0, 0.0, 0.2 | 45/45/45 ; 93/91/99 | 423 | 19 | - | 1.060 |
@@ -240,7 +242,7 @@
 
 **N4 1 MiB**
 
-| build | arm | per-run p50 (ms) | median p50 | first sample (ms, per run) | start-up train in force at (s, per run) | trains sent / applied | retx / run (median) | deferred repairs (median) | repair_holds | fwd bytes / payload byte |
+| build | arm | per-run p50 (ms) | median p50 | first sample (ms, per run) | left START at (s, per run; RATETRACE st != 0) | trains sent / applied | retx / run (median) | deferred repairs (median) | repair_holds | fwd bytes / payload byte |
 |---|---|---|---|---|---|---|---|---|---|---|
 | 8d4a5d71 base | AUTO | 701, 716, 680 | **701** | 622, 605, 515 | 0.2, 0.4, 0.2 | 44/44/44 ; 68/77/80 | 1,602 | 2,359 | - | 1.094 |
 | 8d4a5d71 base | fmtu | 723, 701, 711 | **711** | 785, 460, 754 | 0.7, 0.0, 4.1 | 45/45/45 ; 65/73/65 | 1,882 | 6,913 | - | 1.102 |
@@ -253,7 +255,7 @@
 
 **M2 1 MiB**
 
-| build | arm | per-run p50 (ms) | median p50 | first sample (ms, per run) | start-up train in force at (s, per run) | trains sent / applied | retx / run (median) | deferred repairs (median) | repair_holds | fwd bytes / payload byte |
+| build | arm | per-run p50 (ms) | median p50 | first sample (ms, per run) | left START at (s, per run; RATETRACE st != 0) | trains sent / applied | retx / run (median) | deferred repairs (median) | repair_holds | fwd bytes / payload byte |
 |---|---|---|---|---|---|---|---|---|---|---|
 | 8d4a5d71 base | AUTO | 358, 380, 360 | **360** | 473, 483, 503 | 0.2, 4.0, 0.3 | 14/14/14 ; 24/19/30 | 312 | 61 | - | 1.072 |
 | 8d4a5d71 base | fmtu | 409, 367, 368 | **368** | 527, 367, 361 | 0.0, 0.0, 0.0 | 15/15/15 ; 20/21/27 | 347 | 46 | - | 1.075 |

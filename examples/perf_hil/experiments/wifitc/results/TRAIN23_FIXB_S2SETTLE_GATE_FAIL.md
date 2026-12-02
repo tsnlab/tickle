@@ -1,3 +1,5 @@
+**Correction (2026-12-03):** the column earlier labelled "start-up train in force at" is the time of the first RATETRACE round with st != 0, i.e. when the rate controller left its START state. It is not when a train estimate came into force (st is the controller state, not a train flag). The p50, retransmission and counter figures are unaffected.
+
 # 2.3.0 fix (b) (ab/algo-2.3 2e200dcf): smoke, re-gate and S2 settle; the gate failed on a start-up collapse (2026-12-03)
 
 ## Setup

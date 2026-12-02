@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """Per-run and per-cell summaries straight from the run files, for the 2026-12-02 A/Bs and the noise check.
 Per run: p50 (median of the per-sample latency, sender clock -> receiver clock, offset-corrected), first-sample latency, per-sample
-latencies, retransmissions, deferred repairs (pacing_repairs_deferred), repair_holds (if printed), train counters, the first round in which
-a train estimate was in force (RATETRACE st != 0: the start-up train answer), forward tap bytes per delivered payload byte.
+latencies, retransmissions, deferred repairs (pacing_repairs_deferred), repair_holds (if printed), train counters, the first round with RATETRACE st != 0
+(the rate controller left START; st is the controller state, not a train flag), forward tap bytes per delivered payload byte.
 Usage: wtc_ab_summary.py <mode> ... (modes below)"""
 import glob, json, os, re, statistics as st, sys
 
@@ -89,7 +89,7 @@ def cell_table(builds, cells, dds_root, ref_roots=()):
     for w, size in cells:
         p = prof(w)
         print(f"\n**{w} {'1 MiB' if size == 'rl1m' else '128 KiB'}**\n")
-        hdr = "| build | arm | per-run p50 (ms) | median p50 | first sample (ms, per run) | start-up train in force at (s, per run) | trains sent / applied | retx / run (median) | deferred repairs (median) | repair_holds | fwd bytes / payload byte |"
+        hdr = "| build | arm | per-run p50 (ms) | median p50 | first sample (ms, per run) | left START at (s, per run; RATETRACE st != 0) | trains sent / applied | retx / run (median) | deferred repairs (median) | repair_holds | fwd bytes / payload byte |"
         print(hdr); print("|---|---|---|---|---|---|---|---|---|---|---|")
         for lab, root in builds:
             for an, arm in ARMS:
@@ -146,7 +146,7 @@ if __name__ == "__main__":
                    [("S2", "rl1m"), ("N4", "rl1m"), ("P5a", "rl128k"), ("P4", "rl128k")], D10,
                    ref_roots=[("bdec801c full", D10), ("519fd93f", H + "/wtc_train5_20261130/full")])
         print("\n**S2 1 MiB, 8d4a5d71 noise runs: per-sample latency (ms) and the start-up train**\n")
-        print("| arm | run | samples 0-14 (ms) | first train in force at (s) | trains sent / applied |")
+        print("| arm | run | samples 0-14 (ms) | left START at (s) | trains sent / applied |")
         print("|---|---|---|---|---|")
         for an, arm in ARMS:
             for b in cellruns(L, "S2", "rl1m", "S2", arm):

@@ -1,7 +1,9 @@
+**Correction (2026-12-03):** the column earlier labelled "start-up train in force at" is the time of the first RATETRACE round with st != 0, i.e. when the rate controller left its START state. It is not when a train estimate came into force (st is the controller state, not a train flag). The p50, retransmission and counter figures are unaffected.
+
 
 **S2 1 MiB**
 
-| build | arm | per-run p50 (ms) | median p50 | first sample (ms, per run) | start-up train in force at (s, per run) | trains sent / applied | retx / run (median) | deferred repairs (median) | repair_holds | fwd bytes / payload byte |
+| build | arm | per-run p50 (ms) | median p50 | first sample (ms, per run) | left START at (s, per run; RATETRACE st != 0) | trains sent / applied | retx / run (median) | deferred repairs (median) | repair_holds | fwd bytes / payload byte |
 |---|---|---|---|---|---|---|---|---|---|---|
 | 8d4a5d71 (noise) | AUTO | 2,320, 2,278, 2,556 | **2,320** | 3,959, 2,382, 2,556 | 0.4, 0.3, 0.3 | 14/14/14 ; 14/17/12 | 1,016 | 1,455 | - | 1.143 |
 | 8d4a5d71 (noise) | fmtu | 2,362, 2,368, 2,388 | **2,368** | 2,384, 2,404, - | 0.0, 0.0, 0.6 | 15/15/15 ; 26/10/13 | 674 | 143 | - | 1.110 |
@@ -18,7 +20,7 @@
 
 **N4 1 MiB**
 
-| build | arm | per-run p50 (ms) | median p50 | first sample (ms, per run) | start-up train in force at (s, per run) | trains sent / applied | retx / run (median) | deferred repairs (median) | repair_holds | fwd bytes / payload byte |
+| build | arm | per-run p50 (ms) | median p50 | first sample (ms, per run) | left START at (s, per run; RATETRACE st != 0) | trains sent / applied | retx / run (median) | deferred repairs (median) | repair_holds | fwd bytes / payload byte |
 |---|---|---|---|---|---|---|---|---|---|---|
 | 8d4a5d71 (noise) | AUTO | 680, 652, 689 | **680** | 567, 543, 513 | 0.4, 0.4, 4.1 | 44/44/44 ; 70/72/79 | 1,572 | 1,495 | - | 1.093 |
 | 8d4a5d71 (noise) | fmtu | 664, 700, 631 | **664** | 538, 475, 458 | 0.0, 0.0, 0.0 | 45/45/45 ; 80/72/67 | 1,514 | 231 | - | 1.091 |
@@ -35,7 +37,7 @@
 
 **P5a 128 KiB**
 
-| build | arm | per-run p50 (ms) | median p50 | first sample (ms, per run) | start-up train in force at (s, per run) | trains sent / applied | retx / run (median) | deferred repairs (median) | repair_holds | fwd bytes / payload byte |
+| build | arm | per-run p50 (ms) | median p50 | first sample (ms, per run) | left START at (s, per run; RATETRACE st != 0) | trains sent / applied | retx / run (median) | deferred repairs (median) | repair_holds | fwd bytes / payload byte |
 |---|---|---|---|---|---|---|---|---|---|---|
 | 8d4a5d71 (noise) | AUTO | 52, 55, 52 | **52** | 97, 98, 113 | 4.0, 4.0, 4.0 | 44/44/44 ; 37/35/34 | 44 | 0 | - | 1.062 |
 | 8d4a5d71 (noise) | fmtu | 55, 58, 56 | **56** | 294, 65, 60 | 4.0, 0.0, 0.0 | 45/45/45 ; 37/37/39 | 41 | 0 | - | 1.062 |
@@ -50,7 +52,7 @@
 
 **P4 128 KiB**
 
-| build | arm | per-run p50 (ms) | median p50 | first sample (ms, per run) | start-up train in force at (s, per run) | trains sent / applied | retx / run (median) | deferred repairs (median) | repair_holds | fwd bytes / payload byte |
+| build | arm | per-run p50 (ms) | median p50 | first sample (ms, per run) | left START at (s, per run; RATETRACE st != 0) | trains sent / applied | retx / run (median) | deferred repairs (median) | repair_holds | fwd bytes / payload byte |
 |---|---|---|---|---|---|---|---|---|---|---|
 | 8d4a5d71 (noise) | AUTO | 65, 66, 63 | **65** | 281, 284, 280 | 4.0, 4.0, 4.0 | 44/44/44 ; 37/38/34 | 43 | 0 | - | 1.061 |
 | 8d4a5d71 (noise) | fmtu | 63, 63, 63 | **63** | 294, 432, 293 | 0.0, 4.0, 0.0 | 45/45/45 ; 37/36/39 | 42 | 0 | - | 1.062 |
@@ -65,7 +67,7 @@
 
 **S2 1 MiB, 8d4a5d71 noise runs: per-sample latency (ms) and the start-up train**
 
-| arm | run | samples 0-14 (ms) | first train in force at (s) | trains sent / applied |
+| arm | run | samples 0-14 (ms) | left START at (s) | trains sent / applied |
 |---|---|---|---|---|
 | AUTO | r1 | 3,959, 2,999, 2,609, 2,450, 2,211, 3,144, 2,364, 2,257, 2,273, 2,256, 2,240, 2,237, 2,229, 2,320, 2,527 | 0.4 | 14 / 14 |
 | AUTO | r2 | 2,382, 2,367, 2,252, 2,256, 2,229, 2,211, 2,284, 2,459, 2,255, 2,213, 2,329, 2,285, 2,278, 2,211, 2,332 | 0.3 | 14 / 17 |
