@@ -17428,15 +17428,28 @@ static void train_rx_close(struct tt_Context* node, uint8_t source, uint32_t ent
         return;
     }
     uint64_t want = (1ULL << (last + 1U)) - 1U;
-    if ((slot->valid & want) != want) {
-        return; // one is missing: lost, late or reordered past the HEARTBEAT
+    uint64_t lost = want & ~slot->valid;
+    // One lost between the first and the last is answered too (2.3.0, DESIGN.md 29.9): about one train in five lost a
+    // datagram at 1 % loss and went unanswered, and a link's first then ran START into a 4 Mbit/s link. The span is
+    // scaled by last / (last - 1): the writer reads it as last gaps of a datagram, the train showed last - 1 (a
+    // datagram lost ahead of the link took none of its time). Where it did take link time this reads the link a gap's
+    // worth low.
+    if (lost != 0 && (last < 3U || (lost & (lost - 1U)) != 0 || (lost & 1U) != 0 || (lost >> last) != 0)) {
+        return; // more than one is missing, or the first or the last: lost, late or reordered past the HEARTBEAT
     }
+    uint32_t prev = 0;
     for (uint32_t i = 1; i <= last; i++) {
-        if (slot->us[i] < slot->us[i - 1U]) {
+        if ((slot->valid & (1ULL << i)) == 0) {
+            continue;
+        }
+        if (slot->us[i] < slot->us[prev]) {
             return; // out of order
         }
+        prev = i;
     }
-    uint32_t units = (slot->us[last] + (TRAIN_UNIT_US / 2U)) / TRAIN_UNIT_US;
+    uint64_t span_us = lost != 0 ? ((uint64_t)slot->us[last] * last) / (last - 1U) : slot->us[last];
+    span_us = span_us > UINT32_MAX ? UINT32_MAX : span_us;
+    uint32_t units = (uint32_t)((span_us + (TRAIN_UNIT_US / 2U)) / TRAIN_UNIT_US);
     slot->pending = units > UINT16_MAX ? (uint16_t)UINT16_MAX : (uint16_t)units;
     slot->pending_ns = tt_get_ns();
 }

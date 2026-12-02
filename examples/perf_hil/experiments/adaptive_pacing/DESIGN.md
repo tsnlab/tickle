@@ -1247,3 +1247,39 @@ is conservative there; a link with a shorter one (S, 40) is found by the AIMD be
 
 Reproduce: algosim reads BURST_CAP (datagrams), BURST_MS (ms of the train estimate) and BURST_TAIL (losses in the
 head last quarter that halve it) from the environment; `ARMS=lib100,lib100+bsr BURST_CAP=64 run23.py ...`.
+
+### 29.9 S2 1 MiB start-up stall (8d4a5d71 smoke), and two candidate fixes (local branches)
+
+The burst-cap smoke's S2 1 MiB fmtu run (`wtc_train11_20261202`): sample 0 took about 15.8 s, 1,383 retransmissions.
+* **The link's first train went unanswered**: RATETRACE shows START (st 0) through all of sample 0, the rate 8.0 ->
+  12.6 Mbit/s on a 4 Mbit/s link with a 40-packet queue; the first train was answered at about 4.2 s (st 1, 4.27 Mbit/s).
+* **Why the repairs took 12 s** while the rate held 4.1-4.3 Mbit/s: the overflow lost about 300 datagrams, and a repair
+  goes only while the link's backlog stays within two bursts (`pace_repair_allowed()`: 9,349 deferred); the rest waits
+  for the reader's next request, which comes at its retry interval - stretched by a 423 ms round trip taken in the
+  overflowed queue. The pcap shows repairs in batches of 8 and the watermark moving 10-25 units every 0.4-1.4 s; samples
+  1-5 queued behind them.
+* **Not the 64 cap**: the burst budget starts at K, so sample 0 has no burst; on the S links the budget is below the cap
+  as on bdec801c. The same start-up race as bdec801c and 519fd93f whenever a link's first train is lost.
+
+**(a) `ab/algo-2.3-s2a`**: after the first train's wait expires unanswered, the rate stays under AP_TRAIN_CAUTIOUS_BPS
+(4 Mbit/s) until a train is answered (`ap_train_first_unanswered()`). **(b) `ab/algo-2.3-s2b`**: a reader answers a train
+that lost one datagram between its first and last, the span scaled by last / (last - 1) (exact where the lost datagram
+took no link time, a gap's worth low where it did); two lost, or the first or last, still get 0.
+
+algosim (BURST_CAP 64, `lib100+bsr`, 6 seeds; first-sample latency, ms; FORCE_FIRST_MISS makes the link's first train
+unanswered):
+
+| cell | strict reader, first train answered or not as it falls | first train forced unanswered | forced, with (a) | (b) |
+|---|---|---|---|---|
+| N2 1 MiB | 76-96 | 384-468 | 2,381-2,432 | 76-96 |
+| N2 128 KiB | 37-64 | 254 | 427-445 | 37-64 |
+| P3 1 MiB | 321-957 (two seeds missed) | 510-957 | 2,393-2,433 | 320-341 |
+| P3 128 KiB | 59-330 | 248-330 | 427-452 | 59-60 |
+| RS 1 MiB | 321-957 | 510-957 | 2,393-2,433 | 320-341 |
+| S2 1 MiB | 2,365-2,685 | 2,402-3,213 | 2,466-2,576 | 2,365-2,502 |
+
+(a) costs a fast link about 2.3 s on its first 1 MiB sample (0.4 s at 128 KiB) whenever its first train is lost, and
+the per-run p50 moves little (RS 1 MiB 320 -> 322-389, P3 128 KiB 82 -> 88-96). (b) costs nothing in the model and turns
+the seeds whose first train lost one datagram into answered ones (P3 / RS 1 MiB 957 -> 323); it does not help when two
+are lost, or the HEARTBEAT or the answer is (S2's bursts). algosim does not reproduce the 12 s repair stall (its
+repairs are not held to two bursts a request): its S2 forced-miss first sample is 2.4-3.2 s.

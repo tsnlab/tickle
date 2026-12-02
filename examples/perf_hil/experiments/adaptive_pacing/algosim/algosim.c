@@ -1038,7 +1038,8 @@ static struct {
     int64_t rx_lo, rx_hi; // the units it stamps
     uint64_t rx_first, rx_last;
     uint32_t rx_n;
-    bool rx_closed; // the TRAIN HEARTBEAT came: the next ACKNACK carries the span
+    bool rx_gf, rx_gl; // the train's first and last unit arrived
+    bool rx_closed;    // the TRAIN HEARTBEAT came: the next ACKNACK carries the span
 } lt_;
 static uint8_t repaired_[MAX_UNITS]; // a unit was repaired on a NACK
 
@@ -1105,6 +1106,7 @@ static void lib_sample_begin(int64_t first, uint32_t units) {
     lt_.rx_lo = first; // the reader stamps the train (it learns where it starts from the first fragment)
     lt_.rx_hi = first + (int64_t)k;
     lt_.rx_n = 0;
+    lt_.rx_gf = lt_.rx_gl = false;
     lt_.rx_closed = false;
     R.trains++;
 }
@@ -1147,6 +1149,7 @@ static bool lib_unpaced(int64_t first, int64_t off, uint32_t units, bool* charge
         lt_.rx_lo = first + off;
         lt_.rx_hi = first + off + (int64_t)lt_.k;
         lt_.rx_n = 0;
+        lt_.rx_gf = lt_.rx_gl = false;
         lt_.rx_closed = false;
         R.trains++;
     }
@@ -1172,12 +1175,28 @@ static uint32_t lib_take_span(void) { // the reader's ACKNACK: the train's span 
         return 0;
     }
     uint32_t span = 0;
-    if (lt_.rx_n >= 2U) {
-        uint64_t d = (lt_.rx_last - lt_.rx_first) / 8000U;
+    // TRAIN_RX: unset = any two stamps (first to last arrived); "strict" = the library's reader (all K, else 0); "one"
+    // = fix b (one lost in the middle answered, its span scaled by (k-1)/(k-2))
+    const char* mode = getenv("TRAIN_RX");
+    uint32_t k = (uint32_t)(lt_.rx_hi - lt_.rx_lo);
+    bool ok = lt_.rx_n >= 2U;
+    double scale = 1.0;
+    if (mode != NULL && strcmp(mode, "strict") == 0) {
+        ok = lt_.rx_n == k && lt_.rx_gf && lt_.rx_gl;
+    } else if (mode != NULL && strcmp(mode, "one") == 0) {
+        ok = lt_.rx_n + 1U >= k && lt_.rx_gf && lt_.rx_gl && k >= 3U;
+        scale = lt_.rx_n + 1U == k ? (double)(k - 1U) / (double)(k - 2U) : 1.0;
+    }
+    if (getenv("FORCE_FIRST_MISS") != NULL && R.train_answers == 0 && R.trains <= 1) {
+        ok = false; // the link's first train goes unanswered
+    }
+    if (ok) {
+        uint64_t d = (uint64_t)((double)(lt_.rx_last - lt_.rx_first) * scale) / 8000U;
         span = d > 65535U ? 65535U : (uint32_t)d;
     }
     lt_.rx_closed = false;
     lt_.rx_n = 0;
+    lt_.rx_gf = lt_.rx_gl = false;
     lt_.rx_lo = lt_.rx_hi = 0;
     return span;
 }
@@ -1282,6 +1301,12 @@ static void run(void) {
                     R.frozen_steps++;
                 }
             }
+        }
+        if (g_cand == C_LIB && lt_.wait_until != 0 && now >= lt_.wait_until) {
+            if (ap_.train_est_bps == 0 && getenv("FIX_A") != NULL) {
+                ap_train_first_unanswered(&ap_); // fix a: the first train unanswered: a cautious rate until one is
+            }
+            lt_.wait_until = 0;
         }
         while (sampling) {
             int64_t unit = -1;
@@ -1504,6 +1529,8 @@ static void run(void) {
                         }
                         lt_.rx_n++;
                         lt_.rx_last = ts;
+                        lt_.rx_gf = lt_.rx_gf || p.unit == lt_.rx_lo;
+                        lt_.rx_gl = lt_.rx_gl || p.unit == lt_.rx_hi - 1;
                     }
                     got_[p.unit] = 1;
                     delivered_units++;
