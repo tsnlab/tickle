@@ -1409,6 +1409,13 @@ struct tt_RateControl {
     uint32_t retrain_answers;
     uint32_t train_skips;
     uint32_t retrain_skips;
+    // 2.3.0 (DESIGN.md 29.10): a repair a reader asked for was deferred (the backlog past two bursts): new data waits
+    // for the repairs - until the next ACKNACK is answered, or REPAIR_HOLD_MAX_NS - with the readers asked again every
+    // REPAIR_POLL_NS. When it began, the next ask, and how many times data waited (diagnostics).
+    bool repair_deferred;
+    uint64_t repair_hold_since_ns;
+    uint64_t repair_hold_ns;
+    uint32_t repair_holds;
 };
 
 #if tt_LARGE_SAMPLES

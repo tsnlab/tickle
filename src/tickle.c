@@ -3998,6 +3998,7 @@ static void rate_acknack(struct tt_Context* node, uint32_t ip, uint8_t source, s
         return;
     }
     uint64_t now = tt_get_ns();
+    rate->repair_deferred = false; // an ACKNACK: what it asks for is answered now, and deferred again if it must be
     if (source < tt_MAX_CONTEXT_IDS) {
         ap_note_announce_rtt(&rate->ap, node->announce_rtt_ns[source]); // the idle path: a floor for RTprop
     }
@@ -4163,6 +4164,13 @@ static bool pace_repair_allowed(struct tt_Context* node, const struct tt_Peer* t
         return true;
     }
     node->pacing_repairs_deferred++;
+    struct tt_RateControl* rate = &node->rate[pace_link(node, target->ip)];
+    if (rate->adaptive && !rate->repair_deferred) {
+        rate->repair_deferred = true; // the large send waits for the repairs (large_repairs_first())
+        rate->repair_hold_since_ns = tt_get_ns();
+        rate->repair_hold_ns = 0;
+        rate->repair_holds++;
+    }
     return false;
 }
 
@@ -13228,6 +13236,33 @@ static bool train_waiting(struct tt_Context* node, struct tt_LargeCursor* cursor
     return true;
 }
 
+// Repairs before new data (2.3.0, DESIGN.md 29.10). A repair goes only while its link's backlog stays within two
+// bursts (pace_repair_allowed()); one past that waits for the reader to ask again, at its retry interval. With the
+// large send keeping the backlog full, the repairs of a lost start went eight at a time every 0.4-1.4 s on the rig's S2
+// (300 of them: 12 s, sample 0 of 8d4a5d71's smoke). Now, once one is deferred, new data waits and the readers are
+// asked every REPAIR_POLL_NS: each ACKNACK's repairs then find the backlog drained. At most REPAIR_HOLD_MAX_NS without
+// an ACKNACK - a reader gone quiet does not stop the send. True while new data waits; the cursor's pace_at_ns says
+// until.
+#define REPAIR_POLL_NS (5ULL * tt_MILLISECOND)
+#define REPAIR_HOLD_MAX_NS (100ULL * tt_MILLISECOND)
+static bool large_repairs_first(struct tt_Context* node, struct tt_Publisher* pub, struct tt_LargeCursor* cursor) {
+    struct tt_RateControl* rate = &node->rate[pace_link(node, cursor->dests[cursor->next_dest].ip)];
+    if (!rate->adaptive || !rate->repair_deferred) {
+        return false;
+    }
+    uint64_t now = tt_get_ns();
+    if (now - rate->repair_hold_since_ns >= REPAIR_HOLD_MAX_NS) {
+        rate->repair_deferred = false;
+        return false;
+    }
+    if (now >= rate->repair_hold_ns) {
+        solicit_ack_throttled(pub);
+        rate->repair_hold_ns = now + REPAIR_POLL_NS;
+    }
+    cursor->pace_at_ns = rate->repair_hold_ns;
+    return true;
+}
+
 // The send cursor's datagrams to its destination that its link's pacing lets go now (pace_units()), at most `want`
 // of `len` bytes each - all of them on a context with no paced link. 0 stops the send with the cursor's pace_at_ns set
 // (large_pump() then waits in the scheduler, large_wait_for_pace()): what the publish has not encoded yet is encoded
@@ -13250,6 +13285,13 @@ static uint32_t large_paced_count(struct tt_Context* node, struct tt_Publisher* 
     }
     if (__builtin_expect(cursor->burst_left != 0, 0)) {
         return want < cursor->burst_left ? want : cursor->burst_left; // the burst after a train: unpaced, not charged
+    }
+    if (__builtin_expect(large_repairs_first(node, pub, cursor), 0)) {
+        if (!large_encode_through(pub, record, record->cdr_len)) {
+            cursor->pace_at_ns = 0;
+            *failed = true;
+        }
+        return 0; // repairs a reader asked for were deferred: they go first
     }
     const struct tt_RateControl* adaptive = &node->rate[pace_link(node, cursor->dests[cursor->next_dest].ip)];
     if (__builtin_expect(adaptive->adaptive, 0) &&

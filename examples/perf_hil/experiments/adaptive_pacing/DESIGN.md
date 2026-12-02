@@ -1160,7 +1160,7 @@ the regressions above. Wire bytes per delivered byte rise most on S2 1 MiB (1.09
 
 ### 29.2 Tests
 
-`tests/test_train.c` (38 tests): the share, the loss estimate and the AIMD (pure functions); a burst of 48 after a
+`tests/test_train.c` (39 tests): the share, the loss estimate and the AIMD (pure functions); a burst of 48 after a
 train of 16, back to back, the 49th datagram waiting for the train's debt only; a re-train at fragment 256 whose
 HEARTBEAT names fragment 256 + K - 1, both answers applied; a reader that answers heads only - re-train misses
 counted apart, two stop re-trains for 16 samples, the head's trains and `train_skip` untouched; a reader that stamps a
@@ -1283,3 +1283,28 @@ the per-run p50 moves little (RS 1 MiB 320 -> 322-389, P3 128 KiB 82 -> 88-96). 
 the seeds whose first train lost one datagram into answered ones (P3 / RS 1 MiB 957 -> 323); it does not help when two
 are lost, or the HEARTBEAT or the answer is (S2's bursts). algosim does not reproduce the 12 s repair stall (its
 repairs are not held to two bursts a request): its S2 forced-miss first sample is 2.4-3.2 s.
+
+### 29.10 Repairs before new data (branch `ab/algo-2.3-s2c`, on fix b)
+
+A repair goes only while its link's backlog stays within two bursts (`pace_repair_allowed()`); one past that is left to
+the reader, which asks again at its retry interval - its own request-to-repair srtt, which the deferrals themselves
+stretch. With the large send keeping the backlog near a burst, the repairs of a lost start went 8 at a time every
+0.4-1.4 s on S2 (29.9). **Change:** once a repair is deferred, the large send's new data waits
+(`large_repairs_first()`) and the readers are solicited every REPAIR_POLL_NS (5 ms): each ACKNACK's repairs then find
+the backlog drained. An ACKNACK ends the wait (its own deferrals start the next); at most REPAIR_HOLD_MAX_NS (100 ms)
+without one. ADAPTIVE links only; no wire change.
+
+**The RTT cap asked for is not built.** The train measures capacity, not a round trip, so there is no train-derived bound
+for an RTT; and the interval that stretched is the reader's (request-to-repair srtt in `tt_WriterProxy`), shared by every
+reliable reader whether the writer is ADAPTIVE or not - capping it changes default behaviour. The change above removes
+what stretched it (repairs waiting behind data); a reader-side cap (e.g. at a few times `transit_min_ns`) is a separate
+decision.
+
+algosim now models the library's repair path (LIBREPAIR: a report's repairs at once within two bursts of backlog, the
+rest forgotten until the reader asks again at srtt + 4 rttvar of its request-to-repair times) and this change (FIX_C). With
+LIBREPAIR the model's S2 1 MiB first sample after an unanswered first train is 2.7-5.4 s (it was 2.4-2.5 without it) and
+FIX_C brings it to 2.6 s. Against LIBREPAIR alone (10 seeds, BURST_CAP 64, TRAIN_RX one, `lib100+bsr`; per-run p50
+change, worst sample change): S2 1 MiB -330 ms (7/3 seeds), worst +469; P5b 1 MiB -19; P5a 1 MiB -3, worst -974; RS
+1 MiB -2, worst -243; P3 1 MiB -0.2, worst +21; N4 1 MiB +31 (5/5), worst +747; M2 1 MiB +35 (4/6), worst +107; M1
+1 MiB +3.9; P6 1 MiB +0.8, worst +198; every 128 KiB cell 0 (a 128 KiB sample's repairs come after its last original).
+The cost is on Gilbert-Elliott links (N4, M2): under bursty loss new data waits for repairs again and again.

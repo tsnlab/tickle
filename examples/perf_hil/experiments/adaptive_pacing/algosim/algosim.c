@@ -211,6 +211,15 @@ static uint8_t got_[MAX_UNITS];
 static uint64_t last_sent_[MAX_UNITS];
 static uint64_t named_ns_[MAX_UNITS];
 static uint8_t want_repair_[MAX_UNITS];
+static uint64_t first_named_ns_[MAX_UNITS]; // LIBREPAIR: when the reader first named a unit
+// LIBREPAIR=1 models the library's repair path: a report's repairs go at once while the pacer's backlog stays within
+// two bursts (pace_repair_allowed(), the burst 6,152 bytes), the rest forgotten until the reader asks again, at its
+// retry interval (its request-to-repair srtt + 4 rttvar, at least 3 ms). FIX_C=1 adds DESIGN.md 29.10: once a repair is
+// deferred, new data waits and a solicit goes every 5 ms, at most 100 ms without a report.
+static bool g_librepair, g_fix_c;
+static double rec_srtt_, rec_var_;
+static bool rep_deferred_;
+static uint64_t rep_since_, rep_poll_;
 
 static uint32_t lcg_;
 static uint32_t rnd(void) {
@@ -247,6 +256,9 @@ static void reader_report(int64_t first_id, int64_t last_id, uint64_t unique, ui
             continue;
         }
         named_ns_[u] = now;
+        if (first_named_ns_[u] == 0) {
+            first_named_ns_[u] = now;
+        }
         highest_named = u;
         named++;
     }
@@ -1210,6 +1222,12 @@ static void run(void) {
     memset(last_sent_, 0, sizeof last_sent_);
     memset(named_ns_, 0, sizeof named_ns_);
     memset(want_repair_, 0, sizeof want_repair_);
+    memset(first_named_ns_, 0, sizeof first_named_ns_);
+    g_librepair = getenv("LIBREPAIR") != NULL;
+    g_fix_c = getenv("FIX_C") != NULL;
+    rec_srtt_ = rec_var_ = 0;
+    rep_deferred_ = false;
+    rep_since_ = rep_poll_ = 0;
     uint32_t qh = 0, qt = 0, qn = 0;
     uint32_t fh = 0, ft = 0, fn = 0;
     uint32_t rh = 0, rt = 0, rn = 0;
@@ -1303,9 +1321,11 @@ static void run(void) {
             }
         }
         if (g_cand == C_LIB && lt_.wait_until != 0 && now >= lt_.wait_until) {
+#ifdef AP_TRAIN_CAUTIOUS_BPS // fix a (branch ab/algo-2.3-s2a)
             if (ap_.train_est_bps == 0 && getenv("FIX_A") != NULL) {
                 ap_train_first_unanswered(&ap_); // fix a: the first train unanswered: a cautious rate until one is
             }
+#endif
             lt_.wait_until = 0;
         }
         while (sampling) {
@@ -1324,11 +1344,23 @@ static void run(void) {
                 if (now < next_send_ns || (g_cand == C_LIB && now < lt_.wait_until)) {
                     break;
                 }
+                if (g_fix_c && rep_deferred_ && sample_next <= sample_end) {
+                    if (now - rep_since_ >= 100 * MS) {
+                        rep_deferred_ = false;
+                    } else {
+                        if (now >= rep_poll_) {
+                            rep_poll_ = now + 5 * MS;
+                            next_solicit_ns = now; // a solicit now (step 3), the reader answers at its tick
+                            solicit_open = false;
+                        }
+                        break; // new data waits for the repairs
+                    }
+                }
                 if (g_cand == C_UNP && now + STEP_NS <= line_free_ns) {
                     break;
                 }
                 for (int64_t u = sample_first; u < sample_next; u++) {
-                    if (want_repair_[u] && !got_[u] && now - last_sent_[u] > srtt + srtt / 2U &&
+                    if (!g_librepair && want_repair_[u] && !got_[u] && now - last_sent_[u] > srtt + srtt / 2U &&
                         sample_next > sample_end) {
                         unit = u;
                         repair = true;
@@ -1469,7 +1501,12 @@ static void run(void) {
         }
         // 4c. a reader with a gap reports by itself at its retry timer
         if (now >= next_unsol_ns) {
-            next_unsol_ns = now + UNSOLICITED_NS;
+            uint64_t retry = UNSOLICITED_NS;
+            if (g_librepair && rec_srtt_ > 0) {
+                double r = rec_srtt_ + 4.0 * rec_var_;
+                retry = r > (double)UNSOLICITED_NS ? (uint64_t)r : UNSOLICITED_NS;
+            }
+            next_unsol_ns = now + retry;
             if (sampling) {
                 int64_t highest_got = -1;
                 bool gap = false;
@@ -1531,6 +1568,16 @@ static void run(void) {
                         lt_.rx_last = ts;
                         lt_.rx_gf = lt_.rx_gf || p.unit == lt_.rx_lo;
                         lt_.rx_gl = lt_.rx_gl || p.unit == lt_.rx_hi - 1;
+                    }
+                    if (g_librepair && first_named_ns_[p.unit] != 0) {
+                        double r = (double)(now - first_named_ns_[p.unit]);
+                        if (rec_srtt_ == 0) {
+                            rec_srtt_ = r;
+                            rec_var_ = r / 2;
+                        } else {
+                            rec_var_ = 0.75 * rec_var_ + 0.25 * fabs(rec_srtt_ - r);
+                            rec_srtt_ = 0.875 * rec_srtt_ + 0.125 * r;
+                        }
                     }
                     got_[p.unit] = 1;
                     delivered_units++;
@@ -1634,6 +1681,48 @@ static void run(void) {
             for (int64_t u = sample_first; u <= reported_highest && u <= sample_end; u++) {
                 if (!got_[u]) {
                     want_repair_[u] = 1;
+                }
+            }
+            if (g_librepair && sampling) {
+                rep_deferred_ = false;
+                uint64_t pace_now = cand_rate(now);
+                pace_now = pace_now != 0 ? pace_now : 1U;
+                uint64_t cost = (uint64_t)UNIT_WIRE * 8ULL * SEC / pace_now;
+                uint64_t burst = 6152ULL * 8ULL * SEC / pace_now;
+                for (int64_t u = sample_first; u <= reported_highest && u <= sample_end; u++) {
+                    if (!want_repair_[u] || got_[u] || now - last_sent_[u] <= srtt + srtt / 2U) {
+                        continue;
+                    }
+                    uint64_t backlog = next_send_ns > now ? next_send_ns - now : 0;
+                    want_repair_[u] = 0;
+                    if (backlog != 0 && backlog + cost > 2U * burst) {
+                        if (!rep_deferred_) {
+                            rep_deferred_ = true;
+                            rep_since_ = now;
+                            rep_poll_ = 0;
+                        }
+                        continue; // deferred: the reader asks again
+                    }
+                    if (link_loses(L) || qn + 1U >= MAX_Q || qn >= g_limit_pkts) {
+                        R.dropped++;
+                    } else {
+                        queue_[qt] = (struct pkt) {now, UNIT_WIRE, u, 0, 0, 0, 0};
+                        qt = (qt + 1U) % MAX_Q;
+                        qn++;
+                    }
+                    last_sent_[u] = now;
+                    R.sent_units++;
+                    R.repair_units++;
+                    cand_note_send(now, UNIT_WIRE, true, false);
+                    if (g_cand == C_LIB && !repaired_[u]) {
+                        repaired_[u] = 1;
+                        if (u - sample_first < (int64_t)lt_.burst) {
+                            lt_.head_lost++;
+                        } else {
+                            lt_.paced_lost++;
+                        }
+                    }
+                    next_send_ns = (next_send_ns > now ? next_send_ns : now) + cost;
                 }
             }
             struct cur_fb cf = {now, (uint64_t)f.pkt.unit, (uint64_t)f.pkt.last_unit, false, 0};

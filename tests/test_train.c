@@ -852,6 +852,30 @@ static void test_lost_trains_do_not_stop_trains(void) {
     destroy_adaptive();
 }
 
+static void test_deferred_repairs_go_before_new_data(void) {
+    // DESIGN.md 29.10: once a repair is deferred, new data waits and the readers are asked every REPAIR_POLL_NS, at
+    // most REPAIR_HOLD_MAX_NS without an ACKNACK; an ACKNACK ends the wait.
+    create_adaptive(tt_RATE_CONTROL_ADAPTIVE);
+    publish_and_send();
+    struct tt_LargeCursor* cursor = &pub.large_cursor;
+    struct tt_RateControl* rate = &node.rate[0];
+    EXPECT_TRUE(!large_repairs_first(&node, &pub, cursor)); // nothing deferred
+    rate->repair_deferred = true;
+    rate->repair_hold_since_ns = test_mock_now;
+    rate->repair_hold_ns = 0;
+    EXPECT_TRUE(large_repairs_first(&node, &pub, cursor));
+    EXPECT_EQ_U64(test_mock_now + REPAIR_POLL_NS, cursor->pace_at_ns);
+    test_mock_now += REPAIR_HOLD_MAX_NS;
+    EXPECT_TRUE(!large_repairs_first(&node, &pub, cursor)); // a quiet reader does not stop the send
+    EXPECT_TRUE(!rate->repair_deferred);
+    rate->repair_deferred = true;
+    rate->repair_hold_since_ns = test_mock_now;
+    struct tt_PeerAck* ack = find_peer_ack(&pub, PEER_ID, PEER_ENTITY);
+    rate_acknack(&node, PEER_IP, PEER_ID, ack, 10, 10, 0); // an ACKNACK ends the wait
+    EXPECT_TRUE(!large_repairs_first(&node, &pub, cursor));
+    destroy_adaptive();
+}
+
 static void test_no_train_off_an_adaptive_link_or_for_a_short_sample(void) {
     create_adaptive(tt_RATE_CONTROL_OFF);
     publish_and_send();
@@ -1002,6 +1026,7 @@ int main(void) {
     test_a_retrain_at_fragment_256_and_its_misses_apart();
     test_a_reader_that_answered_is_never_skipped();
     test_lost_trains_do_not_stop_trains();
+    test_deferred_repairs_go_before_new_data();
     if (test_failures != 0) {
         printf("test_train: %d check(s) failed\n", test_failures);
         return 1;
