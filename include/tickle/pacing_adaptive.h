@@ -251,7 +251,9 @@ struct ap_pacer {
     // counters
     uint64_t samples;
     uint64_t queue_trips;
-    uint64_t drain_floor_bps; // a drain's lowest BtlBw: AP_DRAIN_FLOOR_DIV under where it began (2.3.0)
+    uint64_t drain_floor_bps;
+    uint32_t held_back_units; // units resent and not yet credited as delivery (2.3.0, DESIGN.md 29.14): the reading is
+                              // low by them // a drain's lowest BtlBw: AP_DRAIN_FLOOR_DIV under where it began (2.3.0)
     uint64_t drop_trips;
     uint64_t stall_restarts;
     uint64_t jump_events; // reports that moved the watermark past what was sent
@@ -621,7 +623,7 @@ static inline uint64_t ap_drop_guard(struct ap_pacer* ctl, const struct ap_round
         ctl->stalls = 0;
         ctl->prev_round_bps = 0;
     }
-    if (!round->app_limited && bandwidth != 0 && round->sample_bps * 2U < bandwidth) {
+    if (!round->app_limited && bandwidth != 0 && round->sample_bps * 2U < bandwidth && ctl->held_back_units == 0) {
         ctl->low_rounds++;
         drop = drop || ctl->low_rounds >= 2U;
     } else {

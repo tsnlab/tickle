@@ -1203,34 +1203,55 @@ static uint32_t lib_take_span(void) { // the reader's ACKNACK: the train's span 
 
 // OC_FIX (DESIGN.md 29.14): the writer counts a unit it resent as held only once the watermark passes it - the reader
 // leaves a unit whose repair is on its way out of its report, which reader_report() otherwise reads as held.
+static double g_oc_excl;
+static uint64_t g_oc_at;
 static uint64_t g_resent_total; // OC_FIX=3: distinct units resent so far
 static bool g_oc3;
 static uint64_t g_oc_window_ns; // OC_FIX=2: a resent unit counts once its resend is this old (twice the round trip)
 static uint64_t oc_held(uint64_t held, uint64_t mark, int64_t first, int64_t last, uint64_t now) {
-    if (getenv("OC_FIX") == NULL || getenv("OC_FIX")[0] == 0x33 || held <= mark) {
+    const char* m = getenv("OC_FIX");
+    if (m == NULL || m[0] == 0x33) {
         return held;
     }
-    int64_t from = (int64_t)mark > first ? (int64_t)mark : first;
-    int64_t highest_named = -1;
-    for (int64_t u = from; u <= last; u++) {
-        if (named_ns_[u] == now) {
-            highest_named = u;
+    uint64_t resent = 0;
+    if (held > mark) {
+        int64_t from = (int64_t)mark > first ? (int64_t)mark : first;
+        int64_t highest_named = -1;
+        for (int64_t u = from; u <= last; u++) {
+            if (named_ns_[u] == now) {
+                highest_named = u;
+            }
+        }
+        for (int64_t u = from; u <= highest_named; u++) {
+            resent +=
+                repaired_[u] && named_ns_[u] != now && (m[0] != 0x32 || now - last_sent_[u] < g_oc_window_ns) ? 1U : 0U;
         }
     }
-    uint64_t resent = 0;
-    for (int64_t u = from; u <= highest_named; u++) {
-        resent +=
-            repaired_[u] && named_ns_[u] != now && (getenv("OC_FIX")[0] != 0x32 || now - last_sent_[u] < g_oc_window_ns)
-                ? 1U
-                : 0U;
+    if (m[0] == 0x34 ||
+        m[0] == 0x35) { // spread: the exclusion rises at once and falls no faster than the pacing rate releases units
+        uint64_t rate = cand_rate(now);
+        if (getenv("OC_REL") != NULL && ap_.train_est_bps > rate) {
+            rate = ap_.train_est_bps * (uint64_t)atoi(getenv("OC_REL")) / 100U; // release at the link estimate
+        }
+        double release = g_oc_at != 0 ? (double)rate * (double)(now - g_oc_at) / 1e9 / (UNIT_WIRE * 8.0) : 0.0;
+        g_oc_at = now;
+        double e = g_oc_excl - release;
+        g_oc_excl = (double)resent > e ? (double)resent : (e > 0 ? e : 0);
+        resent = (uint64_t)g_oc_excl;
     }
-    return held > mark + resent ? held - resent : mark;
+    if (m[0] == 0x35 || m[0] == 0x34) {
+        ap_.held_back_units =
+            m[0] == 0x35 ? (uint32_t)resent : 0U; // OC_FIX=5: 4, and no low-round drop trip while held back
+    }
+    return held > resent ? held - resent : 0;
 }
 
 static void run(void) {
     memset(&R, 0, sizeof R);
     ge_bad_ = false;
     g_resent_total = 0;
+    g_oc_excl = 0;
+    g_oc_at = 0;
     g_oc3 = getenv("OC_FIX") != NULL && getenv("OC_FIX")[0] == 0x33;
     memset(&lt_, 0, sizeof lt_);
     memset(repaired_, 0, sizeof repaired_);
