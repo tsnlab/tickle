@@ -2745,6 +2745,52 @@ static void test_the_resend_order_rules(void) {
     large_repairs_forget(&sender, &pub);
     EXPECT_EQ_U32(0, sender.large.repairs_live);
 }
+
+static void test_adaptive_repair_times_on_the_path(void) {
+    // ADAPTIVE only (DESIGN.md 29.15): the rig's S1 / S2 1 MiB AUTO first samples (aa394c1e) went out at 2-2.5 x the
+    // link into a 40-packet queue; once the originals had all gone the writer held its repeat resends for 1.8-2.4 s
+    // while the reader asked 10-20 times a second - the repair timeout, timed through that queue, and doubled per
+    // resend. Here a repair srtt timed through a 400 ms queue on a 12 ms path: off ADAPTIVE the timeout stays twice
+    // that; on, it is at most twice RTprop plus the queue target, and with no original left and the pacer empty it does
+    // not double.
+    struct tt_Peer reader;
+    struct tt_LargeRecord* record = order_fixture(&reader);
+    if (record == NULL) {
+        return;
+    }
+    const uint32_t S = record->seq_no;
+    struct large_order order;
+    large_note_resent(&sender, &pub, record, S + 10, &reader);
+    test_mock_now += 400 * tt_MILLISECOND;
+    order_read(&reader, S, S + 11, (uint32_t[]) {S + 11}, 1, &order); // the watermark passes it: timed, 400 ms
+    const struct tt_PeerAck* ack = find_peer_ack(&pub, RECEIVER_ID, sub.endpoint.entity_id);
+    EXPECT_TRUE(ack != NULL && ack->repair_srtt_ns >= 300U * tt_MILLISECOND);
+    large_note_resent(&sender, &pub, record, S + 70, &reader);
+    large_note_resent(&sender, &pub, record, S + 70, &reader); // twice: RACK does not apply, the timeout does
+    order_read(&reader, S + 11, S + 11, (uint32_t[]) {S + 70}, 1, &order);
+    uint32_t plain = order.timeout;
+    EXPECT_TRUE(plain >= (uint32_t)((600U * tt_MILLISECOND) >> LARGE_REPAIR_SHIFT));
+    EXPECT_TRUE(!order.idle_tail);
+
+    struct tt_RateControl saved = sender.rate[0];
+    sender.rate[0].adaptive = true;
+    ap_init(&sender.rate[0].ap, 100000ULL, 1000000000ULL, 0, 12U * tt_MILLISECOND, 1538U);
+    ap_filter_put(&sender.rate[0].ap.rtt, 12U * tt_MILLISECOND, test_mock_now);
+    uint64_t path = (12U * tt_MILLISECOND) + ap_queue_target_ns(&sender.rate[0].ap);
+    order_read(&reader, S + 11, S + 11, (uint32_t[]) {S + 70}, 1, &order);
+    EXPECT_TRUE(order.timeout < plain && order.timeout <= (uint32_t)((2U * path) >> LARGE_REPAIR_SHIFT) + 1U);
+    EXPECT_TRUE(order.idle_tail); // the sample's send is done and the pacer empty
+    EXPECT_TRUE(!large_resend_due(&sender, &pub, S + 70, &reader, &order));
+    test_mock_now += ((uint64_t)order.timeout + 1U) << LARGE_REPAIR_SHIFT; // one timeout, not doubled
+    order_read(&reader, S + 11, S + 11, (uint32_t[]) {S + 70}, 1, &order);
+    EXPECT_TRUE(large_resend_due(&sender, &pub, S + 70, &reader, &order));
+    sender.rate[0] = saved;
+
+    // off ADAPTIVE again: the timeout is the measured one
+    order_read(&reader, S + 11, S + 11, (uint32_t[]) {S + 70}, 1, &order);
+    EXPECT_EQ_U32(plain, order.timeout);
+    EXPECT_TRUE(!order.idle_tail);
+}
 #endif
 
 #ifdef tt_LARGE_REPAIR_SLOTS
@@ -3804,6 +3850,7 @@ int main(void) {
     test_a_repair_on_its_way_is_not_resent();
 #ifdef tt_LARGE_REPAIR_SLOTS
     test_the_resend_order_rules();
+    test_adaptive_repair_times_on_the_path();
     test_a_tail_waits_rack_rtt_and_its_reordering_window();
     test_the_repair_timeout_waits_while_the_reader_progresses();
     test_the_repair_timeout_backs_off_while_the_reader_shows_nothing();

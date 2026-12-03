@@ -1386,3 +1386,14 @@ counted). `test_adaptive_pacing` passes unchanged; against aa394c1e: S1-like 1 %
 7,408, the rise after the step 1,022 -> 2,398 ms (two readers) and 606 ms (three, unchanged). algosim (10 seeds, every
 cell at 128 KiB and 1 MiB): p50, p99 and max identical to aa394c1e in every cell, no undelivered sample - the model gives
 START no round trip, so neither part acts there.
+
+**B' (tickle.c, ADAPTIVE links only).** On a link with rate_control ADAPTIVE, large_order_begin() takes the repair
+timeout as at most 2 x (RTprop + the estimator's queue target) and RACK's window as at most RTprop + target + RTprop / 4,
+in place of the repair srtt timed through the writer's own queue; and with no original left to send (the publisher's
+large cursor idle) and the link's pacer empty, large_resend_due() does not double the timeout per resend. Only a measured
+timeout or window is shortened; on any other link nothing changes; no wire change. test_large_sample
+test_adaptive_repair_times_on_the_path: a repair srtt timed through a 400 ms queue on a 12 ms path gives a timeout of
+twice that off ADAPTIVE, and on it one of at most 2 x (12 ms + target), released after one timeout, not two (a mutant
+with the gate off fails it). algosim does not model the writer's repair path. Expected on the rig: the 1.8-2.4 s stalls
+of 2. shortened to about a timeout each (~0.1-0.2 s); S2's 9.3 s to about 5 s with A's shorter START, S1's 6.8 s to
+about 4.4 s (A does not reach S1's CRUISE rise). Whether either reaches CycloneDDS's maxima is the rig's to say.

@@ -12338,6 +12338,7 @@ struct large_order {
     uint32_t rack;         // RACK.rtt + reo_wnd to this reader, the same units; 0: not measured yet
     bool progressed;       // progress_at is set
     uint32_t progress_at;  // when an ACKNACK of this reader's last showed a later send received (the same units)
+    bool idle_tail;        // ADAPTIVE link, no original left to send and its pacer empty: the timeout does not back off
 };
 
 // The bit positions (from the ACKNACK's seq_no) of its lowest and highest request; false when it names nothing.
@@ -12472,6 +12473,35 @@ static void large_order_free_unseen(struct tt_Context* node, const struct tt_Pub
     ack->repair_seen_valid = true;
 }
 
+// ADAPTIVE only (2.3.0, DESIGN.md 29.15): the repair timeout and RACK's window are timed on the path, not on the queue
+// the writer built. The repair srtt they read is timed through whatever queue stood when the repairs went - on the
+// rig's S1 and S2 1 MiB AUTO, START's own at 2-2.5 x the link - and once the sample's originals had all gone, nothing
+// later showed a held resend lost: the writer sent nothing for 1.8-2.4 s while its reader asked 10-20 times a second.
+// Here they are at most RTprop plus the estimator's queue target (twice that for the timeout), and with no original
+// left to send and the link's pacer empty the timeout does not double. Any other link: nothing changes.
+static void large_order_adaptive_times(struct tt_Context* node, const struct tt_Publisher* pub,
+                                       const struct tt_Peer* target, struct large_order* order) {
+    if (!pace_dest_is_udp(node, target)) {
+        return;
+    }
+    uint8_t link = pace_link(node, target->ip);
+    const struct tt_RateControl* rate = &node->rate[link];
+    uint64_t rtprop = rate->adaptive ? ap_rtprop_ns(&rate->ap) : 0;
+    if (rtprop == 0) {
+        return;
+    }
+    uint64_t path = rtprop + ap_queue_target_ns(&rate->ap);
+    uint32_t timeout = (uint32_t)((2U * path) >> LARGE_REPAIR_SHIFT) + 1U;
+    uint32_t rack = (uint32_t)((path + (rtprop / 4U)) >> LARGE_REPAIR_SHIFT) + 1U;
+    if (order->timeout > timeout) {
+        order->timeout = timeout; // a measured timeout only: an unmeasured one stays the unit's hold
+    }
+    if (order->rack > rack) {
+        order->rack = rack;
+    }
+    order->idle_tail = !pub->large_cursor.active && pace_backlog(&node->pacers[link], tt_get_ns()) == 0;
+}
+
 // Reads one ACKNACK from `target`'s Subscriber `reader_entity_id` to `pub` for the resend order, before its requests
 // are answered. Received, for certain: every unit below its seq_no, the watermark - those it passed since the reader's
 // last ACKNACK (from `prev_ack`), and the first send of the sample just below it. A unit the request leaves out between
@@ -12533,6 +12563,7 @@ static void large_order_begin(struct tt_Context* node, struct tt_Publisher* pub,
     if (ack != NULL) {
         large_order_progress(ack, now, order);
         large_order_times(ack, order);
+        large_order_adaptive_times(node, pub, target, order);
     }
 }
 
@@ -12579,7 +12610,7 @@ static bool large_resend_due(struct tt_Context* node, const struct tt_Publisher*
     uint32_t wait = order->timeout != 0 ? order->timeout : slot->hold;
     if (order->progressed && (int32_t)(order->progress_at - since) > 0) {
         since = order->progress_at;
-    } else if (slot->stalls != 0) {
+    } else if (slot->stalls != 0 && !order->idle_tail) {
         wait = wait <= (UINT32_MAX >> slot->stalls) ? wait << slot->stalls : UINT32_MAX;
     }
     if (now - since >= wait) {
