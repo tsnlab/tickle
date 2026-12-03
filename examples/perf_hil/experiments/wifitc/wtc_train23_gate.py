@@ -49,10 +49,13 @@ for (w, sz), arms in sorted(cells.items()):
             lines.append(f"{w} {sz} {a} retransmissions per run (median of {len(runs)} runs) {rx:,.0f} (limit {RETX[1]:,.0f})")
         if (w, sz) == ("S1", "rl1m") and p50 > 2304: fails.append(f"S1/rl1m/{a}: p50 {p50:,.0f} > 2,304")
         lines.append(f"{w:4s} {sz:6s} {a:5s} p50 {p50:8,.0f} ms; 519fd93f {('%.0f' % ref) if ref else '-':>6s}; undelivered {und}/{pub}, pre-match excluded {pm} {'ok' if ok else 'WORSE'}")
-tap = {}
+tap = {}  # per cell and arm: the median of the runs' forward bytes per delivered byte (2026-12-04; was the last run's value); pcap of any run
 for r in tj:
     if r["fwd"] and r["delivered"]:
-        tap[(r["w"], r["size"], r["arm"])] = (r["fwd"]["bytes"] / (r["delivered"] * (1048576 if r["size"] == "rl1m" else 131072)), r["pcap"])
+        k = (r["w"], r["size"], r["arm"]); v = r["fwd"]["bytes"] / (r["delivered"] * (1048576 if r["size"] == "rl1m" else 131072))
+        tap.setdefault(k, ([], None)); tap[k][0].append(v)
+        if r["pcap"] and (tap[k][1] is None or r["pcap"]["train_hb"] > tap[k][1]["train_hb"]): tap[k] = (tap[k][0], r["pcap"])
+tap = {k: (st.median(v[0]), v[1]) for k, v in tap.items()}
 for (w, sz, arm), (bpb, pc) in sorted(tap.items()):
     if not arm.startswith("tickle"): continue
     dds = [tap.get((w, sz, d), (None,))[0] for d in ("cyclonedds", "fastdds")]
