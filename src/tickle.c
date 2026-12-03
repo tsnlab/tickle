@@ -13247,10 +13247,18 @@ static uint32_t large_end_of(const struct tt_LargeRecord* record, uint32_t last)
 #define TRAIN_POLL_NS (2ULL * tt_MILLISECOND)
 
 // Whether the rest of the sample still waits for the link's first train to be answered (cursor->train_wait_ns); if so
-// the cursor's pace_at_ns says when to look again.
+// the cursor's pace_at_ns says when to look again. A reader asking again for a datagram of the train (train_hit)
+// shortens the wait to two round trips from then (2.3.0, DESIGN.md 29.16): the train did not arrive whole, and its
+// answer comes within them (one middle datagram lost) or not at all. On the rig's M1 128 KiB (30 Mbit/s, 5 ms each way)
+// the train's datagram was asked for and resent 16 ms in, and the rest of the sample waited the whole 200 ms: 242 and
+// 294 ms against ~100.
 static bool train_waiting(struct tt_Context* node, struct tt_LargeCursor* cursor) {
     const struct tt_RateControl* rate = &node->rate[pace_link(node, cursor->dests[cursor->next_dest].ip)];
     uint64_t now = tt_get_ns();
+    if (rate->train_hit && rate->ap.train_est_bps == 0) {
+        uint64_t answer_by = now + (2U * ap_rtprop_ns(&rate->ap));
+        cursor->train_wait_ns = answer_by < cursor->train_wait_ns ? answer_by : cursor->train_wait_ns;
+    }
     if (rate->ap.train_est_bps != 0 || now >= cursor->train_wait_ns) {
         cursor->train_wait_ns = 0; // answered, or no answer in time: on at the rate the estimator has
         return false;
