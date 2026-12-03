@@ -30,7 +30,9 @@ for w in $WL; do
     [ -n "${EXTRA_FW:-}" ] && FW="$FW $EXTRA_FW" # e.g. EXTRA_FW="cyclonedds fastdds": re-measure the DDS baselines in the same session
     echo "$w arm profile $ARM dur ${DUR_LARGE}s arms: $FW"
     for sz in 1048576:rl1m 131072:rl128k; do
-        FWS="$FW" ARMS=$ARM OUT=$B/$w/${sz##*:} LARGE_SZ=${sz%%:*} "$S/wtc_run.sh"
+        # S1 / S2: always capture pcaps, so start-up tails can be diagnosed (coordinator 2026-12-03)
+        case $w in S1 | S2) pc=1 ;; *) pc=${PCAP:-0} ;; esac
+        PCAP=$pc FWS="$FW" ARMS=$ARM OUT=$B/$w/${sz##*:} LARGE_SZ=${sz%%:*} "$S/wtc_run.sh"
     done
     echo "WORKLOAD_DONE $w $(date +%H:%M)"
 done
