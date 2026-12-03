@@ -1026,7 +1026,7 @@ static void test_repairs_on_their_way_are_not_delivery(void) {
     uint64_t bitmap[3] = {0}; // positions 0..191 told, none named: the burst left out, the rest received
     bitmap[2] = 1ULL << 63;   // the last word's top bit named, so the whole window is told
     uint32_t old = rate_units_held(first + 20U, bitmap, 3);
-    uint32_t shown = rate_units_held_shown(&node, &pub, PEER_ID, first + 20U, bitmap, 3);
+    uint32_t shown = rate_units_held_shown(&node, &pub, PEER_ID, first + 20U, bitmap, 3, NULL, PEER_IP);
     EXPECT_EQ_U32(100, old - shown);
     rate_acknack(&node, PEER_IP, PEER_ID, ack, shown, first + 20U, 0);
     EXPECT_EQ_U64(base + (shown - (first + 20U)), node.rate[0].held_units); // the 90-odd received, not the 100

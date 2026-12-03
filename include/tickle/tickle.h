@@ -3254,6 +3254,10 @@ struct tt_PeerAck {
     // This reader has answered a train (a re-train) with a span: it has the packet train (the re-train convention),
     // and an unanswered one is a train that did not arrive whole, not an older reader - it stops nothing.
     bool train_capable;
+    // Research only (DESIGN.md 29.14, branch ab/algo-2.3-oc, not a candidate): the resent units held back from this
+    // reader's delivery reading, smoothed, and when that was last updated.
+    uint32_t oc_excl;
+    uint64_t oc_at_ns;
     bool retrain_capable;
 #endif
 };

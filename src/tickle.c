@@ -3995,29 +3995,43 @@ static bool large_repair_is(const struct tt_LargeRepair* slot, const struct tt_P
 // not: arrived above another hole it is counted a little late, never early. The repair slots are the resend order's
 // (tt_LargeRepair): one a unit, freed when the watermark passes it.
 static uint32_t rate_units_held_shown(struct tt_Context* node, const struct tt_Publisher* pub, uint8_t source,
-                                      uint32_t seq_no, const uint64_t* bitmap, uint16_t words) {
+                                      uint32_t seq_no, const uint64_t* bitmap, uint16_t words, struct tt_PeerAck* ack,
+                                      uint32_t ip) {
     uint32_t held = rate_units_held(seq_no, bitmap, words);
-    if (node->large.repairs_live == 0 || seq_delta(held, seq_no) <= 0) {
-        return held;
-    }
-    uint32_t missing = 0;
-    for (uint16_t word = 0; word < words; word++) {
-        missing += (uint32_t)__builtin_popcountll(bitmap[word]);
-    }
-    uint32_t window = held - seq_no + missing; // the positions the count covered
     uint32_t resent = 0;
-    for (uint32_t bit = 0; bit < window && bit < tt_LARGE_REPAIR_SLOTS; bit++) {
-        bool named = bit < (uint32_t)words * tt_RELIABLE_BITMAP_WORD_BITS &&
-                     (bitmap[bit / tt_RELIABLE_BITMAP_WORD_BITS] >> (bit % tt_RELIABLE_BITMAP_WORD_BITS) & 1ULL) != 0;
-        if (named) {
-            continue;
+    if (node->large.repairs_live != 0 && seq_delta(held, seq_no) > 0) {
+        uint32_t missing = 0;
+        for (uint16_t word = 0; word < words; word++) {
+            missing += (uint32_t)__builtin_popcountll(bitmap[word]);
         }
-        uint32_t unit = seq_no + bit;
-        if (large_repair_is(large_repair_slot(node, unit), pub, unit, source)) {
-            resent++;
+        uint32_t window = held - seq_no + missing; // the positions the count covered
+        for (uint32_t bit = 0; bit < window && bit < tt_LARGE_REPAIR_SLOTS; bit++) {
+            bool named =
+                bit < (uint32_t)words * tt_RELIABLE_BITMAP_WORD_BITS &&
+                (bitmap[bit / tt_RELIABLE_BITMAP_WORD_BITS] >> (bit % tt_RELIABLE_BITMAP_WORD_BITS) & 1ULL) != 0;
+            uint32_t unit = seq_no + bit;
+            if (!named && large_repair_is(large_repair_slot(node, unit), pub, unit, source)) {
+                resent++;
+            }
         }
     }
-    return held - resent;
+    // Spread (research only): the held-back count rises at once and falls no faster than the link's rate - the pacing
+    // rate or the train's estimate, the larger - releases units, so units credited when the watermark passes them do
+    // not arrive in one ACKNACK either.
+    if (ack != NULL) {
+        const struct tt_RateControl* rate = &node->rate[pace_link(node, ip)];
+        uint64_t now = tt_get_ns();
+        uint64_t bps = rate->applied_bps > rate->ap.train_est_bps ? rate->applied_bps : rate->ap.train_est_bps;
+        uint64_t release = ack->oc_at_ns != 0 && rate->unit_wire != 0
+                               ? (bps / LINK_BITS_PER_BYTE) * ((now - ack->oc_at_ns) / tt_MICROSECOND) /
+                                     (tt_SECOND / tt_MICROSECOND) / rate->unit_wire
+                               : 0U;
+        ack->oc_at_ns = now;
+        uint32_t decayed = ack->oc_excl > release ? (uint32_t)(ack->oc_excl - release) : 0U;
+        ack->oc_excl = resent > decayed ? resent : decayed;
+        resent = ack->oc_excl;
+    }
+    return seq_delta(held, seq_no) > (int32_t)resent ? held - resent : seq_no;
 }
 #endif
 
@@ -6705,6 +6719,8 @@ static struct tt_PeerAck* claim_peer_ack(struct tt_Publisher* pub, uint8_t node_
             pub->peer_acks[i].train_retrain = false;
             pub->peer_acks[i].train_capable = false;
             pub->peer_acks[i].retrain_capable = false;
+            pub->peer_acks[i].oc_excl = 0;
+            pub->peer_acks[i].oc_at_ns = 0;
             pub->peer_acks[i].train_k = 0;              // nor its first ACKNACK a train's answer
             pub->peer_acks[i].rate_units_valid = false; // its first ACKNACK is the rate estimate's baseline
 #endif
@@ -23981,9 +23997,10 @@ static bool process_acknack(struct tt_Context* node, struct tt_Header* header, u
     if (__builtin_expect(node->pacing, 0)) {
         struct tt_PeerAck* rate_ack = find_peer_ack(pub, header->source, sender_entity_id);
         if (rate_ack != NULL) {
-            rate_acknack(node, sender_ip, header->source, rate_ack,
-                         rate_units_held_shown(node, pub, header->source, seq_no, bitmap, bitmap_words), seq_no,
-                         rd16(header, acknack_header->reserved));
+            rate_acknack(
+                node, sender_ip, header->source, rate_ack,
+                rate_units_held_shown(node, pub, header->source, seq_no, bitmap, bitmap_words, rate_ack, sender_ip),
+                seq_no, rd16(header, acknack_header->reserved));
         }
     }
 #endif

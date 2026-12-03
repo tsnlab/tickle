@@ -1239,10 +1239,6 @@ static uint64_t oc_held(uint64_t held, uint64_t mark, int64_t first, int64_t las
         g_oc_excl = (double)resent > e ? (double)resent : (e > 0 ? e : 0);
         resent = (uint64_t)g_oc_excl;
     }
-    if (m[0] == 0x35 || m[0] == 0x34) {
-        ap_.held_back_units =
-            m[0] == 0x35 ? (uint32_t)resent : 0U; // OC_FIX=5: 4, and no low-round drop trip while held back
-    }
     return held > resent ? held - resent : 0;
 }
 

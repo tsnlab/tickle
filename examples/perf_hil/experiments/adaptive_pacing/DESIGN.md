@@ -1364,3 +1364,25 @@ M2 1 MiB p99 913 -> 1,231, max 1,333 -> 1,690; RS 1 MiB p99 2,544 -> 2,811; P5b 
 P7 128 KiB max 355 -> 297; N1, N2 1 MiB max -27 / -43; the rest unchanged. No undelivered sample. The in-tree
 `test_adaptive_pacing` is unchanged (its links have no trains). So the model moves the N4 tail the right way and costs
 M2's; the rig's A/B decides.
+
+### 29.14 The held count's overcount: research only, NOT a candidate (branch `ab/algo-2.3-oc`)
+
+**This branch is not a 2.3.0 candidate.** It exists for one rig A/B on P5a, P5b, S2, N4 and P6 at 1 MiB, because the
+model cannot see P5a 1 MiB's step-straddling samples (29.8). `ab/algo-2.3` does not move to it. P5a 1 MiB against
+CycloneDDS (883 vs 842 ms) is recorded as not winnable with this design.
+
+The mechanism (29.8): `rate_units_held()` counts the units a reader leaves out of its bitmap while their repair is on
+its way as held, so after a loss burst one ACKNACK moves the count by the burst and the delivery reading jumps past the
+link (P5b 1 MiB: 23-31 Mbit/s on 10, a 6.4 s sample). What this branch does (`rate_units_held_shown()`, writer side, no
+wire change): units this writer resent to the reader and that the watermark has not passed are held back from the
+reading, and the held-back count falls no faster than the link's rate releases units (`tt_PeerAck.oc_excl`).
+
+Four variants were modelled (algosim `OC_FIX` 1-4, 10 seeds, 30 cells). Excluding the resent units until the watermark
+passes them (1) moved the spike to the moment a hole fills: S2 1 MiB max 7.7 -> 36.8 s. A 2 RTT window (2): S2 maxima
+6-14 s. Never counting a resent unit (3): no spikes, but under-reads every lossy link (P5a 1 MiB p50 +35 ms, S1 1 MiB
+p99 2,390 -> 3,186). Spreading the release (4, this branch, at the larger of the pacing rate and the train's estimate):
+better on S2 overall in a sample seed (time over 1.3 x the link 24 -> 15 %, repairs 27 -> 16 %) but 2-4 of 10 seeds
+still have a 10-25 s sample (S2 1 MiB p99 3,408 -> 10,265, max 7,712 -> 12,848 ms); N4 1 MiB p50 +32 ms against
+aa394c1e (+9 against c64ae3be; time under 0.7 x the link 25 -> 44 % in a sample seed); P6 1 MiB max 2,504 -> 3,690;
+M2 1 MiB max 1,690 -> 1,080, RS 3,498 -> 2,997; P5a / P5b 1 MiB at the rig's sample offset max 1,286 -> 1,030 /
+1,033 -> 992. Exempting held-back rounds from the drop guard's low-round rule changed nothing.
