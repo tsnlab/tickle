@@ -280,6 +280,77 @@ static void test_starts_overshoot_cut_stops_at_a_quarter_of_the_start_rate(void)
     EXPECT_TRUE(ap_drop_guard(&ap, &round, lowered) < lowered);
 }
 
+// A START pacer on a 12 ms path (the rig's S1 1 MiB AUTO, DESIGN.md 29.12) that has read 4.05 Mbit/s, rate 8 Mbit/s.
+static void s1_start(struct ap_pacer* ap, uint64_t now) {
+    ap_init(ap, 100000ULL, 1000000000ULL, 0, 12U * MS_NS, 1538U);
+    ap_filter_put(&ap->rtt, 12U * MS_NS, now);
+    ap_filter_reset(&ap->bw, 4048000ULL, ap->rounds);
+    ap->prev_round_bps = 4048000ULL;
+    ap->rate_bps = 8000000ULL;
+    ap_round_begin(ap, now);
+}
+
+// A round of `ms` that delivered `bytes` and sent `sent`, `repair` of it repairs.
+static void s1_round(struct ap_pacer* ap, uint64_t now, uint64_t ms, uint64_t bytes, uint64_t sent, uint64_t repair) {
+    ap->round_sent = sent;
+    ap->round_repair = repair;
+    ap->delivered = ap->round_delivered + bytes;
+    ap_end_round(ap, now + (ms * MS_NS));
+}
+
+static void test_start_takes_no_reading_while_its_queue_builds(void) {
+    // S1 replay: 26 kB in 27 ms (7.7 Mbit/s on a 4 Mbit/s link) at a 93 ms round trip on a 12 ms path - the queue START
+    // built. The reading is not taken and the rate does not rise.
+    struct ap_pacer ap;
+    uint64_t now = 10U * tt_SECOND;
+    s1_start(&ap, now);
+    ap.recent_rtt[0] = 93U * MS_NS;
+    ap.recent_n = 1U;
+    s1_round(&ap, now, 27U, 26146U, 30892U, 0U);
+    EXPECT_EQ_U64(4048000ULL, ap_btlbw_bps(&ap));
+    EXPECT_EQ_U64(8000000ULL, ap.rate_bps);
+    EXPECT_TRUE(ap.state == AP_START);
+}
+
+static void test_start_does_not_rise_on_a_jump_while_repairs_are_about(void) {
+    // No round trip says queue, but the round went on repairs and read 1.9 x the last: no rise.
+    struct ap_pacer ap;
+    uint64_t now = 10U * tt_SECOND;
+    s1_start(&ap, now);
+    s1_round(&ap, now, 27U, 26146U, 30892U, 6000U);
+    EXPECT_EQ_U64(4048000ULL, ap_btlbw_bps(&ap));
+    EXPECT_EQ_U64(8000000ULL, ap.rate_bps);
+    // the same reading with no repair about is a growth START acts on
+    s1_start(&ap, now);
+    ap.last_repair_ns = 0;
+    s1_round(&ap, now, 27U, 26146U, 30892U, 0U);
+    EXPECT_TRUE(ap_btlbw_bps(&ap) > 7000000ULL);
+}
+
+static void test_one_drain_cuts_btlbw_no_lower_than_half(void) {
+    // S1 replay, the drain: round trips of 175 ms on a 12 ms path - the queue START built, then the recovery of what it
+    // lost - tripped the queue guard again and again, each trip cutting BtlBw to the round's delivery (0.6-0.8 Mbit/s
+    // of 4, for 10 s). Trips within one drain now cut it no lower than half where the drain began.
+    struct ap_pacer ap;
+    uint64_t now = 20U * tt_SECOND;
+    s1_start(&ap, now);
+    ap.state = AP_CRUISE;
+    ap.recent_rtt[0] = 175U * MS_NS;
+    ap.recent_rtt[1] = 175U * MS_NS;
+    ap.recent_n = 2U;
+    for (uint32_t trip = 0; trip < 6U; trip++) {
+        ap_round_begin(&ap, now);
+        ap.delivered = ap.round_delivered + 2000U; // 2 kB in 50 ms: 0.32 Mbit/s
+        now += 50U * MS_NS;
+        for (uint32_t over = 0; over < AP_QUEUE_TRIPS; over++) {
+            ap_queue_guard(&ap, now);
+        }
+        EXPECT_TRUE(ap.draining);
+    }
+    EXPECT_EQ_U64(6U, ap.queue_trips);
+    EXPECT_TRUE(ap_btlbw_bps(&ap) >= 4048000ULL / AP_DRAIN_FLOOR_DIV);
+}
+
 static void test_a_trains_own_units_are_not_the_queue_guards(void) {
     for (int marked = 1; marked >= 0; marked--) {
         struct ap_pacer ap;
@@ -1015,6 +1086,9 @@ int main(void) {
     test_a_train_stays_fresh_over_one_missed_one();
     test_a_round_reads_no_more_than_a_fresh_train();
     test_a_trains_own_units_are_not_the_queue_guards();
+    test_start_takes_no_reading_while_its_queue_builds();
+    test_start_does_not_rise_on_a_jump_while_repairs_are_about();
+    test_one_drain_cuts_btlbw_no_lower_than_half();
     test_the_idle_before_the_first_publish_sets_no_btlbw();
     test_starts_overshoot_cut_stops_at_a_quarter_of_the_start_rate();
     test_guard_trips_while_the_train_settles_do_not_count();

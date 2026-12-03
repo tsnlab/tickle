@@ -1160,7 +1160,7 @@ the regressions above. Wire bytes per delivered byte rise most on S2 1 MiB (1.09
 
 ### 29.2 Tests
 
-`tests/test_train.c` (40 tests): the share, the loss estimate and the AIMD (pure functions); a burst of 48 after a
+`tests/test_train.c` (43 tests): the share, the loss estimate and the AIMD (pure functions); a burst of 48 after a
 train of 16, back to back, the 49th datagram waiting for the train's debt only; a re-train at fragment 256 whose
 HEARTBEAT names fragment 256 + K - 1, both answers applied; a reader that answers heads only - re-train misses
 counted apart, two stop re-trains for 16 samples, the head's trains and `train_skip` untouched; a reader that stamps a
@@ -1306,3 +1306,39 @@ algosim (10 seeds, `lib100+bsr`, BURST_CAP 64, TRAIN_RX one; S2 S1 N2 P3 N4 M2 P
 in any cell when the first train falls as it may; with the link's first train forced unanswered, S2 128 KiB p50 +11.5 ms
 (4 seeds faster, 6 slower) and S2 1 MiB undelivered 4 -> 3, the rest 0. The model starts its first sample at t = 0 and
 has no hybrid measurement, so it does not reproduce the collapse itself.
+
+### 29.12 START on S1 1 MiB AUTO: readings taken in its own queue, and a drain that ratcheted down (branch `ab/algo-2.3-start2`)
+
+The de3a0c55 smoke's S1 1 MiB AUTO run dropped samples 1 and 4 from the send ring. RATETRACE: START read 6.9-7.7 Mbit/s
+on the 4 Mbit/s link in 27-30 ms rounds while the newest round trip was 93 ms on a 12 ms path - its own queue, with units
+whose repairs were on their way counted held - took the rate to 10.1 Mbit/s and left START at 7.6; the 40-packet queue
+overflowed, and the queue guard then held the rate at 0.6-0.8 Mbit/s for about 10 s on round trips of about 175 ms. The
+same start shows in 2e200dcf's own smoke run of the cell (readings 4.0 -> 7.6, rate 10.1), which did not collapse.
+
+**Changes (ADAPTIVE only, no wire change):**
+1. START takes no reading, and does not move its rate, from a round whose newest round trip exceeds AP_START_RTT_X (2) x
+   RTprop (`ap_start_distrusts()`).
+2. Nor from a round that read more than AP_START_JUMP_PCT (125 %) of the one before while repairs are about (the round
+   went on repairs, or one went out within two round trips).
+3. Queue trips within one drain cut BtlBw no lower than its value when the drain began over AP_DRAIN_FLOOR_DIV (2)
+   (`ap_queue_guard()`, `drain_floor_bps`): each trip used to cut BtlBw to the round's delivery again, and the round
+   trips after a cut still carry the queue being drained and the recovery of what it lost. Tried first and dropped:
+   taking no queue-guard round trip within two round trips of a repair - it failed `test_adaptive_pacing`'s two-reader
+   cell (mean queue delay 107.6 ms, repair share 30 %).
+
+Tests replay the S1 start (a 26 kB / 27 ms reading at a 93 ms round trip: not taken, rate held; the same reading with
+repairs about: not taken; without either: taken), the drain (six trips at 175 ms round trips with 0.32 Mbit/s delivered:
+BtlBw stays at or above half of 4.05 Mbit/s; without the floor it fell further and tripped half as often), and keep the
+S2 idle start (29.11).
+
+`test_adaptive_pacing` (the in-tree link model), against de3a0c55 (2e200dcf is identical there): S1-like 1 % loss p50
+2,297 -> 2,325 ms (max 2,309 -> 2,432; part 1); tc S1 2,287 -> 2,290 (max 2,308 -> 2,411); tc S2 2,866 -> 2,841 (max 8,340
+-> 9,692; part 3); tc M2 394 -> 404 (max 634 -> 982; parts 1 and 2); tc M1 314 -> 316; M2-like 579 -> 563 (max 711 ->
+1,127); watermark jumps 2,614 -> 2,309 (repairs 1,608 -> 1,036; part 2); two readers 4,872 -> 4,803 and the rise after the
+step 3,912 -> 1,022 ms, three readers 7,489 -> 7,336. Every check passes.
+
+algosim (10 seeds; S1 S2 N2 N4 P3 P5a P5b M2 at 128 KiB and 1 MiB; against 2e200dcf and de3a0c55): the median per-run
+p50 change is 0 in every cell, with the first train answered as it falls and with it forced unanswered, except S2 128 KiB
+forced: +11.5 ms against 2e200dcf (4 seeds faster, 6 slower; 0 against de3a0c55). No undelivered sample. The model
+starts on a known link (its trains answer from the first sample) and does not reproduce the START overshoot or the
+drain, so the rig decides.
