@@ -3982,6 +3982,46 @@ static uint32_t rate_units_held(uint32_t seq_no, const uint64_t* bitmap, uint16_
 }
 
 #if tt_LARGE_SAMPLES
+static struct tt_LargeRepair* large_repair_slot(struct tt_Context* node, uint32_t seq_no);
+static bool large_repair_is(const struct tt_LargeRepair* slot, const struct tt_Publisher* pub, uint32_t seq_no,
+                            uint8_t context_id);
+
+// rate_units_held(), less the units above the watermark this writer has resent to `source` and that the watermark has
+// not passed yet (2.3.0, DESIGN.md 29.14). A reader leaves a unit whose repair is on its way out of its bitmap
+// (answer_ack_request()), and the count read it as held: after a loss burst one ACKNACK moved it by the whole burst,
+// the delivery reading read 23-31 Mbit/s on a 10 Mbit/s link, the max filter took the rate back past the link and the
+// queue overflowed again (P5b 1 MiB: a 6.4 s sample; P5a 1 MiB's samples across a 30 -> 10 step, DESIGN.md 29.8). A
+// resent unit counts once the watermark passes it - what is acknowledged contiguously - whether its repair arrived or
+// not: arrived above another hole it is counted a little late, never early. The repair slots are the resend order's
+// (tt_LargeRepair): one a unit, freed when the watermark passes it.
+static uint32_t rate_units_held_shown(struct tt_Context* node, const struct tt_Publisher* pub, uint8_t source,
+                                      uint32_t seq_no, const uint64_t* bitmap, uint16_t words) {
+    uint32_t held = rate_units_held(seq_no, bitmap, words);
+    if (node->large.repairs_live == 0 || seq_delta(held, seq_no) <= 0) {
+        return held;
+    }
+    uint32_t missing = 0;
+    for (uint16_t word = 0; word < words; word++) {
+        missing += (uint32_t)__builtin_popcountll(bitmap[word]);
+    }
+    uint32_t window = held - seq_no + missing; // the positions the count covered
+    uint32_t resent = 0;
+    for (uint32_t bit = 0; bit < window && bit < tt_LARGE_REPAIR_SLOTS; bit++) {
+        bool named = bit < (uint32_t)words * tt_RELIABLE_BITMAP_WORD_BITS &&
+                     (bitmap[bit / tt_RELIABLE_BITMAP_WORD_BITS] >> (bit % tt_RELIABLE_BITMAP_WORD_BITS) & 1ULL) != 0;
+        if (named) {
+            continue;
+        }
+        uint32_t unit = seq_no + bit;
+        if (large_repair_is(large_repair_slot(node, unit), pub, unit, source)) {
+            resent++;
+        }
+    }
+    return held - resent;
+}
+#endif
+
+#if tt_LARGE_SAMPLES
 // One ACKNACK of a reader on an adaptive link: its advance in units held becomes bytes of the link's pooled delivered
 // count, and the first answer after a solicitation is a round trip sample (the minimum filter keeps the least of them,
 // over every reader). An ACKNACK that arrives for another reason before the answer is read as the answer: a sample
@@ -23941,8 +23981,9 @@ static bool process_acknack(struct tt_Context* node, struct tt_Header* header, u
     if (__builtin_expect(node->pacing, 0)) {
         struct tt_PeerAck* rate_ack = find_peer_ack(pub, header->source, sender_entity_id);
         if (rate_ack != NULL) {
-            rate_acknack(node, sender_ip, header->source, rate_ack, rate_units_held(seq_no, bitmap, bitmap_words),
-                         seq_no, rd16(header, acknack_header->reserved));
+            rate_acknack(node, sender_ip, header->source, rate_ack,
+                         rate_units_held_shown(node, pub, header->source, seq_no, bitmap, bitmap_words), seq_no,
+                         rd16(header, acknack_header->reserved));
         }
     }
 #endif

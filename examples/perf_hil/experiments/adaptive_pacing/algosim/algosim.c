@@ -1201,9 +1201,37 @@ static uint32_t lib_take_span(void) { // the reader's ACKNACK: the train's span 
     return span;
 }
 
+// OC_FIX (DESIGN.md 29.14): the writer counts a unit it resent as held only once the watermark passes it - the reader
+// leaves a unit whose repair is on its way out of its report, which reader_report() otherwise reads as held.
+static uint64_t g_resent_total; // OC_FIX=3: distinct units resent so far
+static bool g_oc3;
+static uint64_t g_oc_window_ns; // OC_FIX=2: a resent unit counts once its resend is this old (twice the round trip)
+static uint64_t oc_held(uint64_t held, uint64_t mark, int64_t first, int64_t last, uint64_t now) {
+    if (getenv("OC_FIX") == NULL || getenv("OC_FIX")[0] == 0x33 || held <= mark) {
+        return held;
+    }
+    int64_t from = (int64_t)mark > first ? (int64_t)mark : first;
+    int64_t highest_named = -1;
+    for (int64_t u = from; u <= last; u++) {
+        if (named_ns_[u] == now) {
+            highest_named = u;
+        }
+    }
+    uint64_t resent = 0;
+    for (int64_t u = from; u <= highest_named; u++) {
+        resent +=
+            repaired_[u] && named_ns_[u] != now && (getenv("OC_FIX")[0] != 0x32 || now - last_sent_[u] < g_oc_window_ns)
+                ? 1U
+                : 0U;
+    }
+    return held > mark + resent ? held - resent : mark;
+}
+
 static void run(void) {
     memset(&R, 0, sizeof R);
     ge_bad_ = false;
+    g_resent_total = 0;
+    g_oc3 = getenv("OC_FIX") != NULL && getenv("OC_FIX")[0] == 0x33;
     memset(&lt_, 0, sizeof lt_);
     memset(repaired_, 0, sizeof repaired_);
     memset(got_, 0, sizeof got_);
@@ -1219,7 +1247,9 @@ static void run(void) {
     int64_t sample_first = 0, sample_next = 0, sample_end = -1;
     uint32_t sample_got = 0, sample_total = 0;
     bool sampling = false;
-    uint64_t sample_started = 0, next_sample_ns = 0, next_send_ns = 0, next_unsol_ns = 0, last_solicit_ns = 0;
+    uint64_t sample_started = 0, next_send_ns = 0, next_unsol_ns = 0, last_solicit_ns = 0;
+    uint64_t next_sample_ns =
+        getenv("OFFSET_MS") != NULL ? (uint64_t)atoi(getenv("OFFSET_MS")) * MS : 0; // the rig: 1.9 s
     uint64_t next_solicit_ns = 0;
     uint64_t line_free_ns = 0;
     bool solicit_open = false;
@@ -1369,6 +1399,7 @@ static void run(void) {
                 int64_t off = unit - sample_first;
                 if (repair && !repaired_[unit]) {
                     repaired_[unit] = 1;
+                    g_resent_total++;
                     if (off < (int64_t)lt_.burst) {
                         lt_.head_lost++;
                     } else {
@@ -1456,6 +1487,8 @@ static void run(void) {
             pending_[i] = pending_[--pend_n];
             uint64_t held_now = 0, mark_now = 0;
             reader_report(sample_first, sample_end, delivered_units, now, srtt + srtt / 2U, &held_now, &mark_now);
+            g_oc_window_ns = 2U * srtt;
+            held_now = oc_held(held_now, mark_now, sample_first, sample_end, now);
             uint32_t span8 = lib_take_span();
             R.fb_bytes += ACKNACK_WIRE;
             R.reports++;
@@ -1487,6 +1520,8 @@ static void run(void) {
                     uint64_t held_now = 0, mark_now = 0;
                     reader_report(sample_first, sample_end, delivered_units, now, srtt + srtt / 2U, &held_now,
                                   &mark_now);
+                    g_oc_window_ns = 2U * srtt;
+                    held_now = oc_held(held_now, mark_now, sample_first, sample_end, now);
                     uint32_t span8 = lib_take_span();
                     R.fb_bytes += ACKNACK_WIRE;
                     R.reports++;
@@ -1639,6 +1674,9 @@ static void run(void) {
                 }
             }
             struct cur_fb cf = {now, (uint64_t)f.pkt.unit, (uint64_t)f.pkt.last_unit, false, 0};
+            if (g_oc3 && cf.held > g_resent_total) {
+                cf.held -= g_resent_total; // OC_FIX=3: a unit resent is no delivery
+            }
             if (answers && rtt < SEC) {
                 cf.rtt_ok = (sparse_cnt++ % 12U) == 0;
                 cf.rtt_ns = rtt;
@@ -1839,5 +1877,11 @@ int main(int argc, char** argv) {
         printf("%s%.1f", i != 0 ? "," : "", lat[i]);
     }
     printf("\n");
+    if (getenv("DUMP_RATE") != NULL) {
+        for (uint32_t k = 0; k < 2048U && (uint64_t)k * 100U * MS < g_dur_ns; k++) {
+            fprintf(stderr, "%u ", R.rate_kbit[k] / 100U);
+        }
+        fprintf(stderr, "\n");
+    }
     return 0;
 }
