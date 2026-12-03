@@ -300,7 +300,7 @@ static void s1_round(struct ap_pacer* ap, uint64_t now, uint64_t ms, uint64_t by
 
 static void test_start_takes_no_reading_while_its_queue_builds(void) {
     // S1 replay: 26 kB in 27 ms (7.7 Mbit/s on a 4 Mbit/s link) at a 93 ms round trip on a 12 ms path - the queue START
-    // built. The reading is not taken and the rate does not rise.
+    // built. The reading is not taken and the rate does not rise; the round counts as a stall (DESIGN.md 29.15).
     struct ap_pacer ap;
     uint64_t now = 10U * tt_SECOND;
     s1_start(&ap, now);
@@ -309,7 +309,35 @@ static void test_start_takes_no_reading_while_its_queue_builds(void) {
     s1_round(&ap, now, 27U, 26146U, 30892U, 0U);
     EXPECT_EQ_U64(4048000ULL, ap_btlbw_bps(&ap));
     EXPECT_EQ_U64(8000000ULL, ap.rate_bps);
+    EXPECT_EQ_U32(1U, ap.stalls);
     EXPECT_TRUE(ap.state == AP_START);
+}
+
+static void test_a_distrusted_start_ends_at_an_estimate(void) {
+    // S2 1 MiB AUTO replay (aa394c1e, DESIGN.md 29.15): START with no estimate after the 2 s idle; every round reads
+    // 3.8-9.3 Mbit/s on a 4 Mbit/s link while the newest round trip is 88 ms on a 41 ms path - all distrusted, so
+    // START held 8 Mbit/s for 1.7 s and the first sample took 9.3 s. Now the first distrusted round gives an estimate
+    // (at most half the rate), and three end START there. What CRUISE reads after that is taken as before: the rule
+    // tried for it could not hold to a fresh round trip on the rig's S1 (DESIGN.md 29.15).
+    struct ap_pacer ap;
+    uint64_t now = 10U * tt_SECOND;
+    ap_init(&ap, 100000ULL, 1000000000ULL, 0, 41U * MS_NS, 1538U);
+    ap_filter_put(&ap.rtt, 41U * MS_NS, now);
+    ap.recent_rtt[0] = 88U * MS_NS;
+    ap.recent_n = 1U;
+    ap_round_begin(&ap, now);
+    static const uint64_t bytes[5] = {24600U, 40000U, 26000U, 47600U, 40000U}; // 3.8, 4.4, 4.1, 9.3, 7.6 Mbit/s
+    static const uint64_t ms[5] = {52U, 73U, 51U, 41U, 42U};
+    for (uint32_t round = 0; round < 5U; round++) {
+        s1_round(&ap, now, ms[round], bytes[round], 52000U, 0U);
+        now += ms[round] * MS_NS;
+        ap_round_begin(&ap, now);
+        if (round == 2U) {
+            EXPECT_TRUE(ap.state == AP_CRUISE);
+            EXPECT_TRUE(ap_btlbw_bps(&ap) <= 4000000ULL);
+            EXPECT_TRUE(ap.rate_bps <= 4000000ULL);
+        }
+    }
 }
 
 static void test_start_does_not_rise_on_a_jump_while_repairs_are_about(void) {
@@ -1088,6 +1116,7 @@ int main(void) {
     test_a_trains_own_units_are_not_the_queue_guards();
     test_start_takes_no_reading_while_its_queue_builds();
     test_start_does_not_rise_on_a_jump_while_repairs_are_about();
+    test_a_distrusted_start_ends_at_an_estimate();
     test_one_drain_cuts_btlbw_no_lower_than_half();
     test_the_idle_before_the_first_publish_sets_no_btlbw();
     test_starts_overshoot_cut_stops_at_a_quarter_of_the_start_rate();

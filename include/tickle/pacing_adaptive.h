@@ -689,11 +689,33 @@ static inline void ap_restart_search(struct ap_pacer* ctl, uint64_t now) {
     ap_round_begin(ctl, now);
 }
 
+// The newest round trip is over AP_START_RTT_X x RTprop: the reading was taken in a queue (ap_start_distrusts()).
+static inline bool ap_reads_own_queue(const struct ap_pacer* ctl) {
+    uint64_t rtprop = ap_rtprop_ns(ctl);
+    uint64_t newest = ctl->recent_n != 0 ? ctl->recent_rtt[(ctl->recent_n - 1U) % AP_RECENT_RTTS] : 0;
+    return newest != 0 && rtprop != 0 && newest > AP_START_RTT_X * rtprop;
+}
+
 // START: the rate doubles while the delivery rate still grows, and BtlBw is found when it stops growing.
 static inline void ap_start_round(struct ap_pacer* ctl, const struct ap_round* round, uint64_t bandwidth,
                                   bool distrusted) {
-    if (round->idle || distrusted) {
-        return; // (ap_start_distrusts(): a reading START does not act on - the rate stays where it is)
+    if (round->idle) {
+        return;
+    }
+    if (distrusted) {
+        if (!ap_reads_own_queue(ctl)) {
+            return; // a jump while repairs are about: a link that got faster may read so, and START goes on
+        }
+        // A reading START does not take for its own queue is no growth either (DESIGN.md 29.15): it counts as a stall,
+        // so a START whose every round reads its queue ends, at its estimate, instead of holding its rate.
+        ctl->stalls++;
+        if (ctl->stalls >= AP_START_STALL_ROUNDS && bandwidth != 0) {
+            ctl->state = AP_CRUISE;
+            ctl->rate_bps = ap_clamp_rate(ctl, bandwidth);
+            ctl->rounds_since_probe = 0;
+        }
+        return; // otherwise the rate stays where it is, as before (taken down to 1.25 x the estimate, algosim's S1 1
+                // MiB first sample took 2,672 ms against 2,390, one seed of ten)
     }
     if (round->app_limited) {
         // Nothing to send, or less than the rate allows: no evidence about the link. The rate is held - it used to
@@ -740,11 +762,10 @@ static inline bool ap_start_distrusts(const struct ap_pacer* ctl, const struct a
     if (ctl->state != AP_START || round->idle) {
         return false;
     }
-    uint64_t rtprop = ap_rtprop_ns(ctl);
-    uint64_t newest = ctl->recent_n != 0 ? ctl->recent_rtt[(ctl->recent_n - 1U) % AP_RECENT_RTTS] : 0;
-    if (newest != 0 && rtprop != 0 && newest > AP_START_RTT_X * rtprop) {
+    if (ap_reads_own_queue(ctl)) {
         return true;
     }
+    uint64_t rtprop = ap_rtprop_ns(ctl);
     bool repairs = ctl->round_repair != 0 ||
                    (ctl->last_repair_ns != 0 && now - ctl->last_repair_ns < 2U * ap_max_u64(rtprop, AP_MIN_ROUND_NS));
     return repairs && ctl->prev_round_bps != 0 &&
@@ -1183,6 +1204,14 @@ static inline void ap_end_round(struct ap_pacer* ctl, uint64_t now) {
     // publish, and BtlBw, at 0, took it.
     bool from_nothing = bandwidth == 0 && round.app_limited;
     bool distrusted = ap_start_distrusts(ctl, &round, now);
+    if (distrusted && !round.idle && !round.app_limited && bandwidth == 0 && ap_reads_own_queue(ctl)) {
+        // A distrusted reading still gives START an estimate when it has none, at most half its rate (DESIGN.md 29.15):
+        // without one START held 8 Mbit/s for 1.7 s on S2's 4 Mbit/s link while every round was distrusted - a stale
+        // 88 ms round trip on a 41 ms path - and the first sample took 9.3 s.
+        ctl->rounds++;
+        ap_filter_put(&ctl->bw, ap_min_u64(round.sample_bps, ctl->rate_bps / 2U), ctl->rounds);
+        bandwidth = ap_btlbw_bps(ctl);
+    }
     if (!round.idle && !from_nothing && !distrusted && (!round.app_limited || round.sample_bps > bandwidth || !quiet)) {
         // The quiet round between two samples (nothing to send, little read) does not age the filter: it did, and a
         // 128 KiB sample every 4 s on S1 left BtlBw 0 in 10 rounds (Pi quick test 6).
