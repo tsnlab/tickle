@@ -1342,3 +1342,47 @@ p50 change is 0 in every cell, with the first train answered as it falls and wit
 forced: +11.5 ms against 2e200dcf (4 seeds faster, 6 slower; 0 against de3a0c55). No undelivered sample. The model
 starts on a known link (its trains answer from the first sample) and does not reproduce the START overshoot or the
 drain, so the rig decides.
+
+### 29.15 The S1 / S2 1 MiB AUTO worst samples (start3 A/B, aa394c1e), and their fixes (branch `ab/algo-2.3-tail`)
+
+The worst samples against CycloneDDS's maxima (S2 4,611 ms, S1 2,732 ms) were each a run's first sample: S2 r3 9,253 ms,
+S1 r2 6,783 ms. From RATETRACE and the RESULT counters of those runs, and the pcaps of two earlier runs with the same
+tail (start2 smoke S2 r13, aa394c1e, 4.4 s; s1collapse S1 r3, 4.3 s):
+
+1. **The send.** The whole sample went out at 2-2.5 x the 4 Mbit/s link into a 40-packet queue, and about half of it
+   was lost there. S2: START had no estimate after the 2 s idle, and every round's reading (3.8-9.3 Mbit/s) was
+   distrusted - the newest round trip 88 ms on a 41 ms path (29.12) - so START held its 8 Mbit/s for 1.77 s, 722 of
+   ~750 units. S1: START ended at 6.4 Mbit/s, and CRUISE took readings of 10.1-10.7 Mbit/s - units whose repairs were on
+   their way counted held - at a 443 ms round trip on a 10 ms path.
+2. **The stall.** Once the originals had gone, the writer sent almost nothing for 1.8-2.4 s (S2 twice) while its reader
+   asked 10-20 times a second (pcap: no data in either direction's capture, ACKNACKs reaching the writer throughout).
+   Nothing sent after a held resend could show it lost, and large_resend_due() releases one otherwise only after RACK's
+   window or a repair timeout of 2 x the repair srtt - both timed through the queue of 1. - doubled at each resend with
+   no progress: resend_held 701-1,889 a run, released by a later send 121-3,313, by RACK 14-53, by the timeout 0-2.
+
+Not the cause: the reader's NACK cadence, a drain (none in either sample), the send ring (large_tail_abandoned 0).
+S2 fmtu's worst (4,395 ms) is already under CycloneDDS's.
+
+**A (pacing_adaptive.h).** A START round distrusted for its own queue (the newest round trip over AP_START_RTT_X x
+RTprop) counts as a stall, and with no estimate yet seeds one at most half the rate; AP_START_STALL_ROUNDS such rounds
+end START at the estimate. A round distrusted for a jump with repairs about does neither (a link that got faster reads
+so: counted as a stall it took `test_adaptive_pacing`'s three-reader rise from 0.6 to 14.9 s). The rate is otherwise
+left where it was: taken down to 1.25 x the estimate, algosim's S1 1 MiB first sample took 2,672 ms against 2,390 (one
+seed of ten).
+
+Tried and dropped:
+- START reading no more than its rate: algosim's S2 1 MiB, one seed of ten, 3,304 -> 7,899 ms.
+- CRUISE taking no rise above BtlBw while a fresh round trip (younger than max(2 x RTprop, 100 ms)) shows its own queue.
+  On the rig's S1 it could not have acted: no round trip is taken near repairs (ap_note_rtt()), and the 443 ms one
+  stood unchanged for 5.7 s, ~470 ms old at the rise. Every form that did act - a queue over the guard's target, over
+  RTprop and twice the target, a reading above the rate sent too - also refused a start-up's genuine rise in the model
+  (16.5 Mbit/s read at 11 sent on a 30 Mbit/s link, 76 ms on 20), and that run went on to the three-reader rise of 14.9 s;
+  the first form also failed the loopback and 2 ms-poll cells (a reader's answer spacing is no queue).
+
+Tests: test_train replays the S2 start (five rounds at 88 ms on 41: an estimate at most half the rate, START ended within
+three rounds at no more than 4 Mbit/s) and the S1 start (a reading in START's queue: not taken, the rate held, a stall
+counted). `test_adaptive_pacing` passes unchanged; against aa394c1e: S1-like 1 % loss 2,325 -> 2,302 ms (max 2,432 ->
+2,328), tc S1 max 2,411 -> 2,463, tc M2 404 -> 393 (max 982 -> 1,335), two readers 4,803 -> 4,786, three readers 7,336 ->
+7,408, the rise after the step 1,022 -> 2,398 ms (two readers) and 606 ms (three, unchanged). algosim (10 seeds, every
+cell at 128 KiB and 1 MiB): p50, p99 and max identical to aa394c1e in every cell, no undelivered sample - the model gives
+START no round trip, so neither part acts there.
