@@ -1,0 +1,8 @@
+TOTAL start3: 0 collapse(s) in 6 runs
+TOTAL aa394c1e: 0 collapse(s) in 6 runs
+TOTAL start3: 1 collapse(s) in 6 runs
+TOTAL aa394c1e: 0 collapse(s) in 6 runs
+candidate:
+TOTAL undelivered: 0
+aa394c1e:
+TOTAL undelivered: 0
