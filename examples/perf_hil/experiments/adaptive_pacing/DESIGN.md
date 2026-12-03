@@ -1342,3 +1342,26 @@ p50 change is 0 in every cell, with the first train answered as it falls and wit
 forced: +11.5 ms against 2e200dcf (4 seeds faster, 6 slower; 0 against de3a0c55). No undelivered sample. The model
 starts on a known link (its trains answer from the first sample) and does not reproduce the START overshoot or the
 drain, so the rig decides.
+
+### 29.16 The aa394c1e smoke's other tail flags: M1 128 KiB start-up and RS 1 MiB sample 11
+
+**M1 128 KiB (30 Mbit/s, 5 ms each way, 1 % loss): AUTO r2 sample 1 242 ms, fmtu r2 sample 0 294 ms, against ~100.** The
+link's first train (15-16 datagrams back to back, 0-6 ms) lost a datagram; the reader asked for it at 7-12 ms and it was
+resent at 16 ms (srv pcap); and the rest of the sample waited until 200 ms - TRAIN_WAIT_NS, the wait for the link's
+first train's answer (train_waiting()), which a train not arrived whole does not get. One train per run went unanswered
+(trains_sent 14-15, train_samples 13-14). Neither A nor B' reaches it. Fix (tickle.c, trains run on ADAPTIVE links
+only): a datagram of the train asked for again (train_hit) shortens the wait to two round trips from then - a train with
+one middle datagram lost is still answered (29.10, fix b), within them. On M1: the rest goes at ~16 + 22 ms instead of
+200, so these samples should come in near ~100 ms. test_train test_a_lost_first_train_ends_the_wait (a mutant without
+the rule fails it).
+
+**RS 1 MiB AUTO r1 sample 11: 11,133 ms (sample 12: 7,826).** The link had stepped from 30 to 4 Mbit/s just before the
+sample (the pcap shows 4 Mbit/s on the wire from its first datagram). The estimator still had 30 Mbit/s, and its rounds
+in the sample read 23-30 Mbit/s on the 4 Mbit/s wire - units counted held (the overcount, C, closed) - so the whole
+sample went in 0.58 s into a 100-packet queue, most of it lost. Then: +0.67-1.95 s the writer offered repairs at 10-15
+Mbit/s (1.6 MB), the rounds app-limited because the 2-burst repair cap deferred the rest (57,037 deferrals in the run),
+so BtlBw held at 30 and only the drop guard halved the rate, one long round at a time; +1.9-4.0 s a repair trickle of
+~0.5 Mbit/s while the reader asked on (29.15's stall - B' reaches it); and from +4.8 s BtlBw cut to 1.5 Mbit/s (a drop
+trip on a 258 kbit/s round), held there 3.6 s in 1.5 s rounds, which slowed sample 12 too. A does not reach it (no
+START). B' covers the middle stall only; the loss of the sample's first send needs the overcount fixed (C), and the
+over-cut is the drop guard's - not local; not built.

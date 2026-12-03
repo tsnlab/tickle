@@ -943,6 +943,34 @@ static void test_a_reader_that_answered_is_never_skipped(void) {
     destroy_adaptive();
 }
 
+static void test_a_lost_first_train_ends_the_wait(void) {
+    // M1 128 KiB replay (aa394c1e smoke, DESIGN.md 29.16): the link's first train lost a datagram, the reader asked for
+    // it 7-12 ms in and it was resent at 16 ms; the rest of the sample waited the whole TRAIN_WAIT_NS all the same. A
+    // datagram of the train asked for again shortens the wait to two round trips from then; with none, it runs on.
+    create_adaptive(tt_RATE_CONTROL_ADAPTIVE);
+    struct tt_LargeCursor* cursor = &pub.large_cursor;
+    cursor->dests[0] = (struct tt_Peer) {PEER_ID, PEER_IP, 8282};
+    cursor->next_dest = 0;
+    node.rate[0].ap.train_est_bps = 0;
+    node.rate[0].train_hit = false;
+    cursor->train_wait_ns = test_mock_now + TRAIN_WAIT_NS;
+    EXPECT_TRUE(train_waiting(&node, cursor));
+    EXPECT_TRUE(cursor->train_wait_ns != 0);
+    test_mock_now += 16U * tt_MILLISECOND;
+    EXPECT_TRUE(train_waiting(&node, cursor)); // nothing asked for yet: still waiting
+    node.rate[0].train_hit = true;             // rate_note_resent(): the reader asked for a datagram of the train
+    uint64_t two_trips = 2U * ap_rtprop_ns(&node.rate[0].ap);
+    EXPECT_TRUE(train_waiting(&node, cursor)); // an answer may still come (one middle datagram lost)
+    EXPECT_EQ_U64(test_mock_now + two_trips, cursor->train_wait_ns);
+    test_mock_now += two_trips;
+    EXPECT_TRUE(!train_waiting(&node, cursor));
+    EXPECT_EQ_U64(0, cursor->train_wait_ns);
+    EXPECT_TRUE(two_trips < TRAIN_WAIT_NS / 4U);
+    memset(cursor, 0, sizeof(*cursor));
+    node.rate[0].train_hit = false;
+    destroy_adaptive();
+}
+
 static void test_lost_trains_do_not_stop_trains(void) {
     // A train the reader asked a datagram of again was lost, not unread: three such in a row stop nothing (S2's
     // Gilbert-Elliott bursts took a link's first three trains on the rig). An intact one still counts (the test above).
@@ -1117,6 +1145,7 @@ int main(void) {
     test_a_retrain_at_fragment_256_and_its_misses_apart();
     test_a_reader_that_answered_is_never_skipped();
     test_lost_trains_do_not_stop_trains();
+    test_a_lost_first_train_ends_the_wait();
     if (test_failures != 0) {
         printf("test_train: %d check(s) failed\n", test_failures);
         return 1;
