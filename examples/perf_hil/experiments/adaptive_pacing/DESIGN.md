@@ -1160,7 +1160,7 @@ the regressions above. Wire bytes per delivered byte rise most on S2 1 MiB (1.09
 
 ### 29.2 Tests
 
-`tests/test_train.c` (43 tests): the share, the loss estimate and the AIMD (pure functions); a burst of 48 after a
+`tests/test_train.c` (44 tests): the share, the loss estimate and the AIMD (pure functions); a burst of 48 after a
 train of 16, back to back, the 49th datagram waiting for the train's debt only; a re-train at fragment 256 whose
 HEARTBEAT names fragment 256 + K - 1, both answers applied; a reader that answers heads only - re-train misses
 counted apart, two stop re-trains for 16 samples, the head's trains and `train_skip` untouched; a reader that stamps a
@@ -1342,3 +1342,25 @@ p50 change is 0 in every cell, with the first train answered as it falls and wit
 forced: +11.5 ms against 2e200dcf (4 seeds faster, 6 slower; 0 against de3a0c55). No undelivered sample. The model
 starts on a known link (its trains answer from the first sample) and does not reproduce the START overshoot or the
 drain, so the rig decides.
+
+### 29.13 N4: a rate held far under a fresh train (branch `ab/algo-2.3-start3`)
+
+The N4 1 MiB tails flagged on aa394c1e predate it (de3a0c55 2,237 ms, 8d4a5d71 up to 3,183 ms, forced MTU). Their slow
+stretch (rig traces `wtc_start2_20261203/n4_tail_traces.txt`): after a guard cut BtlBw sits far under the fresh train's
+estimate - AUTO r2 sample 44, 4.6-4.8 Mbit/s on a 20-24 Mbit/s link for 1.8 s, 1,942 ms - because while a train is fresh
+no probe goes (`round_end_ns >= train_fresh_until_ns`), the train floor lifts only to 25 %, and the newest round trip
+(157 ms on a 31 ms path) stays the newest for 1.6 s without tripping the guard (it is under RTprop plus the queue target).
+
+**Change (ADAPTIVE only):** while a train is fresh, BtlBw is under half the rate it set, and no queue shows
+(`ap_held_low()`, `ap_no_queue_now()`: no drain, no queue trip counting, and the newest round trip under RTprop plus the
+queue target or older than AP_RTT_STALE_NS (250 ms, at least 4 RTprop)), a probe goes every AP_HELD_LOW_PROBE_ROUNDS (2)
+rounds; a round still reads at most the train estimate. Test: the N4 replay -
+with the 157 ms round trip 1.6 s old a probe goes within three rounds; with round trips over RTprop plus the target
+coming in, none.
+
+algosim (10 seeds, all 15 workloads x 2 sizes, `lib100+bsr`, against aa394c1e; pooled p99 / max over the seeds): p50 0 in
+every cell but M2 1 MiB (-4.5 ms, 6/2). Tails: N4 1 MiB p99 1,291 -> 1,228, max 1,638 -> 1,502; N4 128 KiB max 720 -> 863;
+M2 1 MiB p99 913 -> 1,231, max 1,333 -> 1,690; RS 1 MiB p99 2,544 -> 2,811; P5b 1 MiB p99 938 -> 970, max 970 -> 1,020;
+P7 128 KiB max 355 -> 297; N1, N2 1 MiB max -27 / -43; the rest unchanged. No undelivered sample. The in-tree
+`test_adaptive_pacing` is unchanged (its links have no trains). So the model moves the N4 tail the right way and costs
+M2's; the rig's A/B decides.

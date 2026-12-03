@@ -351,6 +351,51 @@ static void test_one_drain_cuts_btlbw_no_lower_than_half(void) {
     EXPECT_TRUE(ap_btlbw_bps(&ap) >= 4048000ULL / AP_DRAIN_FLOOR_DIV);
 }
 
+// N4 replay (DESIGN.md 29.13): a train read 20 Mbit/s and is fresh, a guard cut BtlBw to 4.56, the drain is over;
+// rounds of 124 ms deliver what the rate sends. The newest round trip is 157 ms on a 31 ms path, taken `rtt_age` ago.
+static uint32_t n4_rounds_to_probe(uint64_t rtt_age, uint64_t rtt) {
+    struct ap_pacer ap;
+    ap_init(&ap, 100000ULL, 1000000000ULL, 0, 31U * MS_NS, 1538U);
+    uint64_t now = 10U * tt_SECOND;
+    ap_filter_put(&ap.rtt, 31U * MS_NS, now);
+    EXPECT_TRUE(ap_train_sample(&ap, now, 1, 20U * MBIT, 1U * MS_NS));
+    ap_filter_reset(&ap.bw, 4562000ULL, ap.rounds);
+    ap.rate_bps = 4562000ULL;
+    ap.recent_rtt[0] = rtt;
+    ap.recent_rtt[1] = rtt;
+    ap.recent_n = 2U;
+    now += 100U * MS_NS;
+    ap.recent_rtt_at_ns = now - rtt_age;
+    for (uint32_t round = 1; round <= 6U; round++) {
+        ap_round_begin(&ap, now);
+        if (rtt_age < AP_RTT_STALE_NS) {
+            ap.recent_rtt_at_ns = now - rtt_age; // round trips keep coming, each this old
+        }
+        uint64_t bytes = ap.rate_bps * 124U / 8000U; // 124 ms at the rate, all of it delivered
+        ap.round_sent = bytes;
+        ap.delivered = ap.round_delivered + bytes;
+        now += 124U * MS_NS;
+        ap_end_round(&ap, now);
+        if (ap.phase == AP_PH_PROBE) {
+            return round;
+        }
+    }
+    return 0;
+}
+
+static void test_a_rate_held_under_a_fresh_train_is_probed_up(void) {
+    // The 157 ms round trip is 1.6 s old: no queue evidence. Before 29.13 no probe went for as long as the train was
+    // fresh (the rig's sample took 1,942 ms at a fifth of the link); now one goes within two rounds.
+    uint32_t rounds = n4_rounds_to_probe(1600U * MS_NS, 157U * MS_NS);
+    EXPECT_TRUE(rounds != 0 && rounds <= AP_HELD_LOW_PROBE_ROUNDS + 1U);
+    // A round trip taken just now over RTprop plus the queue target is a queue: no probe.
+    struct ap_pacer ref;
+    ap_init(&ref, 100000ULL, 1000000000ULL, 0, 31U * MS_NS, 1538U);
+    ap_filter_put(&ref.rtt, 31U * MS_NS, 10U * tt_SECOND);
+    uint64_t queued = (31U * MS_NS) + ap_queue_target_ns(&ref) + (20U * MS_NS);
+    EXPECT_EQ_U32(0, n4_rounds_to_probe(10U * MS_NS, queued));
+}
+
 static void test_a_trains_own_units_are_not_the_queue_guards(void) {
     for (int marked = 1; marked >= 0; marked--) {
         struct ap_pacer ap;
@@ -1086,6 +1131,7 @@ int main(void) {
     test_a_train_stays_fresh_over_one_missed_one();
     test_a_round_reads_no_more_than_a_fresh_train();
     test_a_trains_own_units_are_not_the_queue_guards();
+    test_a_rate_held_under_a_fresh_train_is_probed_up();
     test_start_takes_no_reading_while_its_queue_builds();
     test_start_does_not_rise_on_a_jump_while_repairs_are_about();
     test_one_drain_cuts_btlbw_no_lower_than_half();

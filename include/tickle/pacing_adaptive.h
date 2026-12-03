@@ -137,6 +137,8 @@
                    // AP_TRAIN_FRESH_NS (its own train may go unanswered: a datagram of it lost)
 // 2.3.0 (adaptive_pacing/DESIGN.md 29), set by the writer once a sample from what the last one showed:
 #define AP_PPM 1000000U
+#define AP_RTT_STALE_NS 250000000ULL // a round trip sample older than this (and 4 RTprop) says nothing of the queue now
+#define AP_HELD_LOW_PROBE_ROUNDS 2U  // rounds between probes while BtlBw is held under half a fresh train's estimate
 #define AP_START_RTT_X 2U      // START reads a round's delivery only while the newest round trip is under this x RTprop
 #define AP_DRAIN_FLOOR_DIV 2U  // queue trips during one drain cut BtlBw no lower than its start over this
 #define AP_START_JUMP_PCT 125U // nor raises the rate on a reading this much over the last one while repairs are about
@@ -211,6 +213,7 @@ struct ap_pacer {
     uint32_t queue_over;                 // consecutive rounds over the queue target
     uint64_t recent_rtt[AP_RECENT_RTTS]; // the last round trip samples, newest overwriting oldest
     uint32_t recent_n;                   // samples taken, saturating at AP_RECENT_RTTS
+    uint64_t recent_rtt_at_ns;           // when the newest of them was taken (2.3.0: an old one is no queue evidence)
     uint64_t units_sent;                 // data units sent, originals only (a repair is not a new unit)
     uint64_t mark_units; // the watermarks, pooled, less jump_units (cumulative): what is certainly received
     uint64_t held_units; // data units shown received, pooled, less jump_units (cumulative)
@@ -751,6 +754,39 @@ static inline bool ap_start_distrusts(const struct ap_pacer* ctl, const struct a
            round->sample_bps * AP_PERCENT > ctl->prev_round_bps * AP_START_JUMP_PCT;
 }
 
+// Whether the newest round trip shows no queue (2.3.0, DESIGN.md 29.13): under RTprop plus the queue target, or too old
+// to say anything (AP_RTT_STALE_NS, at least 4 RTprop) while no drain or queue trip is under way. Round trip samples
+// come in about 1 of 12 rounds on the Pi; one taken in a drain stayed the newest for 1.6 s on N4 (157 ms on a 31 ms
+// path).
+static inline bool ap_no_queue_now(const struct ap_pacer* ctl, uint64_t now) {
+    if (ctl->draining || ctl->queue_over != 0) {
+        return false;
+    }
+    if (ctl->recent_n == 0) {
+        return true;
+    }
+    uint64_t rtprop = ap_rtprop_ns(ctl);
+    uint64_t newest = ctl->recent_rtt[(ctl->recent_n - 1U) % AP_RECENT_RTTS];
+    uint64_t stale = ap_max_u64(AP_RTT_STALE_NS, 4U * rtprop);
+    return now - ctl->recent_rtt_at_ns >= stale || newest <= rtprop + ap_queue_target_ns(ctl);
+}
+
+static inline uint64_t ap_train_pct(const struct ap_pacer* ctl);
+
+// Whether BtlBw is held far under a fresh train (2.3.0, DESIGN.md 29.13): a guard cut it under half the rate the train
+// set, and no queue shows. While a train is fresh no probe goes (it has just said what one would find), so nothing
+// lifted it: on the rig's N4 1 MiB AUTO the rate sat at 4.6-4.8 Mbit/s of a 20-24 Mbit/s link for 1.8 s, a 1,942 ms
+// sample. Then probes go every AP_HELD_LOW_PROBE_ROUNDS rounds; a round still reads no more than the train said.
+static inline bool ap_held_low(const struct ap_pacer* ctl, uint64_t now) {
+    if (ctl->train_est_bps == 0 || now >= ctl->train_fresh_until_ns || ctl->train_block != 0) {
+        return false;
+    }
+    if (ap_btlbw_bps(ctl) * 2U >= ctl->train_est_bps * ap_train_pct(ctl) / AP_PERCENT) {
+        return false;
+    }
+    return ap_no_queue_now(ctl, now);
+}
+
 // CRUISE: BtlBw, a probe round now and then, and a drain round after a probe that found nothing.
 static inline void ap_cruise_round(struct ap_pacer* ctl, const struct ap_round* round, uint64_t bandwidth) {
     if (ctl->draining && ++ctl->drain_rounds >= AP_DRAIN_MAX_ROUNDS) {
@@ -782,10 +818,13 @@ static inline void ap_cruise_round(struct ap_pacer* ctl, const struct ap_round* 
         // A probe is due every AP_PROBE_EVERY_ROUNDS rounds, and - when a round delivers a whole sample at once, so
         // that eight rounds are eight samples - after AP_PROBE_EVERY_NS (1 MiB at 4.3 Mbit/s: one round a sample, 32 s
         // between probes, and none at all while every round counted as application-limited).
+        bool held_low = ap_held_low(ctl, ctl->round_end_ns);
         bool due = ctl->rounds_since_probe >= AP_PROBE_EVERY_ROUNDS ||
                    (round->big && ctl->rounds_since_probe >= 2U &&
-                    ctl->round_end_ns - ctl->last_probe_ns >= AP_PROBE_EVERY_NS);
-        if (due && !ctl->draining && !round->app_limited && ctl->round_end_ns >= ctl->train_fresh_until_ns) {
+                    ctl->round_end_ns - ctl->last_probe_ns >= AP_PROBE_EVERY_NS) ||
+                   (held_low && ctl->rounds_since_probe >= AP_HELD_LOW_PROBE_ROUNDS);
+        if (due && !ctl->draining && !round->app_limited &&
+            (ctl->round_end_ns >= ctl->train_fresh_until_ns || held_low)) {
             ctl->phase = AP_PH_PROBE;
             ctl->probe_base_bps = bandwidth;
             ctl->probe_gain_pct = ctl->damp_probe_rounds != 0 ? AP_DAMPED_PROBE_GAIN_PCT : AP_PROBE_GAIN_PCT;
@@ -1268,6 +1307,7 @@ static inline void ap_note_held_units(struct ap_pacer* ctl, uint64_t now, uint64
     }
     ctl->recent_rtt[ctl->recent_n % AP_RECENT_RTTS] = rtt_ns;
     ctl->recent_n++;
+    ctl->recent_rtt_at_ns = now;
     ap_queue_guard(ctl, now);
 }
 
