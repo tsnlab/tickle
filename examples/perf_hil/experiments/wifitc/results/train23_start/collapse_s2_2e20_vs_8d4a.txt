@@ -1,0 +1,18 @@
+b2e20      AUTO r1  low-rate run  0.4 s  tail_abandoned 1  first sample 12,068 ms  p50 2,790  -> COLLAPSE
+b2e20      AUTO r2  low-rate run  0.0 s  tail_abandoned 0  first sample 3,754 ms  p50 2,398  -> ok
+b2e20      AUTO r3  low-rate run  0.0 s  tail_abandoned 0  first sample 3,171 ms  p50 2,330  -> ok
+b2e20      AUTO r4  low-rate run  0.0 s  tail_abandoned 0  first sample 3,204 ms  p50 2,411  -> ok
+b2e20      fmtu r1  low-rate run  0.0 s  tail_abandoned 0  first sample 2,366 ms  p50 2,378  -> ok
+b2e20      fmtu r2  low-rate run  0.0 s  tail_abandoned 0  first sample 2,405 ms  p50 2,356  -> ok
+b2e20      fmtu r3  low-rate run  0.0 s  tail_abandoned 0  first sample 2,807 ms  p50 2,394  -> ok
+b2e20      fmtu r4  low-rate run  0.0 s  tail_abandoned 0  first sample 2,375 ms  p50 2,331  -> ok
+b8d4a      AUTO r1  low-rate run  0.0 s  tail_abandoned 0  first sample 2,214 ms  p50 2,317  -> ok
+b8d4a      AUTO r2  low-rate run  0.6 s  tail_abandoned 0  first sample 7,205 ms  p50 2,656  -> ok (slow first sample)
+b8d4a      AUTO r3  low-rate run  0.0 s  tail_abandoned 0  first sample 5,645 ms  p50 2,303  -> ok (slow first sample)
+b8d4a      AUTO r4  low-rate run  0.8 s  tail_abandoned 0  first sample 3,613 ms  p50 2,302  -> ok
+b8d4a      fmtu r1  low-rate run  0.0 s  tail_abandoned 0  first sample 3,112 ms  p50 2,293  -> ok
+b8d4a      fmtu r2  low-rate run  0.0 s  tail_abandoned 0  first sample 2,590 ms  p50 2,336  -> ok
+b8d4a      fmtu r3  low-rate run  0.0 s  tail_abandoned 0  first sample 2,593 ms  p50 2,291  -> ok
+b8d4a      fmtu r4  low-rate run  0.0 s  tail_abandoned 0  first sample 2,483 ms  p50 2,472  -> ok
+TOTAL b2e20: 1 collapse(s) in 8 runs
+TOTAL b8d4a: 0 collapse(s) in 8 runs

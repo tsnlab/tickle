@@ -1,0 +1,25 @@
+start      AUTO r1  low-rate run  0.0 s  tail_abandoned 0  first sample 4,399 ms  p50 2,362  -> ok
+start      AUTO r2  low-rate run  0.0 s  tail_abandoned 0  first sample 2,787 ms  p50 2,353  -> ok
+start      AUTO r3  low-rate run  0.0 s  tail_abandoned 0  first sample 2,636 ms  p50 2,380  -> ok
+start      AUTO r4  low-rate run  0.2 s  tail_abandoned 0  first sample 2,787 ms  p50 2,439  -> ok
+start      fmtu r1  low-rate run  0.0 s  tail_abandoned 0  first sample 2,544 ms  p50 2,284  -> ok
+start      fmtu r2  low-rate run  0.0 s  tail_abandoned 0  first sample 2,407 ms  p50 2,325  -> ok
+start      fmtu r3  low-rate run  0.0 s  tail_abandoned 0  first sample 2,353 ms  p50 2,316  -> ok
+start      fmtu r4  low-rate run  0.0 s  tail_abandoned 0  first sample 2,331 ms  p50 2,309  -> ok
+b2e20      AUTO r1  low-rate run  0.0 s  tail_abandoned 0  first sample 16,336 ms  p50 3,013  -> ok (slow first sample)
+b2e20      AUTO r2  low-rate run  5.2 s  tail_abandoned 1  first sample 9,961 ms  p50 2,457  -> COLLAPSE
+b2e20      AUTO r3  low-rate run  0.0 s  tail_abandoned 0  first sample 3,956 ms  p50 2,446  -> ok
+b2e20      AUTO r4  low-rate run  0.0 s  tail_abandoned 0  first sample 3,943 ms  p50 2,276  -> ok
+b2e20      fmtu r1  low-rate run  0.0 s  tail_abandoned 0  first sample 2,432 ms  p50 2,288  -> ok
+b2e20      fmtu r2  low-rate run  0.0 s  tail_abandoned 0  first sample 2,441 ms  p50 2,291  -> ok
+b2e20      fmtu r3  low-rate run  0.0 s  tail_abandoned 0  first sample 5,544 ms  p50 2,373  -> ok (slow first sample)
+b2e20      fmtu r4  low-rate run  0.0 s  tail_abandoned 0  first sample 2,373 ms  p50 2,255  -> ok
+TOTAL start: 0 collapse(s) in 8 runs
+TOTAL b2e20: 1 collapse(s) in 8 runs
+smoke      AUTO r1  low-rate run  0.0 s  tail_abandoned 0  first sample 2,395 ms  p50 2,377  -> ok
+smoke      AUTO r2  low-rate run  0.0 s  tail_abandoned 0  first sample 2,216 ms  p50 2,322  -> ok
+smoke      AUTO r3  low-rate run  0.0 s  tail_abandoned 0  first sample 2,260 ms  p50 2,352  -> ok
+smoke      fmtu r1  low-rate run  0.0 s  tail_abandoned 0  first sample 2,671 ms  p50 2,321  -> ok
+smoke      fmtu r2  low-rate run  0.0 s  tail_abandoned 0  first sample 3,049 ms  p50 2,280  -> ok
+smoke      fmtu r3  low-rate run  0.0 s  tail_abandoned 0  first sample 5,237 ms  p50 2,403  -> ok (slow first sample)
+TOTAL smoke: 0 collapse(s) in 6 runs

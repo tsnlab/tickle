@@ -1,0 +1,18 @@
+start      AUTO r1  low-rate run  0.0 s  tail_abandoned 0  first sample 2,834 ms  p50 2,252  -> ok
+start      AUTO r2  low-rate run  0.1 s  tail_abandoned 0  first sample 2,913 ms  p50 2,238  -> ok
+start      AUTO r3  low-rate run  1.8 s  tail_abandoned 0  first sample 4,344 ms  p50 2,255  -> ok
+start      AUTO r4  low-rate run  0.0 s  tail_abandoned 0  first sample 3,163 ms  p50 2,247  -> ok
+start      fmtu r1  low-rate run  0.0 s  tail_abandoned 0  first sample 2,253 ms  p50 2,243  -> ok
+start      fmtu r2  low-rate run  0.0 s  tail_abandoned 0  first sample 2,265 ms  p50 2,257  -> ok
+start      fmtu r3  low-rate run  0.0 s  tail_abandoned 0  first sample 2,252 ms  p50 2,246  -> ok
+start      fmtu r4  low-rate run  0.0 s  tail_abandoned 0  first sample 2,248 ms  p50 2,248  -> ok
+b2e20      AUTO r1  low-rate run  0.0 s  tail_abandoned 0  first sample 2,890 ms  p50 2,256  -> ok
+b2e20      AUTO r2  low-rate run  0.0 s  tail_abandoned 0  first sample 2,765 ms  p50 2,243  -> ok
+b2e20      AUTO r3  low-rate run  0.0 s  tail_abandoned 0  first sample 2,319 ms  p50 2,254  -> ok
+b2e20      AUTO r4  low-rate run  0.0 s  tail_abandoned 0  first sample 2,320 ms  p50 2,256  -> ok
+b2e20      fmtu r1  low-rate run  0.0 s  tail_abandoned 0  first sample 2,256 ms  p50 2,251  -> ok
+b2e20      fmtu r2  low-rate run  0.0 s  tail_abandoned 0  first sample 2,240 ms  p50 2,251  -> ok
+b2e20      fmtu r3  low-rate run  0.0 s  tail_abandoned 0  first sample 2,241 ms  p50 2,256  -> ok
+b2e20      fmtu r4  low-rate run  0.0 s  tail_abandoned 0  first sample 2,258 ms  p50 2,249  -> ok
+TOTAL start: 0 collapse(s) in 8 runs
+TOTAL b2e20: 0 collapse(s) in 8 runs
