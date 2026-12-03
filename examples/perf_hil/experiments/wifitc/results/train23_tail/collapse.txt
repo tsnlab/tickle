@@ -1,0 +1,12 @@
+TOTAL base: 0 collapse(s) in 6 runs
+TOTAL a: 0 collapse(s) in 6 runs
+TOTAL ab: 0 collapse(s) in 6 runs
+TOTAL base: 0 collapse(s) in 6 runs
+TOTAL a: 0 collapse(s) in 6 runs
+TOTAL ab: 0 collapse(s) in 6 runs
+base:
+TOTAL undelivered: 0
+a:
+TOTAL undelivered: 0
+ab:
+TOTAL undelivered: 0

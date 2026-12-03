@@ -1,0 +1,9 @@
+TOTAL c391: 0 collapse(s) in 6 runs
+TOTAL 7fb539cc: 0 collapse(s) in 6 runs
+TOTAL c391: 0 collapse(s) in 12 runs
+TOTAL 7fb539cc: 1 collapse(s) in 12 runs
+c391:
+TOTAL undelivered: 0
+win:
+S2 rl1m fmtu r1: 1 undelivered (published 15, delivered 14, pre-match 0)
+TOTAL undelivered: 1
