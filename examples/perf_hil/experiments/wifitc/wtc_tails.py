@@ -6,11 +6,12 @@ import os, sys
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__))); import wtc_ab_summary as S
 
 args = sys.argv[1:]
-cand = args[0].split("=", 1); refs = []; cells = []
+cand = args[0].split("=", 1); refs = []; cells = []; DDS = []
 i = 1
 while i < len(args):
     if args[i] == "--ref": lab, roots = args[i + 1].split("=", 1); refs.append((lab, roots.split(","))); i += 2
     elif args[i] == "--cells": cells = [tuple(c.split(":")) for c in args[i + 1].split(",")]; i += 2
+    elif args[i] == "--dds": DDS = args[i + 1].split(","); i += 2
     else: i += 1
 
 
@@ -41,4 +42,15 @@ for w, size in cells:
             if c[3] > 1.25 * maxr and c[3] > maxr + 100: flag += f"max {c[3]:,.0f} vs {maxr:,.0f}"
         if flag: flags.append(f"{w} {size} {an}: {flag}")
         print(f"| {w} {'1 MiB' if size == 'rl1m' else '128 KiB'} | {an} | {fmt(c)} | " + " | ".join(fmt(r) for r in rr) + f" | {'**' + flag + '**' if flag else '-'} |")
+if DDS:  # --dds <root>[,<root>]: CycloneDDS / Fast DDS pooled p50 / p99 / max per cell, next to the candidate's arms (report only)
+    print("\n| cell | " + f"{cand[0]} AUTO | {cand[0]} fmtu | CycloneDDS | Fast DDS | p99 / max vs both DDS |")
+    print("|---|---|---|---|---|---|")
+    for w, size in cells:
+        row = [pooled([cand[1]], w, size, a) for _, a in S.ARMS] + [pooled(DDS, w, size, d) for d in ("cyclonedds", "fastdds")]
+        fmt = lambda t: "-" if not t else f"{t[1]:,.0f} / {t[2]:,.0f} / {t[3]:,.0f}"
+        verdict = "-"
+        if all(row):
+            worse = [an for (an, _), t in zip(S.ARMS, row[:2]) if t[2] > min(row[2][2], row[3][2]) or t[3] > min(row[2][3], row[3][3])]
+            verdict = ("TickLE p99 or max above a DDS stack: " + ", ".join(worse)) if worse else "TickLE p99 and max below both"
+        print(f"| {w} {'1 MiB' if size == 'rl1m' else '128 KiB'} | " + " | ".join(fmt(t) for t in row) + f" | {verdict} |")
 print("\nTAIL FLAGS:", "; ".join(flags) if flags else "none")

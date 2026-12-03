@@ -1,0 +1,4 @@
+P5b rl1m AUTO: aa394c1e 6 runs median 883 (883, 884, 791, 883, 845, 882); bdec801c 7 runs median 881 (850, 881, 413, 883, 881, 882, 761); limit 898.3 -> ok
+P5b rl1m fmtu: aa394c1e 6 runs median 871 (852, 884, 858, 883, 883, 826); bdec801c 7 runs median 883 (883, 883, 883, 883, 882, 859, 740); limit 900.8 -> ok
+P5a rl128k AUTO: aa394c1e 6 runs median 55 (54, 54, 55, 51, 66, 70); bdec801c 7 runs median 52 (52, 53, 52, 56, 51, 52, 54); limit 53.5 -> WORSE
+P5a rl128k fmtu: aa394c1e 6 runs median 58 (64, 70, 51, 56, 60, 52); bdec801c 7 runs median 52 (72, 50, 50, 52, 49, 54, 54); limit 53.3 -> ACCEPTED EXCEPTION

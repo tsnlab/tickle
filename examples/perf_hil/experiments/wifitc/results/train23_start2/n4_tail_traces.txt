@@ -1,0 +1,224 @@
+
+== r1_tickle-ad_A (AUTO)
+  tail sample 41: 1,006 ms; link during it (ms from send: Mbit/s loss): -965:15.023/gemodel_1%_15%_60%_0.5%, 31:10.674/gemodel_1%_15%_60%_0.5%
+  RATETRACE (ms from send: rate/bw kbit st q d rtt rtprop held/sent):
+        +83: 15324/15324 st1 q0 d0 rtt157 rtprop31 29666/29800
+       +129: 15324/15324 st1 q0 d0 rtt157 rtprop31 29720/29857
+       +192: 15324/15324 st1 q0 d0 rtt157 rtprop31 29776/29936
+       +236: 15324/15324 st1 q0 d0 rtt157 rtprop31 29815/29992
+       +272: 15324/15324 st1 q0 d0 rtt157 rtprop31 29845/30035
+       +389: 10840/10840 st1 q0 d0 rtt157 rtprop31 29951/30151
+       +582: 10840/10840 st1 q0 d0 rtt157 rtprop31 30122/30318
+       +802: 10840/10840 st1 q0 d0 rtt157 rtprop31 30322/30324
+  tail sample 37: 965 ms; link during it (ms from send: Mbit/s loss): -965:16.719/gemodel_1%_15%_60%_0.5%, 35:10/gemodel_1%_15%_60%_0.5%
+  RATETRACE (ms from send: rate/bw kbit st q d rtt rtprop held/sent):
+        +78: 17936/17936 st1 q0 d0 rtt37 rtprop31 26769/26864
+       +202: 17936/17936 st1 q0 d0 rtt37 rtprop31 26890/27046
+       +277: 17936/17936 st1 q0 d0 rtt37 rtprop31 26951/27155
+       +308: 17936/17936 st1 q0 d0 rtt37 rtprop31 26988/27192
+       +345: 17936/17936 st1 q0 d0 rtt37 rtprop31 27004/27237
+       +455: 17936/17936 st1 q0 d0 rtt37 rtprop31 27061/27398
+       +507: 8968/13452 st1 q0 d0 rtt37 rtprop31 27134/27431
+       +566: 13452/13452 st1 q0 d0 rtt37 rtprop31 27195/27436
+       +599: 12651/16946 st1 q0 d0 rtt37 rtprop31 27240/27436
+       +630: 16946/17936 st1 q0 d0 rtt37 rtprop31 27286/27436
+       +662: 17936/17936 st1 q0 d0 rtt37 rtprop31 27330/27436
+       +693: 17237/17936 st1 q0 d0 rtt37 rtprop31 27376/27436
+       +744: 17936/17936 st1 q0 d0 rtt37 rtprop31 27403/27436
+       +944: 8968/8968 st1 q0 d0 rtt37 rtprop31 27428/27436
+
+== r2_tickle-ad_A (AUTO)
+  tail sample 44: 1,942 ms; link during it (ms from send: Mbit/s loss): -965:20.259/gemodel_1%_15%_60%_0.5%, 35:23.984/gemodel_1%_15%_60%_0.5%, 1035:23.29/gemodel_1%_15%_60%_0.5%
+  RATETRACE (ms from send: rate/bw kbit st q d rtt rtprop held/sent):
+        +61: 3426/4568 st1 q0 d1 rtt157 rtprop31 31815/31819
+       +218: 3426/4568 st1 q0 d1 rtt157 rtprop31 31854/31862
+       +342: 4568/4568 st1 q0 d0 rtt157 rtprop31 31891/31902
+       +466: 4568/4568 st1 q0 d0 rtt157 rtprop31 31937/31948
+       +590: 4568/4562 st1 q0 d0 rtt157 rtprop31 31983/31994
+       +715: 4562/4562 st1 q0 d0 rtt157 rtprop31 32027/32039
+       +839: 4562/4562 st1 q0 d0 rtt157 rtprop31 32073/32084
+       +963: 4562/4562 st1 q0 d0 rtt157 rtprop31 32119/32130
+      +1087: 4562/4562 st1 q0 d0 rtt157 rtprop31 32164/32176
+      +1211: 4562/4562 st1 q0 d0 rtt157 rtprop31 32210/32221
+      +1366: 4562/4768 st1 q0 d0 rtt157 rtprop31 32266/32277
+      +1490: 4768/4768 st1 q0 d0 rtt157 rtprop31 32313/32325
+      +1606: 4768/4768 st1 q0 d0 rtt41 rtprop31 32355/32366
+      +1738: 4768/4768 st1 q0 d0 rtt41 rtprop31 32404/32416
+      +1862: 4768/4760 st1 q0 d0 rtt41 rtprop31 32452/32464
+  tail sample 19: 1,765 ms; link during it (ms from send: Mbit/s loss): -965:15.523/gemodel_1%_15%_60%_0.5%, 35:10.906/gemodel_1%_15%_60%_0.5%, 1035:10/gemodel_1%_15%_60%_0.5%
+  RATETRACE (ms from send: rate/bw kbit st q d rtt rtprop held/sent):
+       +102: 15238/15238 st1 q0 d0 rtt72 rtprop31 13795/13843
+       +145: 15238/15238 st1 q0 d0 rtt72 rtprop31 13833/13895
+       +188: 15238/15238 st1 q0 d0 rtt72 rtprop31 13872/13949
+       +224: 15238/15238 st1 q0 d0 rtt72 rtprop31 13904/13994
+       +356: 11073/11073 st1 q0 d0 rtt72 rtprop31 14024/14144
+       +400: 11073/11073 st1 q0 d0 rtt72 rtprop31 14063/14183
+       +442: 11073/11073 st1 q0 d0 rtt72 rtprop31 14101/14221
+       +502: 11073/11073 st1 q0 d0 rtt72 rtprop31 14118/14275
+       +628: 11078/11078 st1 q0 d0 rtt72 rtprop31 14273/14389
+       +709: 11078/11078 st1 q0 d0 rtt72 rtprop31 14353/14440
+      +1048: 11078/11078 st1 q0 d0 rtt72 rtprop31 14421/14440
+      +1423: 5539/5539 st1 q0 d0 rtt72 rtprop31 14429/14440
+      +1746: 2769/2769 st1 q0 d0 rtt72 rtprop31 14437/14440
+
+== r3_tickle-ad_A (AUTO)
+  tail sample 35: 1,264 ms; link during it (ms from send: Mbit/s loss): -967:10/gemodel_1%_15%_60%_0.5%, 33:10/gemodel_1%_15%_60%_0.5%, 1033:13.902/gemodel_1%_15%_60%_0.5%
+  RATETRACE (ms from send: rate/bw kbit st q d rtt rtprop held/sent):
+       +112: 8028/10704 st1 q0 d1 rtt105 rtprop31 25335/25391
+       +165: 8028/10704 st1 q0 d1 rtt105 rtprop31 25381/25423
+       +221: 8028/10704 st1 q0 d1 rtt105 rtprop31 25424/25456
+       +287: 10704/10704 st1 q0 d0 rtt105 rtprop31 25480/25512
+       +320: 10704/10704 st1 q0 d0 rtt105 rtprop31 25507/25540
+       +359: 10704/10704 st1 q0 d0 rtt105 rtprop31 25535/25574
+       +479: 4014/6021 st1 q0 d1 rtt118 rtprop31 25637/25651
+       +561: 4516/6021 st1 q0 d1 rtt118 rtprop31 25665/25676
+       +623: 4516/6021 st1 q0 d1 rtt118 rtprop31 25688/25699
+       +686: 4516/6021 st1 q0 d1 rtt118 rtprop31 25711/25722
+       +735: 6021/6021 st1 q0 d0 rtt118 rtprop31 25728/25743
+       +778: 6021/6021 st1 q0 d0 rtt118 rtprop31 25748/25763
+       +841: 6021/6037 st1 q0 d0 rtt118 rtprop31 25779/25794
+       +903: 6037/6037 st1 q0 d0 rtt35 rtprop31 25807/25822
+       +965: 6037/6037 st1 q0 d0 rtt35 rtprop31 25837/25852
+       +996: 6037/6173 st1 q0 d0 rtt35 rtprop31 25853/25868
+      +1058: 6173/6173 st1 q0 d0 rtt35 rtprop31 25879/25894
+      +1089: 6173/6310 st1 q0 d0 rtt35 rtprop31 25895/25910
+      +1151: 6310/6310 st1 q0 d0 rtt35 rtprop31 25925/25942
+      +1213: 6310/6334 st1 q0 d0 rtt35 rtprop31 25957/25973
+      +1244: 6334/6334 st1 q0 d0 rtt35 rtprop31 25973/25989
+      +1275: 6334/6334 st1 q0 d0 rtt35 rtprop31 25989/25991
+  tail sample 17: 1,006 ms; link during it (ms from send: Mbit/s loss): -967:10/gemodel_1%_15%_60%_0.5%, 32:10/gemodel_1%_15%_60%_0.5%
+  RATETRACE (ms from send: rate/bw kbit st q d rtt rtprop held/sent):
+       +108: 10167/10167 st1 q0 d0 rtt257 rtprop31 12328/12355
+       +160: 10167/10167 st1 q0 d0 rtt257 rtprop31 12368/12393
+       +220: 10167/10167 st1 q0 d0 rtt257 rtprop31 12417/12442
+       +281: 10167/10167 st1 q0 d0 rtt257 rtprop31 12468/12493
+       +313: 10167/10167 st1 q0 d0 rtt257 rtprop31 12494/12519
+       +530: 10154/10154 st1 q0 d0 rtt257 rtprop31 12673/12698
+       +561: 10154/10154 st1 q0 d0 rtt257 rtprop31 12699/12724
+       +592: 10154/10154 st1 q0 d0 rtt257 rtprop31 12725/12749
+       +654: 10154/10154 st1 q0 d0 rtt257 rtprop31 12776/12801
+       +748: 10154/10154 st1 q0 d0 rtt257 rtprop31 12853/12878
+       +779: 10154/10154 st1 q0 d0 rtt257 rtprop31 12879/12903
+       +988: 10154/10154 st1 q0 d0 rtt82 rtprop31 12950/12995
+      +1052: 10154/10154 st1 q1 d0 rtt157 rtprop31 12995/12995
+
+== r1_tickle-ad-fmtu_A (fmtu)
+  tail sample 20: 2,279 ms; link during it (ms from send: Mbit/s loss): -964:10/gemodel_1%_15%_60%_0.5%, 36:10.228/gemodel_1%_15%_60%_0.5%, 1036:10/gemodel_1%_15%_60%_0.5%, 2036:10.953/gemodel_1%_15%_60%_0.5%
+  RATETRACE (ms from send: rate/bw kbit st q d rtt rtprop held/sent):
+        +50: 2539/3290 st1 q1 d1 rtt358 rtprop31 14455/14472
+       +190: 3809/3809 st1 q1 d0 rtt358 rtprop31 14496/14505
+       +317: 3809/3844 st1 q1 d0 rtt358 rtprop31 14535/14544
+       +442: 3844/3860 st1 q1 d0 rtt358 rtprop31 14574/14583
+       +593: 3860/3860 st1 q0 d0 rtt41 rtprop31 14617/14628
+       +725: 3860/3910 st1 q0 d0 rtt63 rtprop31 14657/14667
+       +851: 3910/3910 st1 q0 d0 rtt63 rtprop31 14697/14706
+       +977: 3910/3910 st1 q0 d0 rtt63 rtprop31 14735/14746
+      +1102: 3910/3911 st1 q1 d0 rtt59 rtprop31 14773/14783
+      +1228: 3911/3911 st1 q1 d0 rtt59 rtprop31 14813/14823
+      +1386: 3911/3911 st1 q0 d0 rtt37 rtprop31 14862/14872
+      +1539: 3911/3911 st1 q0 d0 rtt37 rtprop31 14908/14919
+      +1921: 3911/3910 st1 q0 d0 rtt37 rtprop31 14946/15026
+      +2081: 5865/5865 st1 q0 d0 rtt37 rtprop31 15066/15079
+      +2235: 5865/5865 st1 q0 d0 rtt63 rtprop31 15133/15149
+  tail sample 19: 1,673 ms; link during it (ms from send: Mbit/s loss): -964:15.523/gemodel_1%_15%_60%_0.5%, 36:10.906/gemodel_1%_15%_60%_0.5%, 1036:10/gemodel_1%_15%_60%_0.5%
+  RATETRACE (ms from send: rate/bw kbit st q d rtt rtprop held/sent):
+        +38: 10565/10565 st1 q1 d0 rtt82 rtprop31 13724/13800
+       +167: 10565/10565 st1 q1 d0 rtt82 rtprop31 13863/13906
+       +203: 10565/10565 st1 q1 d0 rtt82 rtprop31 13896/13936
+       +247: 10565/10565 st1 q1 d0 rtt82 rtprop31 13921/13973
+       +290: 10565/10172 st1 q1 d0 rtt82 rtprop31 13963/14001
+       +348: 10172/10172 st1 q1 d0 rtt82 rtprop31 14024/14050
+       +411: 10172/10159 st1 q1 d0 rtt82 rtprop31 14076/14101
+       +693: 3809/5079 st1 q0 d1 rtt76 rtprop31 14091/14220
+       +756: 3809/5714 st1 q0 d1 rtt76 rtprop31 14219/14240
+      +1031: 4286/5714 st1 q0 d1 rtt76 rtprop31 14321/14333
+      +1103: 4286/5714 st1 q0 d1 rtt76 rtprop31 14340/14350
+      +1154: 5714/5714 st1 q0 d0 rtt76 rtprop31 14357/14373
+      +1417: 2539/2857 st1 q0 d1 rtt94 rtprop31 14364/14440
+      +1656: 2539/3290 st1 q0 d1 rtt94 rtprop31 14428/14440
+
+== r2_tickle-ad-fmtu_A (fmtu)
+  tail sample 25: 2,090 ms; link during it (ms from send: Mbit/s loss): -967:10/gemodel_1%_15%_60%_0.5%, 33:13.127/gemodel_1%_15%_60%_0.5%, 1033:10.803/gemodel_1%_15%_60%_0.5%, 2034:13.673/gemodel_1%_15%_60%_0.5%
+  RATETRACE (ms from send: rate/bw kbit st q d rtt rtprop held/sent):
+        +51: 2549/2887 st1 q0 d1 rtt357 rtprop31 18065/18110
+       +188: 2868/3824 st1 q0 d1 rtt357 rtprop31 18128/18135
+       +313: 3824/3918 st1 q0 d0 rtt357 rtprop31 18164/18173
+       +437: 3918/3948 st1 q0 d0 rtt357 rtprop31 18203/18213
+       +621: 3948/3948 st1 q0 d0 rtt37 rtprop31 18254/18265
+       +780: 4124/4124 st1 q0 d0 rtt40 rtprop31 18302/18312
+       +935: 4146/4146 st1 q0 d0 rtt40 rtprop31 18349/18359
+      +1092: 4195/4195 st1 q0 d0 rtt40 rtprop31 18402/18412
+      +1216: 4195/4195 st1 q0 d0 rtt40 rtprop31 18444/18454
+      +1374: 4195/4195 st1 q0 d0 rtt72 rtprop31 18484/18504
+      +1559: 5024/5024 st1 q0 d0 rtt72 rtprop31 18557/18569
+      +1684: 5024/5087 st1 q0 d0 rtt72 rtprop31 18608/18620
+      +1808: 5087/5133 st1 q0 d0 rtt72 rtprop31 18659/18671
+      +1933: 5133/5133 st1 q0 d0 rtt72 rtprop31 18701/18714
+      +2057: 5133/5133 st1 q0 d0 rtt72 rtprop31 18752/18765
+  tail sample 34: 1,360 ms; link during it (ms from send: Mbit/s loss): -967:10/gemodel_1%_15%_60%_0.5%, 33:10/gemodel_1%_15%_60%_0.5%, 1033:10.646/gemodel_1%_15%_60%_0.5%
+  RATETRACE (ms from send: rate/bw kbit st q d rtt rtprop held/sent):
+       +110: 10192/10192 st1 q0 d0 rtt257 rtprop31 24612/24650
+       +142: 10192/10192 st1 q0 d0 rtt257 rtprop31 24638/24676
+       +204: 10192/10192 st1 q0 d0 rtt257 rtprop31 24689/24728
+       +235: 10192/10192 st1 q0 d0 rtt257 rtprop31 24715/24754
+       +266: 10192/10192 st1 q0 d0 rtt257 rtprop31 24741/24780
+       +298: 10192/10192 st1 q0 d0 rtt257 rtprop31 24767/24820
+       +329: 10192/10192 st1 q0 d0 rtt257 rtprop31 24793/24832
+       +437: 3822/5733 st1 q0 d1 rtt87 rtprop31 24875/24884
+       +499: 4300/5733 st1 q0 d1 rtt87 rtprop31 24895/24906
+       +561: 4300/5733 st1 q0 d1 rtt87 rtprop31 24917/24928
+       +656: 4300/5733 st1 q0 d0 rtt37 rtprop31 24949/24959
+       +718: 5733/5733 st1 q0 d0 rtt37 rtprop31 24972/24986
+       +780: 5733/5733 st1 q0 d0 rtt37 rtprop31 25001/25015
+       +842: 5733/5733 st1 q0 d0 rtt37 rtprop31 25030/25044
+       +883: 5733/5733 st1 q0 d0 rtt37 rtprop31 25047/25059
+       +935: 5733/5725 st1 q0 d0 rtt37 rtprop31 25068/25082
+       +998: 5725/5725 st1 q0 d0 rtt37 rtprop31 25097/25111
+      +1060: 5725/5725 st1 q0 d0 rtt37 rtprop31 25126/25140
+      +1122: 5725/5730 st1 q0 d0 rtt37 rtprop31 25155/25169
+      +1185: 5730/5730 st1 q0 d0 rtt35 rtprop31 25182/25196
+      +1247: 5730/5730 st1 q0 d0 rtt35 rtprop31 25211/25225
+      +1307: 5730/5730 st1 q0 d0 rtt35 rtprop31 25237/25253
+      +1342: 5730/6079 st1 q0 d0 rtt35 rtprop31 25254/25268
+
+== r3_tickle-ad-fmtu_A (fmtu)
+  tail sample 24: 1,634 ms; link during it (ms from send: Mbit/s loss): -965:10/gemodel_1%_15%_60%_0.5%, 34:10.934/gemodel_1%_15%_60%_0.5%, 1034:11.805/gemodel_1%_15%_60%_0.5%
+  RATETRACE (ms from send: rate/bw kbit st q d rtt rtprop held/sent):
+       +108: 10199/10199 st1 q0 d0 rtt357 rtprop31 17361/17418
+       +156: 10199/10199 st1 q0 d0 rtt357 rtprop31 17430/17458
+       +215: 10199/10199 st1 q0 d0 rtt357 rtprop31 17478/17506
+       +332: 10199/10199 st1 q0 d0 rtt357 rtprop31 17568/17600
+       +481: 11105/11105 st1 q0 d0 rtt357 rtprop31 17697/17727
+       +715: 11105/11105 st1 q0 d0 rtt357 rtprop31 17903/17933
+       +787: 11105/11105 st1 q0 d0 rtt357 rtprop31 17965/17993
+      +1115: 11105/11105 st1 q0 d0 rtt33 rtprop31 17978/18050
+      +1618: 11105/11105 st1 q0 d0 rtt33 rtprop31 18039/18050
+  tail sample 38: 1,321 ms; link during it (ms from send: Mbit/s loss): -966:16.38/gemodel_1%_15%_60%_0.5%, 34:22.086/gemodel_1%_15%_60%_0.5%, 1034:22.985/gemodel_1%_15%_60%_0.5%
+  RATETRACE (ms from send: rate/bw kbit st q d rtt rtprop held/sent):
+        +35: 10154/10154 st1 q1 d0 rtt139 rtprop31 27439/27499
+        +67: 10154/10662 st1 q1 d0 rtt139 rtprop31 27486/27521
+       +111: 10662/10662 st1 q1 d0 rtt139 rtprop31 27530/27558
+       +158: 10662/10662 st1 q1 d0 rtt139 rtprop31 27546/27592
+       +190: 10662/10662 st1 q1 d0 rtt139 rtprop31 27582/27611
+       +252: 10662/10662 st1 q1 d0 rtt139 rtprop31 27636/27665
+       +310: 3998/5997 st1 q0 d1 rtt62 rtprop31 27680/27697
+       +346: 4498/5997 st1 q0 d1 rtt62 rtprop31 27697/27707
+       +441: 4498/5997 st1 q0 d0 rtt36 rtprop31 27729/27740
+       +504: 5997/5997 st1 q0 d0 rtt36 rtprop31 27755/27770
+       +566: 5997/5997 st1 q0 d0 rtt36 rtprop31 27785/27800
+       +629: 5997/5997 st1 q0 d0 rtt36 rtprop31 27815/27831
+       +668: 5997/5997 st1 q0 d0 rtt36 rtprop31 27832/27849
+       +724: 5997/6222 st1 q0 d0 rtt36 rtprop31 27860/27874
+       +790: 6222/6222 st1 q0 d0 rtt36 rtprop31 27891/27908
+       +881: 6222/6222 st1 q0 d0 rtt36 rtprop31 27932/27948
+       +912: 6222/6262 st1 q0 d0 rtt36 rtprop31 27948/27964
+       +944: 6262/6264 st1 q0 d0 rtt36 rtprop31 27964/27980
+       +975: 6264/6264 st1 q0 d0 rtt36 rtprop31 27980/27995
+      +1006: 6264/6264 st1 q0 d0 rtt36 rtprop31 27996/28011
+      +1038: 6264/6264 st1 q0 d0 rtt36 rtprop31 28012/28027
+      +1101: 6264/6269 st1 q0 d0 rtt36 rtprop31 28044/28059
+      +1164: 6269/6269 st1 q0 d0 rtt36 rtprop31 28073/28088
+      +1195: 6269/6269 st1 q0 d0 rtt36 rtprop31 28089/28104
+      +1226: 6269/6269 st1 q0 d0 rtt36 rtprop31 28105/28120
+      +1279: 6269/6269 st1 q0 d0 rtt36 rtprop31 28129/28146
+      +1321: 6269/6269 st1 q0 d0 rtt36 rtprop31 28150/28158

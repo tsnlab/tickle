@@ -1,0 +1,49 @@
+== S1
+start      AUTO r1  low-rate run  0.0 s  tail_abandoned 0  first sample 2,247 ms  p50 2,248  -> ok
+start      AUTO r2  low-rate run  0.0 s  tail_abandoned 0  first sample 2,252 ms  p50 2,256  -> ok
+start      AUTO r3  low-rate run  0.0 s  tail_abandoned 0  first sample 2,342 ms  p50 2,249  -> ok
+start      AUTO r4  low-rate run  0.0 s  tail_abandoned 0  first sample 2,243 ms  p50 2,243  -> ok
+start      fmtu r1  low-rate run  0.0 s  tail_abandoned 0  first sample 2,264 ms  p50 2,252  -> ok
+start      fmtu r2  low-rate run  0.0 s  tail_abandoned 0  first sample 2,260 ms  p50 2,254  -> ok
+start      fmtu r3  low-rate run  0.0 s  tail_abandoned 0  first sample 2,243 ms  p50 2,246  -> ok
+start      fmtu r4  low-rate run  0.0 s  tail_abandoned 0  first sample 2,274 ms  p50 2,262  -> ok
+b2e20      AUTO r1  low-rate run  0.0 s  tail_abandoned 0  first sample 2,961 ms  p50 2,247  -> ok
+b2e20      AUTO r2  low-rate run  0.0 s  tail_abandoned 0  first sample 2,305 ms  p50 2,240  -> ok
+b2e20      AUTO r3  low-rate run  0.0 s  tail_abandoned 0  first sample 2,889 ms  p50 2,249  -> ok
+b2e20      AUTO r4  low-rate run  0.0 s  tail_abandoned 0  first sample 2,374 ms  p50 2,247  -> ok
+b2e20      fmtu r1  low-rate run  0.0 s  tail_abandoned 0  first sample 2,253 ms  p50 2,252  -> ok
+b2e20      fmtu r2  low-rate run  0.0 s  tail_abandoned 0  first sample 2,256 ms  p50 2,250  -> ok
+b2e20      fmtu r3  low-rate run  0.0 s  tail_abandoned 0  first sample 2,275 ms  p50 2,251  -> ok
+b2e20      fmtu r4  low-rate run  0.0 s  tail_abandoned 0  first sample 2,273 ms  p50 2,242  -> ok
+TOTAL start: 0 collapse(s) in 8 runs
+TOTAL b2e20: 0 collapse(s) in 8 runs
+== S2
+start      AUTO r1  low-rate run  0.0 s  tail_abandoned 0  first sample 2,288 ms  p50 2,327  -> ok
+start      AUTO r2  low-rate run  0.0 s  tail_abandoned 0  first sample 2,271 ms  p50 2,271  -> ok
+start      AUTO r3  low-rate run  0.0 s  tail_abandoned 0  first sample 4,405 ms  p50 2,262  -> ok
+start      AUTO r4  low-rate run  0.0 s  tail_abandoned 0  first sample 2,211 ms  p50 2,262  -> ok
+start      fmtu r1  low-rate run  0.0 s  tail_abandoned 0  first sample 2,393 ms  p50 2,371  -> ok
+start      fmtu r2  low-rate run  0.0 s  tail_abandoned 0  first sample 2,373 ms  p50 2,298  -> ok
+start      fmtu r3  low-rate run  0.0 s  tail_abandoned 0  first sample 2,365 ms  p50 2,308  -> ok
+start      fmtu r4  low-rate run  0.0 s  tail_abandoned 0  first sample 2,398 ms  p50 2,314  -> ok
+b2e20      AUTO r1  low-rate run  0.0 s  tail_abandoned 0  first sample 2,240 ms  p50 2,264  -> ok
+b2e20      AUTO r2  low-rate run  0.1 s  tail_abandoned 0  first sample 3,454 ms  p50 2,390  -> ok
+b2e20      AUTO r3  low-rate run  0.0 s  tail_abandoned 0  first sample 2,214 ms  p50 2,408  -> ok
+b2e20      AUTO r4  low-rate run  0.0 s  tail_abandoned 0  first sample 4,290 ms  p50 2,347  -> ok
+b2e20      fmtu r1  low-rate run  0.0 s  tail_abandoned 0  first sample 2,427 ms  p50 2,284  -> ok
+b2e20      fmtu r2  low-rate run  0.0 s  tail_abandoned 0  first sample 2,417 ms  p50 2,348  -> ok
+b2e20      fmtu r3  low-rate run  0.0 s  tail_abandoned 0  first sample 2,388 ms  p50 2,284  -> ok
+b2e20      fmtu r4  low-rate run  0.0 s  tail_abandoned 0  first sample 3,173 ms  p50 2,344  -> ok
+TOTAL start: 0 collapse(s) in 8 runs
+TOTAL b2e20: 0 collapse(s) in 8 runs
+== undelivered, candidate
+TOTAL undelivered: 0
+== undelivered, 2e200dcf
+TOTAL undelivered: 0
+smoke      AUTO r1  low-rate run  0.0 s  tail_abandoned 0  first sample 2,760 ms  p50 2,451  -> ok
+smoke      AUTO r2  low-rate run  0.0 s  tail_abandoned 0  first sample 2,240 ms  p50 2,296  -> ok
+smoke      AUTO r3  low-rate run  0.0 s  tail_abandoned 0  first sample 3,089 ms  p50 2,324  -> ok
+smoke      fmtu r1  low-rate run  0.0 s  tail_abandoned 0  first sample 2,397 ms  p50 2,351  -> ok
+smoke      fmtu r2  low-rate run  0.0 s  tail_abandoned 0  first sample 2,329 ms  p50 2,280  -> ok
+smoke      fmtu r3  low-rate run  0.0 s  tail_abandoned 0  first sample 2,910 ms  p50 2,374  -> ok
+TOTAL smoke: 0 collapse(s) in 6 runs
