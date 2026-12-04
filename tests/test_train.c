@@ -313,6 +313,66 @@ static void test_start_takes_no_reading_while_its_queue_builds(void) {
     EXPECT_TRUE(ap.state == AP_START);
 }
 
+// A CRUISE draining at 1.5 Mbit/s on S2's 41 ms path, the last round delivering `kept_pct` % of the rate. `n` units go
+// out 100 ms apart from `t0`, a repair `repair_after_ms` after the first (0: none), and each is shown received `rtt_ms`
+// after it went. Returns the queue guard's trips.
+static uint64_t karn_replay(uint64_t* now_io, uint32_t n, uint64_t repair_after_ms, uint64_t rtt_ms, uint64_t kept_pct,
+                            struct ap_pacer* ap) {
+    uint64_t t0 = *now_io;
+    for (uint32_t i = 0; i < n; i++) {
+        uint64_t sent = t0 + ((uint64_t)i * 100U * MS_NS);
+        ap->stamp_ns[ap->units_sent % AP_STAMPS] = sent;
+        ap->units_sent++;
+        if (repair_after_ms != 0) {
+            ap->last_repair_ns = sent + (repair_after_ms * MS_NS); // a hole's repair goes after each unit
+        }
+        ap->last_round_bps = ap->rate_bps * kept_pct / AP_PERCENT;
+        ap_note_held_units(ap, sent + (rtt_ms * MS_NS), ap->units_sent, 1U);
+    }
+    *now_io = t0 + ((uint64_t)n * 100U * MS_NS) + (rtt_ms * MS_NS);
+    return ap->queue_trips;
+}
+
+static void karn_start(struct ap_pacer* ap, uint64_t now) {
+    ap_init(ap, 100000ULL, 1000000000ULL, 0, 41U * MS_NS, 1538U);
+    for (uint64_t back = AP_BUCKETS; back > 0; back--) { // 10 s of the 41 ms path behind it, as on the rig
+        ap_filter_put(&ap->rtt, 41U * MS_NS, now - (back * (AP_RTT_WINDOW_NS / AP_BUCKETS)));
+    }
+    ap_filter_put(&ap->rtt, 41U * MS_NS, now);
+    ap->rtt_samples = 3U;
+    ap->state = AP_CRUISE;
+    ap->phase = AP_PH_CRUISE;
+    ap_filter_reset(&ap->bw, 2031000ULL, ap->rounds);
+    ap->rate_bps = 1523000ULL;
+    ap->draining = false;
+}
+
+static void test_repair_waits_do_not_trip_the_queue_guard(void) {
+    // S2 1 MiB AUTO r1 replay (7fb539cc; 92367ee0 r1 tripped 90 times, DESIGN.md 29.18): while the writer sent 1.5
+    // Mbit/s on a 4 Mbit/s link and it was all delivered, units held behind holes whose repairs went after them read
+    // 450 ms on a 41 ms path; the netem queue was empty. Karn: they do not trip the queue guard.
+    struct ap_pacer ap;
+    uint64_t now = 10U * tt_SECOND;
+    karn_start(&ap, now);
+    EXPECT_EQ_U64(0, karn_replay(&now, 8U, 50U, 450U, 100U, &ap));
+    EXPECT_TRUE(!ap.draining);
+    EXPECT_TRUE(ap.karn_skips >= 8U);
+    EXPECT_EQ_U64(0, ap.karn_fallbacks);
+    // A real queue - units sent after the last repair, 200 ms on 41 - still trips it.
+    karn_start(&ap, now);
+    EXPECT_TRUE(karn_replay(&now, 6U, 0U, 200U, 100U, &ap) >= 1U);
+    EXPECT_TRUE(ap.draining);
+    // So does a writer sending faster than it is delivered (the last round read half its rate): a queue may be
+    // building.
+    karn_start(&ap, now);
+    EXPECT_TRUE(karn_replay(&now, 6U, 50U, 450U, 50U, &ap) >= 1U);
+    // And under repairs that never stop, the guard takes a sample after AP_KARN_STARVE_RTTS round trips without one
+    // (32 x 41 ms = 1.3 s): 20 units 100 ms apart.
+    karn_start(&ap, now);
+    EXPECT_TRUE(karn_replay(&now, 20U, 50U, 450U, 100U, &ap) >= 1U);
+    EXPECT_TRUE(ap.karn_fallbacks >= 1U);
+}
+
 static void test_a_distrusted_start_ends_at_an_estimate(void) {
     // S2 1 MiB AUTO replay (aa394c1e, DESIGN.md 29.15): START with no estimate after the 2 s idle; every round reads
     // 3.8-9.3 Mbit/s on a 4 Mbit/s link while the newest round trip is 88 ms on a 41 ms path - all distrusted, so
@@ -1117,6 +1177,7 @@ int main(void) {
     test_start_takes_no_reading_while_its_queue_builds();
     test_start_does_not_rise_on_a_jump_while_repairs_are_about();
     test_a_distrusted_start_ends_at_an_estimate();
+    test_repair_waits_do_not_trip_the_queue_guard();
     test_one_drain_cuts_btlbw_no_lower_than_half();
     test_the_idle_before_the_first_publish_sets_no_btlbw();
     test_starts_overshoot_cut_stops_at_a_quarter_of_the_start_rate();

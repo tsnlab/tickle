@@ -73,6 +73,9 @@
 #define AP_RTT_MIN_ADVANCE_UNITS \
     4U // a round trip sample is taken only where the watermark moved by at most this many units, or two
        // data datagrams (a unit it moved to by a repair was sent long before it was shown: Karn)
+#define AP_KARN_STARVE_RTTS \
+    32U // the queue guard goes this many round trips without a sample before it takes one Karn
+        // keeps from it (DESIGN.md 29.18): S2's repairs held units up to 1.3 s, 32 x 41 ms
 #define AP_START_HOLD_PCT \
     125U // when START finds the link's rate it holds this share of the best round, not another doubling
 #define AP_DRAIN_MAX_ROUNDS \
@@ -180,6 +183,10 @@ struct ap_pacer {
     uint64_t prev_repair_bytes;   // repairs sent in the previous round ...
     uint64_t prev_round_ns;       // ... and how long that round was
     uint64_t last_repair_ns;      // when a repair last went out
+    uint64_t guard_sample_ns;     // when the queue guard last took a round trip sample (Karn, ap_note_held_units())
+    uint64_t last_round_bps;      // the last full round's delivery rate (not app-limited, not idle), any state
+    uint64_t karn_skips;          // round trip samples kept from the queue guard: their unit went before a repair
+    uint64_t karn_fallbacks;      // ... taken all the same: the guard had none for AP_KARN_STARVE_RTTS round trips
     uint64_t round_first_send_ns; // when the round's first data unit left (0: none yet)
     uint64_t last_probe_ns;       // when a probe last began
     uint64_t round_end_ns;        // the end of the round being scored
@@ -1204,6 +1211,9 @@ static inline void ap_end_round(struct ap_pacer* ctl, uint64_t now) {
     // publish, and BtlBw, at 0, took it.
     bool from_nothing = bandwidth == 0 && round.app_limited;
     bool distrusted = ap_start_distrusts(ctl, &round, now);
+    if (!round.idle && !round.app_limited) {
+        ctl->last_round_bps = round.sample_bps; // Karn's rule for the queue guard reads it (ap_note_held_units())
+    }
     if (distrusted && !round.idle && !round.app_limited && bandwidth == 0 && ap_reads_own_queue(ctl)) {
         // A distrusted reading still gives START an estimate when it has none, at most half its rate (DESIGN.md 29.15):
         // without one START held 8 Mbit/s for 1.7 s on S2's 4 Mbit/s link while every round was distrusted - a stale
@@ -1294,6 +1304,30 @@ static inline void ap_note_held_units(struct ap_pacer* ctl, uint64_t now, uint64
     }
     if (idx >= ctl->train_unit_lo && idx < ctl->train_unit_hi) {
         return; // a unit of a packet train: it waited behind the train's own burst, which is no standing queue
+    }
+    // Karn's rule for the queue guard (2.3.0, DESIGN.md 29.18): a unit sent before the writer's last repair may have
+    // waited at the reader behind the hole that repair filled, and its round trip is that wait, not a queue. On the
+    // rig's S2 1 MiB AUTO collapses (7fb539cc r1, 92367ee0 r1: 90 trips) the guard drained on 130-660 ms round trips on
+    // a 41 ms path while the netem queue was empty - units held behind holes whose repairs took up to 1.3 s - and BtlBw
+    // fell to 0.17-1 Mbit/s until the send ring dropped samples. RTprop's minimum filter still takes the sample. A
+    // guard that has had none for AP_KARN_STARVE_RTTS round trips takes it all the same: under loss that never stops, a
+    // real queue (START's overshoot on S1, 12 ms: 0.38 s) is not left unseen.
+    // Only while the link delivers what is sent (the last round read AP_APP_LIMITED_PCT of the rate or more): a writer
+    // sending faster than it is delivered can be building a queue, and its samples are the guard's
+    // (test_adaptive_pacing's two readers at 4 Mbit/s: without this their mean queue went 19 -> 41 ms).
+    bool keeping_up =
+        ctl->last_round_bps != 0 && ctl->last_round_bps * AP_PERCENT >= ctl->rate_bps * AP_APP_LIMITED_PCT;
+    if (sent_ns < ctl->last_repair_ns && keeping_up) {
+        if (ctl->guard_sample_ns == 0) {
+            ctl->guard_sample_ns = now;
+        }
+        if (now - ctl->guard_sample_ns < AP_KARN_STARVE_RTTS * ap_max_u64(ap_rtprop_ns(ctl), AP_MIN_ROUND_NS)) {
+            ctl->karn_skips++;
+            return;
+        }
+        ctl->karn_fallbacks++; // starved: every sample goes to the guard until one Karn allows comes again
+    } else {
+        ctl->guard_sample_ns = now;
     }
     ctl->recent_rtt[ctl->recent_n % AP_RECENT_RTTS] = rtt_ns;
     ctl->recent_n++;

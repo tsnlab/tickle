@@ -1386,3 +1386,31 @@ counted). `test_adaptive_pacing` passes unchanged; against aa394c1e: S1-like 1 %
 7,408, the rise after the step 1,022 -> 2,398 ms (two readers) and 606 ms (three, unchanged). algosim (10 seeds, every
 cell at 128 KiB and 1 MiB): p50, p99 and max identical to aa394c1e in every cell, no undelivered sample - the model gives
 START no round trip, so neither part acts there.
+
+### 29.18 Karn's rule for the queue guard (branch `ab/algo-2.3-karn`)
+
+29.17's pcaps showed the S2 1 MiB AUTO collapse fed by the queue guard: 130-660 ms round trips on a 41 ms path, the
+netem queue empty, the samples being units held at the reader behind holes whose repairs went after them. Fix 1
+(drainfix, 92367ee0) froze the max filter on own-paced drain rounds; on the rig it collapsed as often (1 in 6 each), cost
+P5a 1 MiB AUTO p50 846 -> 883 ms (CycloneDDS 842) and tails on P4, P6 and P7, and its collapse ran through 90 guard trips.
+It is dropped.
+
+**Fix 2 (pacing_adaptive.h, ADAPTIVE only).** In ap_note_held_units() a round trip sample whose unit went before the
+writer's last repair (last_repair_ns) does not go to the queue guard (RTprop's minimum filter still takes it), while the
+link delivers what is sent - the last full round read AP_APP_LIMITED_PCT of the rate or more (last_round_bps, kept for
+every full round). A writer sending faster than it is delivered may be building a queue, and its samples stay the
+guard's: without that condition `test_adaptive_pacing`'s two readers (4 Mbit/s, 40 packets, constant overflow) went from
+a 19.2 to a 40.6 ms mean queue. And a guard that has had no sample for AP_KARN_STARVE_RTTS = 32 round trips (at least
+AP_MIN_ROUND_NS each) takes every sample again until one Karn allows comes - the fallback for a real queue under losses
+that never stop. N = 32: on S2 (41 ms) it is 1.3 s, the longest repair wait the pcaps showed (gap seen -> repair
+arrived max 1.24 s; a watermark dwell of 1.3 s), so none of those reaches the guard; on S1 (12 ms) it delays a queue
+under continuous loss by at most 0.38 s, and at S1's 1 % loss a sample Karn allows comes far more often than that.
+Counters: karn_skips, karn_fallbacks (not yet in RESULT; the rig reads rate_queue_trips).
+
+test_train test_repair_waits_do_not_trip_the_queue_guard replays S2 r1: units held 450 ms behind repairs sent after them,
+the link keeping up - no trip, no drain (3 trips without the rule); a real queue (200 ms, no repair) trips; so does a
+writer delivered at half its rate; and 20 tainted samples 100 ms apart reach the fallback and trip. `test_adaptive_pacing`
+passes unchanged; against 7fb539cc: tc S2 p50 2,841 -> 2,639 ms, max 9,692 -> 4,252, queue trips 186 -> 93 (repairs 705
+-> 1,492, mean queue 12.6 -> 23.1 ms); S1-like 1 % loss p50 2,302 -> 2,319, max 2,328 -> 2,402; tc S1 unchanged; two
+readers p50 4,786 -> 4,856, max 5,024 -> 6,550 (one sample fewer), queue 19.2 -> 18.4 ms; the rise after the step 1,022 ->
+451 ms (two readers) and 606 -> 2,650 ms (three), within the 5 s bound.
