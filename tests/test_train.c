@@ -990,6 +990,38 @@ static void test_lost_trains_do_not_stop_trains(void) {
     destroy_adaptive();
 }
 
+static void test_repairs_on_their_way_are_not_delivery(void) {
+    // P5b 1 MiB (DESIGN.md 29.14): after a 30 -> 10 Mbit/s step a burst of 100 units was lost and resent; the reader's
+    // next ACKNACK left them out of its bitmap (repairs on their way) and the count read them held - one ACKNACK, 100
+    // units, 23-31 Mbit/s on a 10 Mbit/s link. Units this writer resent count once the watermark passes them.
+    create_adaptive(tt_RATE_CONTROL_ADAPTIVE);
+    uint32_t first = pub.seq_no + 1U;
+    publish_and_send(); // 256 KiB: about 180 units
+    struct tt_PeerAck* ack = find_peer_ack(&pub, PEER_ID, PEER_ENTITY);
+    ack->train_open = false;
+    rate_acknack(&node, PEER_IP, PEER_ID, ack, first + 20U, first + 20U, 0); // the baseline: 20 units, the 21st lost
+    uint64_t base = node.rate[0].held_units;
+    for (uint32_t unit = first + 20U; unit < first + 120U; unit++) { // the burst, resent to this reader
+        struct tt_LargeRepair* slot = large_repair_slot(&node, unit);
+        *slot = (struct tt_LargeRepair) {.seq_no = unit, .entity_id = pub.endpoint.entity_id, .context_id = PEER_ID};
+        node.large.repairs_live++;
+    }
+    uint64_t bitmap[3] = {0}; // positions 0..191 told, none named: the burst left out, the rest received
+    bitmap[2] = 1ULL << 63;   // the last word's top bit named, so the whole window is told
+    uint32_t old = rate_units_held(first + 20U, bitmap, 3);
+    uint32_t shown = rate_units_held_shown(&node, &pub, PEER_ID, first + 20U, bitmap, 3, NULL, PEER_IP);
+    EXPECT_EQ_U32(100, old - shown);
+    rate_acknack(&node, PEER_IP, PEER_ID, ack, shown, first + 20U, 0);
+    EXPECT_EQ_U64(base + (shown - (first + 20U)), node.rate[0].held_units); // the 90-odd received, not the 100
+    // The watermark passes them: counted then.
+    rate_acknack(&node, PEER_IP, PEER_ID, ack, first + 120U + (shown - (first + 20U)), first + 120U, 0);
+    EXPECT_TRUE(node.rate[0].held_units > base + 100U);
+    for (uint32_t unit = first + 20U; unit < first + 120U; unit++) {
+        large_repair_free(&node, large_repair_slot(&node, unit));
+    }
+    destroy_adaptive();
+}
+
 static void test_no_train_off_an_adaptive_link_or_for_a_short_sample(void) {
     create_adaptive(tt_RATE_CONTROL_OFF);
     publish_and_send();
@@ -1146,6 +1178,7 @@ int main(void) {
     test_a_retrain_at_fragment_256_and_its_misses_apart();
     test_a_reader_that_answered_is_never_skipped();
     test_lost_trains_do_not_stop_trains();
+    test_repairs_on_their_way_are_not_delivery();
     if (test_failures != 0) {
         printf("test_train: %d check(s) failed\n", test_failures);
         return 1;
