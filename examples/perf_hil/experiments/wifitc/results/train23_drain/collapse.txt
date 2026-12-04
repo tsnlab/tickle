@@ -1,0 +1,12 @@
+TOTAL drain: 0 collapse(s) in 6 runs
+TOTAL 7fb539cc: 0 collapse(s) in 6 runs
+drain      AUTO r1  low-rate run  2.7 s  tail_abandoned 1  first sample 2,269 ms  p50 3,919  -> COLLAPSE
+7fb539cc   AUTO r3  low-rate run  0.0 s  tail_abandoned 1  first sample 2,502 ms  p50 2,967  -> COLLAPSE
+TOTAL drain: 1 collapse(s) in 12 runs
+TOTAL 7fb539cc: 1 collapse(s) in 12 runs
+undelivered drain:
+S2 rl1m AUTO r1: 1 undelivered (published 15, delivered 14, pre-match 0)
+TOTAL undelivered: 1
+undelivered a7:
+S2 rl1m AUTO r3: 1 undelivered (published 15, delivered 14, pre-match 0)
+TOTAL undelivered: 1
