@@ -313,6 +313,59 @@ static void test_start_takes_no_reading_while_its_queue_builds(void) {
     EXPECT_TRUE(ap.state == AP_START);
 }
 
+// A CRUISE draining at 2.1 Mbit/s on S2's 4 Mbit/s link (41 ms path) for `rounds` rounds of 100 ms; each round
+// delivers `pct` % of what the drain sent, and (trips) the queue guard trips on round trips that are repair waits.
+// Returns BtlBw after.
+static uint64_t drain_rounds(uint32_t rounds, uint64_t pct, bool trips) {
+    struct ap_pacer ap;
+    uint64_t now = 10U * tt_SECOND;
+    ap_init(&ap, 100000ULL, 1000000000ULL, 0, 41U * MS_NS, 1538U);
+    ap_filter_put(&ap.rtt, 41U * MS_NS, now);
+    ap.state = AP_CRUISE;
+    ap.phase = AP_PH_CRUISE;
+    ap_filter_reset(&ap.bw, 2113000ULL, ap.rounds);
+    ap.draining = true;
+    ap.rate_bps = 2113000ULL * AP_DRAIN_GAIN_PCT / AP_PERCENT;
+    ap_round_begin(&ap, now);
+    for (uint32_t round = 0; round < rounds; round++) {
+        uint64_t sent = ap.rate_bps * 100U / 8000U; // bytes the drain sends in 100 ms
+        ap.draining = true;                         // a drain that does not end: the guard trips again and again
+        ap.drain_rounds = 0;
+        if (trips) {
+            for (uint32_t i = 0; i < AP_RECENT_RTTS; i++) {
+                ap.recent_rtt[i] = 450U * MS_NS; // 409 ms over RTprop: a hole's repair wait, read as queue
+            }
+            ap.recent_n = AP_RECENT_RTTS;
+            ap.queue_over = AP_QUEUE_TRIPS - 1U;
+            ap.round_sent = sent;
+            ap.delivered = ap.round_delivered + (sent * pct / AP_PERCENT);
+            ap_queue_guard(&ap, now + (100U * MS_NS));
+        }
+        s1_round(&ap, now, 100U, sent * pct / AP_PERCENT, sent, 0U);
+        now += 100U * MS_NS;
+        ap_round_begin(&ap, now);
+    }
+    return ap_btlbw_bps(&ap);
+}
+
+static void test_a_drain_that_reads_what_it_sends_does_not_lower_btlbw(void) {
+    // S2 1 MiB AUTO replay (7fb539cc and f0985441 collapses, DESIGN.md 29.17): each drain round sent 0.75 x BtlBw and
+    // read just that, and BtlBw followed it down - 2.1 -> 0.17 Mbit/s in 20 s, the send ring dropping samples. A drain
+    // round that read what it sent does not age BtlBw down through the max filter. A queue trip still cuts it, as
+    // before, no lower than the drain's floor (half where the drain began): that cut is what brings an over-read BtlBw
+    // back to the link (test_adaptive_pacing's two readers: taken away too, their mean queue went 19.2 -> 22.4 ms).
+    uint64_t before = 2113000ULL;
+    uint64_t filter_only = drain_rounds(40U, 100U, false);
+    uint64_t with_trips = drain_rounds(10U, 100U, true);
+    printf("test_train: a drain reading what it sends, BtlBw %llu -> %llu (40 rounds), %llu (10 trips)\n",
+           (unsigned long long)before, (unsigned long long)filter_only, (unsigned long long)with_trips);
+    EXPECT_TRUE(filter_only * 4U >= before * 3U);           // within 25 %
+    EXPECT_TRUE(with_trips * AP_DRAIN_FLOOR_DIV >= before); // the drain's floor holds
+    // A drain round that read well under what it sent is the link's reading, and lowers BtlBw as before.
+    uint64_t slower = drain_rounds(40U, 40U, false);
+    EXPECT_TRUE(slower * 2U < before);
+}
+
 static void test_a_distrusted_start_ends_at_an_estimate(void) {
     // S2 1 MiB AUTO replay (aa394c1e, DESIGN.md 29.15): START with no estimate after the 2 s idle; every round reads
     // 3.8-9.3 Mbit/s on a 4 Mbit/s link while the newest round trip is 88 ms on a 41 ms path - all distrusted, so
@@ -1117,6 +1170,7 @@ int main(void) {
     test_start_takes_no_reading_while_its_queue_builds();
     test_start_does_not_rise_on_a_jump_while_repairs_are_about();
     test_a_distrusted_start_ends_at_an_estimate();
+    test_a_drain_that_reads_what_it_sends_does_not_lower_btlbw();
     test_one_drain_cuts_btlbw_no_lower_than_half();
     test_the_idle_before_the_first_publish_sets_no_btlbw();
     test_starts_overshoot_cut_stops_at_a_quarter_of_the_start_rate();

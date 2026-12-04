@@ -835,6 +835,18 @@ static inline uint64_t ap_delivery_rate_bps(const struct ap_pacer* ctl, uint64_t
     return elapsed != 0 ? (bytes * AP_BITS_PER_BYTE * AP_NS_PER_SECOND) / elapsed : 0;
 }
 
+// Whether a reading of `sample_bps` comes from a round the writer itself paced below BtlBw - a drain - and shows the
+// link carrying what was sent (2.3.0, DESIGN.md 29.17). Such a reading says what the drain allowed, not what the link
+// takes, and the max filter does not take it (ap_end_round()): on the rig's S2 1 MiB AUTO each drain round sent at
+// 0.75 x BtlBw, read just that, and BtlBw followed it down 2.1 -> 0.17 Mbit/s in 20 s - the queue guard tripping on
+// round trips that were repair waits (the netem queue was empty) - until the send ring dropped samples. A queue trip
+// still cuts BtlBw to such a reading, no lower than the drain's floor (ap_queue_guard()): that cut is what brings an
+// over-read BtlBw back to the link. A reading well under the rate sent (under AP_APP_LIMITED_PCT of it) is the link's.
+static inline bool ap_own_paced(const struct ap_pacer* ctl, uint64_t sample_bps) {
+    return ctl->state == AP_CRUISE && (ctl->draining || ctl->phase == AP_PH_DRAIN) && ctl->rate_bps != 0 &&
+           sample_bps * AP_PERCENT >= ctl->rate_bps * AP_APP_LIMITED_PCT;
+}
+
 // The queue guard, at each round trip sample: the least of the latest AP_RECENT_RTTS samples over the least ever seen
 // is the queue. (One sample is not read: a unit shown delivered by a repair that closed a gap was sent long before it
 // was shown, and reads as a long round trip; the least of a few does not.) Over the target AP_QUEUE_TRIPS evaluations
@@ -1204,6 +1216,9 @@ static inline void ap_end_round(struct ap_pacer* ctl, uint64_t now) {
     // publish, and BtlBw, at 0, took it.
     bool from_nothing = bandwidth == 0 && round.app_limited;
     bool distrusted = ap_start_distrusts(ctl, &round, now);
+    // A drain round that read what it sent does not age BtlBw down: it is application-limited as far as the max filter
+    // is concerned (ap_own_paced(), DESIGN.md 29.17).
+    bool own_paced = !round.app_limited && round.sample_bps < bandwidth && ap_own_paced(ctl, round.sample_bps);
     if (distrusted && !round.idle && !round.app_limited && bandwidth == 0 && ap_reads_own_queue(ctl)) {
         // A distrusted reading still gives START an estimate when it has none, at most half its rate (DESIGN.md 29.15):
         // without one START held 8 Mbit/s for 1.7 s on S2's 4 Mbit/s link while every round was distrusted - a stale
@@ -1212,7 +1227,8 @@ static inline void ap_end_round(struct ap_pacer* ctl, uint64_t now) {
         ap_filter_put(&ctl->bw, ap_min_u64(round.sample_bps, ctl->rate_bps / 2U), ctl->rounds);
         bandwidth = ap_btlbw_bps(ctl);
     }
-    if (!round.idle && !from_nothing && !distrusted && (!round.app_limited || round.sample_bps > bandwidth || !quiet)) {
+    if (!round.idle && !from_nothing && !distrusted && !own_paced &&
+        (!round.app_limited || round.sample_bps > bandwidth || !quiet)) {
         // The quiet round between two samples (nothing to send, little read) does not age the filter: it did, and a
         // 128 KiB sample every 4 s on S1 left BtlBw 0 in 10 rounds (Pi quick test 6).
         ctl->rounds++;

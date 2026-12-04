@@ -1386,3 +1386,38 @@ counted). `test_adaptive_pacing` passes unchanged; against aa394c1e: S1-like 1 %
 7,408, the rise after the step 1,022 -> 2,398 ms (two readers) and 606 ms (three, unchanged). algosim (10 seeds, every
 cell at 128 KiB and 1 MiB): p50, p99 and max identical to aa394c1e in every cell, no undelivered sample - the model gives
 START no round trip, so neither part acts there.
+
+### 29.17 The S2 1 MiB AUTO collapse that loses samples, and the drain decay (branch `ab/algo-2.3-drainfix`)
+
+7fb539cc collapsed once in about 21 S2 1 MiB AUTO runs on the rig (ocres A/B r1: 3 samples dropped from the send ring,
+max 18.6 s); f0985441 once too (r3: 4 dropped, 20.8 s). From both runs' pcaps (~/claude_reports/S2_COLLAPSE_PCAP_2026-12-04.txt
+on the PC, script collapse_an.py):
+
+1. A loss burst at a sample's start (after the 1.6-1.7 s idle between samples - the long app-limited rounds) tripped the
+   drop guard: BtlBw 4,063 -> 2,031 kbit/s, and a drain.
+2. The queue guard then read round trips of 130-660 ms on a 41 ms path as queue. They were not: the netem queue holds at
+   most ~123 ms, and the writer, at 0.5-2 Mbit/s on 4, had none - the reader-side queue (back-to-back position in the
+   writer's capture) p90 under 10 ms in 18 of 26 (7fb539cc) and 56 of 63 (f0985441) drain rounds. The samples are the
+   age of units held behind holes still being repaired (gap seen -> repair arrived p50 46-49 ms, p90 215-432 ms, max
+   1.2 s; the reader's re-ask after a lost repair p50 814 ms on 7fb539cc) - and the sampler stamps a unit ~55 above the
+   reader's watermark (the pooled count), with no Karn check on the unit itself.
+3. Each drain round sent 0.75-0.81 x BtlBw and read just that; the max filter took the lower reading as rounds aged the
+   higher out, and BtlBw followed: f0985441 2,113 -> 1,250 -> 939 -> 539 -> 269 -> 171 kbit/s from 9.6 to 29 s, the drain
+   never ending. Under ~0.5 Mbit/s a 1 MiB sample takes over 16 s, and the send ring dropped the samples behind it.
+
+Offline check of a receiver-side ("stage 0") signal: a one-way delay would have refused most of these drains (above), and
+the receiver-timed delivery rate kept pace with the send rate throughout (0.12-1.8 Mbit/s, never short) - but the wire
+carries no per-datagram send time (the data header's "timestamp" counts units), so it needs a wire change.
+
+**Fix 1 (pacing_adaptive.h, ADAPTIVE only).** A CRUISE drain round that read at least AP_APP_LIMITED_PCT of the rate it
+sent at is application-limited as far as the max filter is concerned (ap_own_paced()): it neither puts its reading nor
+ages the filter. A reading well under the rate sent is the link's, and is taken as before. A queue trip still cuts BtlBw
+to the round's delivery, no lower than the drain's floor (half where the drain began): taken away too, that cut no longer
+brought an over-read BtlBw back to the link - `test_adaptive_pacing`'s two readers' mean queue 19.2 -> 22.4 ms, over its
+20 ms bound. Fix 2 (Karn's rule for the queue guard's samples) is held.
+
+test_train test_a_drain_that_reads_what_it_sends_does_not_lower_btlbw: 40 drain rounds reading what they send leave BtlBw
+at 2.11 Mbit/s (2.11 -> 0.50 without the rule); ten trips within one drain stop at the floor, 1.06; a drain reading 40 %
+of what it sends still lowers BtlBw. `test_adaptive_pacing` passes unchanged; against 7fb539cc its tc S2 max 9,692 ->
+7,156 ms, two readers unchanged (19.2 ms), the rise after the step 1,022 -> 1,547 ms (two readers) and 606 -> 2,191 ms
+(three), both within the 5 s bound.
