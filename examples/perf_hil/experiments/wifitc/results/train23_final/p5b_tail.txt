@@ -1,0 +1,6 @@
+| cell | arm | cand runs: p50 / p99 / max ms | bdec801c runs: p50 / p99 / max | tail flag |
+|---|---|---|---|---|
+| P5b 1 MiB | AUTO | 3: 847 / 980 / 1,005 | 7: 881 / 1,500 / 1,952 | - |
+| P5b 1 MiB | fmtu | 3: 880 / 1,505 / 1,512 | 7: 882 / 1,564 / 2,253 | - |
+
+TAIL FLAGS: none
