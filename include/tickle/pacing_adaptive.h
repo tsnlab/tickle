@@ -76,6 +76,8 @@
 #define AP_KARN_STARVE_RTTS \
     32U // the queue guard goes this many round trips without a sample before it takes one Karn
         // keeps from it (DESIGN.md 29.18): S2's repairs held units up to 1.3 s, 32 x 41 ms
+#define AP_KARN_AFTER_SAMPLES \
+    (AP_RECENT_RTTS + AP_QUEUE_TRIPS - 1U) // Karn applies once the guard has taken this many: enough to trip once
 #define AP_START_HOLD_PCT \
     125U // when START finds the link's rate it holds this share of the best round, not another doubling
 #define AP_DRAIN_MAX_ROUNDS \
@@ -217,8 +219,8 @@ struct ap_pacer {
     uint32_t drain_rounds;               // rounds this drain has lasted
     uint32_t queue_over;                 // consecutive rounds over the queue target
     uint64_t recent_rtt[AP_RECENT_RTTS]; // the last round trip samples, newest overwriting oldest
-    uint32_t recent_n;                   // samples taken, saturating at AP_RECENT_RTTS
-    uint64_t units_sent;                 // data units sent, originals only (a repair is not a new unit)
+    uint32_t recent_n;   // samples the queue guard has taken (the newest is recent_rtt[(recent_n - 1) % ...])
+    uint64_t units_sent; // data units sent, originals only (a repair is not a new unit)
     uint64_t mark_units; // the watermarks, pooled, less jump_units (cumulative): what is certainly received
     uint64_t held_units; // data units shown received, pooled, less jump_units (cumulative)
     uint64_t
@@ -1317,7 +1319,10 @@ static inline void ap_note_held_units(struct ap_pacer* ctl, uint64_t now, uint64
     // (test_adaptive_pacing's two readers at 4 Mbit/s: without this their mean queue went 19 -> 41 ms).
     bool keeping_up =
         ctl->last_round_bps != 0 && ctl->last_round_bps * AP_PERCENT >= ctl->rate_bps * AP_APP_LIMITED_PCT;
-    if (sent_ns < ctl->last_repair_ns && keeping_up) {
+    // And only once the guard has taken the samples it needs to trip at all (2.3.0, DESIGN.md 29.19): withheld from the
+    // start, a link's first sample went out at 1.7-1.9 x S2's 4 Mbit/s link for 1.7 s with the guard silent (9b8e807e
+    // r4: one sample taken at 0.23 s, none again until 13.1 s; that sample took 10.3 s).
+    if (sent_ns < ctl->last_repair_ns && keeping_up && ctl->recent_n >= AP_KARN_AFTER_SAMPLES) {
         if (ctl->guard_sample_ns == 0) {
             ctl->guard_sample_ns = now;
         }

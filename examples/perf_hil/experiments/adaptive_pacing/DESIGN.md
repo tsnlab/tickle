@@ -1414,3 +1414,16 @@ passes unchanged; against 7fb539cc: tc S2 p50 2,841 -> 2,639 ms, max 9,692 -> 4,
 -> 1,492, mean queue 12.6 -> 23.1 ms); S1-like 1 % loss p50 2,302 -> 2,319, max 2,328 -> 2,402; tc S1 unchanged; two
 readers p50 4,786 -> 4,856, max 5,024 -> 6,550 (one sample fewer), queue 19.2 -> 18.4 ms; the rise after the step 1,022 ->
 451 ms (two readers) and 606 -> 2,650 ms (three), within the 5 s bound.
+
+### 29.19 Karn waits for the guard's first samples on a link (branch `ab/algo-2.3-karn2`)
+
+The rig's Karn A/B (9b8e807e against 7fb539cc, TRAIN23_AB_KARN_2026-12-05.md) had one S2 1 MiB AUTO run at 10.3 s (r4).
+- **What happened:** its first sample went out at 6-7.6 Mbit/s on the 4 Mbit/s link for 1.7 s, BtlBw over-read from units held behind repairs.
+- **Why the guard was silent:** it took one sample at 0.23 s and then none until 13.1 s. Karn withheld the repair-following samples that, on 7fb539cc, trip the guard within the first sample (384 ms at 0.5 s, 570 ms at 0.8 s). The round counted as keeping up only because its own reading was over-read.
+- **Why the fallback didn't help:** the 32-round-trip fallback is checked only when a candidate sample arrives, and few arrive while the watermark jumps.
+
+**The change.** Karn applies only once the guard has taken AP_KARN_AFTER_SAMPLES = AP_RECENT_RTTS + AP_QUEUE_TRIPS - 1 = 3 samples on the link (`recent_n`), the fewest with which it can trip once. "After the first accepted sample" would not have changed r4, which had taken one. A link's first sample thus gets 7fb539cc's guard, imprecise as it is. The over-read delivery itself needs a receiver-timed rate (WIRE_EXT_DESIGN_2026-12-04.md).
+
+**Tests:**
+- `test_train test_repair_waits_do_not_trip_the_queue_guard`: a guard with fewer than 3 samples takes repair-following 450 ms samples and trips. Without the change Karn skips all 3 and it does not trip.
+- `test_adaptive_pacing`: passes, with numbers identical to 9b8e807e. Its link model's guard has its first samples before any repair.

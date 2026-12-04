@@ -340,6 +340,10 @@ static void karn_start(struct ap_pacer* ap, uint64_t now) {
     }
     ap_filter_put(&ap->rtt, 41U * MS_NS, now);
     ap->rtt_samples = 3U;
+    ap->recent_n = AP_KARN_AFTER_SAMPLES; // a guard past the link's start (its window refilled by the replay)
+    for (uint32_t i = 0; i < AP_RECENT_RTTS; i++) {
+        ap->recent_rtt[i] = 41U * MS_NS;
+    }
     ap->state = AP_CRUISE;
     ap->phase = AP_PH_CRUISE;
     ap_filter_reset(&ap->bw, 2031000ULL, ap->rounds);
@@ -366,6 +370,12 @@ static void test_repair_waits_do_not_trip_the_queue_guard(void) {
     // building.
     karn_start(&ap, now);
     EXPECT_TRUE(karn_replay(&now, 6U, 50U, 450U, 50U, &ap) >= 1U);
+    // A link's start (DESIGN.md 29.19, 9b8e807e S2 r4): before the guard has taken the samples it needs to trip, a
+    // repair-following sample still goes to it - the first sample's queue is not left unseen.
+    karn_start(&ap, now);
+    ap.recent_n = 0;
+    EXPECT_TRUE(karn_replay(&now, AP_KARN_AFTER_SAMPLES, 50U, 450U, 100U, &ap) >= 1U);
+    EXPECT_EQ_U64(0, ap.karn_skips);
     // And under repairs that never stop, the guard takes a sample after AP_KARN_STARVE_RTTS round trips without one
     // (32 x 41 ms = 1.3 s): 20 units 100 ms apart.
     karn_start(&ap, now);
