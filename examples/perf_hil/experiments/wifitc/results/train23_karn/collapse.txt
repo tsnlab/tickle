@@ -1,0 +1,8 @@
+TOTAL karn: 0 collapse(s) in 6 runs
+TOTAL 7fb539cc: 0 collapse(s) in 6 runs
+TOTAL karn: 0 collapse(s) in 12 runs
+TOTAL 7fb539cc: 0 collapse(s) in 12 runs
+undelivered karn:
+TOTAL undelivered: 0
+undelivered a7:
+TOTAL undelivered: 0
