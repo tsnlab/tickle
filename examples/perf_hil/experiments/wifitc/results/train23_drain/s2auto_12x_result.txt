@@ -1,0 +1,39 @@
+7fb539cc   AUTO r1  low-rate run  0.0 s  tail_abandoned 0  first sample 5,384 ms  p50 2,297  -> ok (slow first sample)
+7fb539cc   AUTO r1  low-rate run  0.0 s  tail_abandoned 0  first sample 3,439 ms  p50 2,393  -> ok
+7fb539cc   AUTO r1  low-rate run  0.0 s  tail_abandoned 0  first sample 3,198 ms  p50 2,320  -> ok
+7fb539cc   AUTO r1  low-rate run  0.0 s  tail_abandoned 0  first sample 2,250 ms  p50 2,247  -> ok
+7fb539cc   AUTO r2  low-rate run  0.0 s  tail_abandoned 0  first sample 2,289 ms  p50 2,382  -> ok
+7fb539cc   AUTO r3  low-rate run  0.0 s  tail_abandoned 0  first sample 2,242 ms  p50 2,220  -> ok
+7fb539cc   AUTO r4  low-rate run  0.0 s  tail_abandoned 0  first sample 2,765 ms  p50 2,295  -> ok
+7fb539cc   AUTO r5  low-rate run  0.0 s  tail_abandoned 0  first sample 3,555 ms  p50 2,358  -> ok
+7fb539cc   AUTO r6  low-rate run  0.0 s  tail_abandoned 0  first sample 3,270 ms  p50 2,342  -> ok
+7fb539cc   AUTO r7  low-rate run  0.0 s  tail_abandoned 0  first sample 2,353 ms  p50 2,316  -> ok
+7fb539cc   AUTO r8  low-rate run  0.0 s  tail_abandoned 0  first sample 2,387 ms  p50 2,372  -> ok
+7fb539cc   AUTO r9  low-rate run  2.1 s  tail_abandoned 0  first sample 4,473 ms  p50 2,264  -> ok
+bdec801c   AUTO r1  low-rate run  0.0 s  tail_abandoned 0  first sample 10,410 ms  p50 2,357  -> ok (slow first sample)
+bdec801c   AUTO r1  low-rate run  0.0 s  tail_abandoned 0  first sample 6,365 ms  p50 2,575  -> ok (slow first sample)
+bdec801c   AUTO r1  low-rate run  0.0 s  tail_abandoned 0  first sample 3,384 ms  p50 2,329  -> ok
+bdec801c   AUTO r1  low-rate run  0.0 s  tail_abandoned 0  first sample 2,215 ms  p50 2,331  -> ok
+bdec801c   AUTO r2  low-rate run  0.0 s  tail_abandoned 0  first sample 4,919 ms  p50 2,506  -> ok
+bdec801c   AUTO r3  low-rate run  0.0 s  tail_abandoned 0  first sample 3,405 ms  p50 2,411  -> ok
+bdec801c   AUTO r4  low-rate run  0.0 s  tail_abandoned 0  first sample 6,344 ms  p50 2,592  -> ok (slow first sample)
+bdec801c   AUTO r5  low-rate run  1.9 s  tail_abandoned 0  first sample 11,078 ms  p50 2,764  -> ok (slow first sample)
+bdec801c   AUTO r6  low-rate run  3.8 s  tail_abandoned 0  first sample 3,690 ms  p50 2,513  -> COLLAPSE
+bdec801c   AUTO r7  low-rate run  0.0 s  tail_abandoned 0  first sample - ms  p50 2,258  -> ok
+bdec801c   AUTO r8  low-rate run  0.0 s  tail_abandoned 0  first sample 3,083 ms  p50 2,456  -> ok
+bdec801c   AUTO r9  low-rate run  3.3 s  tail_abandoned 0  first sample 2,922 ms  p50 2,612  -> COLLAPSE
+TOTAL 7fb539cc: 0 collapse(s) in 12 runs
+TOTAL bdec801c: 2 collapse(s) in 12 runs
+undelivered a7:
+TOTAL undelivered: 0
+undelivered bdec:
+TOTAL undelivered: 0
+| cell | arm | cand runs: p50 / p99 / max ms | bdec801c runs: p50 / p99 / max | tail flag |
+|---|---|---|---|---|
+| S2 1 MiB | AUTO | 12: 2,310 / 4,727 / 5,384 | 12: 2,419 / 12,279 / 15,723 | - |
+
+| cell | cand AUTO | cand fmtu | CycloneDDS | Fast DDS | p99 / max vs both DDS |
+|---|---|---|---|---|---|
+| S2 1 MiB | 2,310 / 4,727 / 5,384 | - | 3,802 / 4,611 / 4,611 | 27,152 / 31,196 / 31,196 | - |
+
+TAIL FLAGS: none
