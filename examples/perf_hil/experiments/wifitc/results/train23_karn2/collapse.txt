@@ -1,0 +1,14 @@
+TOTAL karn2: 0 collapse(s) in 6 runs
+TOTAL karn: 0 collapse(s) in 6 runs
+TOTAL 7fb539cc: 0 collapse(s) in 6 runs
+karn       AUTO r7  low-rate run  4.8 s  tail_abandoned 0  first sample 7,793 ms  p50 2,316  -> COLLAPSE
+TOTAL karn2: 0 collapse(s) in 15 runs
+TOTAL karn: 1 collapse(s) in 15 runs
+TOTAL 7fb539cc: 0 collapse(s) in 15 runs
+undelivered karn2:
+TOTAL undelivered: 0
+undelivered karn:
+P7 rl1m fmtu r3: 1 undelivered (published 45, delivered 44, pre-match 0)
+TOTAL undelivered: 1
+undelivered a7:
+TOTAL undelivered: 0
