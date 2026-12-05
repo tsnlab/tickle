@@ -3769,6 +3769,78 @@ static void test_wifi_repair_timing_keeps_the_default_rule_for_a_large_writer(vo
     EXPECT_TRUE(!repair_timing_times(&ctx, &proxy)); // and past the back-off, not
 }
 
+// --- repair timing, part 3 (2026-12-05, REPAIR_TIMING_128K_2026-12-05.md) ------------------------------------------
+
+// Whether the reader, answering a HEARTBEAT that asks (answer_ack_request()) `heartbeat_after` after its last request
+// for a unit that never arrives, names that unit - on an ADAPTIVE link (`adaptive`) or not. The path's least repair
+// transit is 40 ms and its in-flight window 400 ms (transit srtt 300 ms + 4 x 25 ms).
+static bool reader_names_lost_repair(bool adaptive, uint64_t heartbeat_after) {
+    init_pair_with(200U * 1024U, RELIABLE_KEEP_LAST, PAIR_UNICAST, NULL);
+    sim_start(0);
+    sim_unit_drops[0].index = 20;
+    sim_unit_drops[0].copies = 250; // never arrives: its original and every repair
+    EXPECT_EQ_INT(tt_RET_OK, sim_publish(1, tt_SECOND));
+    uint64_t until = test_mock_now + (200U * tt_MILLISECOND);
+    while (test_mock_now < until && sim_step()) {
+    }
+    struct tt_WriterProxy* proxy = find_writer_proxy(&sub, SENDER_ID, pub.endpoint.entity_id);
+    EXPECT_TRUE(proxy != NULL);
+    if (proxy == NULL) {
+        return false;
+    }
+    uint32_t unit = proxy->ack_seq_no; // everything below arrived; the unit is the first missing
+    bool asked = false;
+    for (uint32_t i = 0; i < tt_RELIABLE_REQUEST_HISTORY; i++) {
+        struct tt_RepairRequest* request = &proxy->requests[i];
+        if (request->sent_ns != 0) {
+            request->sent_ns = test_mock_now; // every request: just now
+            asked =
+                asked || (seq_delta(request->first_seq_no, unit) <= 0 && seq_delta(request->last_seq_no, unit) >= 0);
+        }
+    }
+    EXPECT_TRUE(asked);
+    proxy->transit_min_ns = 40U * tt_MILLISECOND;
+    proxy->transit_srtt_ns = 300U * tt_MILLISECOND;
+    proxy->transit_rttvar_ns = 25U * tt_MILLISECOND;
+    receiver.rate[0].adaptive = adaptive;
+    test_mock_now += heartbeat_after;
+    uint32_t from = sim_tail;
+    sim_acting = RECEIVER_ID;
+    answer_ack_request(&receiver, proxy);
+    receiver.rate[0].adaptive = false;
+    bool named = false;
+    for (uint32_t i = from; i != sim_tail; i++) {
+        const struct sim_datagram* d = &sim_queue[i % SIM_QUEUE];
+        const uint8_t* body = NULL;
+        if (d->from != RECEIVER_ID || datagram_type(d->bytes, &body) != tt_SUBMESSAGE_TYPE_ACKNACK) {
+            continue;
+        }
+        struct tt_AckNackHeader head;
+        memcpy(&head, body, sizeof(head));
+        for (uint32_t w = 0; w < head.bitmap_words; w++) {
+            uint64_t word = 0;
+            memcpy(&word, body + sizeof(head) + (w * sizeof(word)), sizeof(word));
+            uint32_t bit = unit - head.seq_no;
+            named = named || (bit / 64U == w && ((word >> (bit % 64U)) & 1U) != 0);
+        }
+    }
+    teardown_pair();
+    return named;
+}
+
+// Part 3: on an ADAPTIVE link a HEARTBEAT that asks, arriving at least the least repair transit after the request,
+// names a unit still missing at once (its repair was lost: the HEARTBEAT left the writer after the request was
+// answered); sooner it does not (the repair may be on its way), and off an ADAPTIVE link the in-flight window holds as
+// before (wire identity). Past the window both name it. Mutants: the proof ignores the link (OFF names it at 100 ms);
+// the window is not kept for a young request (10 ms names it).
+static void test_a_heartbeat_after_the_least_transit_names_a_lost_repair(void) {
+    EXPECT_TRUE(reader_names_lost_repair(true, 100U * tt_MILLISECOND));
+    EXPECT_TRUE(!reader_names_lost_repair(true, 10U * tt_MILLISECOND));
+    EXPECT_TRUE(!reader_names_lost_repair(false, 100U * tt_MILLISECOND));
+    EXPECT_TRUE(reader_names_lost_repair(false, 500U * tt_MILLISECOND));
+    EXPECT_TRUE(reader_names_lost_repair(true, 500U * tt_MILLISECOND));
+}
+
 int main(void) {
     ranged = false;
     run_path_tests();
@@ -3805,6 +3877,7 @@ int main(void) {
 #ifdef tt_LARGE_REPAIR_SLOTS
     test_the_resend_order_rules();
     test_a_tail_waits_rack_rtt_and_its_reordering_window();
+    test_a_heartbeat_after_the_least_transit_names_a_lost_repair();
     test_the_repair_timeout_waits_while_the_reader_progresses();
     test_the_repair_timeout_backs_off_while_the_reader_shows_nothing();
     test_the_repair_timeout_never_stands_on_less_than_its_path();

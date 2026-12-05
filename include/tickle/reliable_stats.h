@@ -47,6 +47,8 @@ struct tt_ReliableStats {
     uint64_t acknack_reveal;             // ACKNACK attempts after a repair showed an older one lost (repair_reveal)
     uint64_t ack_request_answered;       // Heartbeats asking for an answer, gap open, timer armed: naming some
     uint64_t ack_request_in_flight;      // ...answered with a pure ack: all open requested within srtt
+    uint64_t ack_request_order_proof;    // ADAPTIVE: ...of those answered, ones whose in-flight window was the least
+                                         // repair transit (a request that old was answered: its repair is lost)
     uint64_t acknack_sent;               // ...of which actually encoded and flushed
     uint64_t acknack_bits_sent;          // total "please resend" bits across those ACKNACKs
     uint64_t acknack_bytes_sent;         // Phase 2: their total wire size (fixed header + words sent)

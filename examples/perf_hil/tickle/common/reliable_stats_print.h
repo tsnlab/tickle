@@ -57,10 +57,10 @@ static void print_reliable_stats(const char* role) {
            role, U(stats.reorder_fill_original), U(stats.nack_spurious), U(stats.nack_spurious_late),
            U(stats.repair_duplicate), U(stats.reorder_absorbed), U(stats.reorder_fill_before_rtt));
     printf("RSTATS: role=%s acknack_tx immediate=%llu timer=%llu new_gap=%llu reveal=%llu sent=%llu bits_sent=%llu "
-           "bytes_sent=%llu ack_request_answered=%llu ack_request_in_flight=%llu\n",
+           "bytes_sent=%llu ack_request_answered=%llu ack_request_in_flight=%llu ack_request_order_proof=%llu\n",
            role, U(stats.acknack_immediate), U(stats.acknack_timer), U(stats.acknack_new_gap), U(stats.acknack_reveal),
            U(stats.acknack_sent), U(stats.acknack_bits_sent), U(stats.acknack_bytes_sent),
-           U(stats.ack_request_answered), U(stats.ack_request_in_flight));
+           U(stats.ack_request_answered), U(stats.ack_request_in_flight), U(stats.ack_request_order_proof));
     printf("RSTATS: role=%s pub acknack_received=%llu bits_requested=%llu retransmitted=%llu null_evicted=%llu "
            "null_retry_cap=%llu null_lifespan=%llu retransmit_tx_fail=%llu eviction_hb=%llu "
            "evict_count=%llu evict_bytes=%llu oversize=%llu ack_solicit=%llu ack_solicit_suppressed=%llu "

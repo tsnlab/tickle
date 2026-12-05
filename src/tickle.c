@@ -24311,9 +24311,8 @@ static void inform_subscriber_of_heartbeat(struct tt_Context* node, struct tt_En
 
 // The runs of positions 0..high_bit a remembered request named within the repair transit time (repair_in_flight_ns()):
 // those repairs are on their way. Fills skips (tt_RELIABLE_REQUEST_HISTORY of them at most) and answers how many.
-static int repairs_in_flight(const struct tt_Context* node, const struct tt_WriterProxy* proxy, int high_bit,
-                             uint64_t now, struct acknack_skip* skips) {
-    uint64_t window = repair_in_flight_ns(node, proxy);
+static int repairs_in_flight_within(const struct tt_WriterProxy* proxy, int high_bit, uint64_t now, uint64_t window,
+                                    struct acknack_skip* skips) {
     int skip_count = 0;
     for (int slot = 0; slot < tt_RELIABLE_REQUEST_HISTORY; slot++) {
         const struct tt_RepairRequest* request = &proxy->requests[slot];
@@ -24328,6 +24327,11 @@ static int repairs_in_flight(const struct tt_Context* node, const struct tt_Writ
         skip_count++;
     }
     return skip_count;
+}
+
+static int repairs_in_flight(const struct tt_Context* node, const struct tt_WriterProxy* proxy, int high_bit,
+                             uint64_t now, struct acknack_skip* skips) {
+    return repairs_in_flight_within(proxy, high_bit, now, repair_in_flight_ns(node, proxy), skips);
 }
 
 // Whether positions 0..high_bit hold any still missing outside the skip_count runs in skips.
@@ -24362,13 +24366,28 @@ static void answer_ack_request(struct tt_Context* node, struct tt_WriterProxy* p
         return; // no gap after all - the caller's had_gap says otherwise only if this were called without one
     }
     struct acknack_skip skips[tt_RELIABLE_REQUEST_HISTORY];
-    int skip_count = repairs_in_flight(node, proxy, high_bit, tt_get_ns(), skips);
+    uint64_t window = repair_in_flight_ns(node, proxy);
+    // ADAPTIVE links: this HEARTBEAT arrived at least the least repair transit ever timed from this writer
+    // (transit_min_ns) after a request, so it left the writer after that request reached it - after the repair the
+    // request was answered with (on a path that keeps order, the writer's batch of repairs ends with such a HEARTBEAT,
+    // large_repair_probe()). A unit that request named still missing is lost again, not on its way: named now, not
+    // after the in-flight window - 120 to 460 ms on the rig (2026-12-05, REPAIR_TIMING_128K). A request younger than
+    // that stays left out. The writer holds a copy it sent too recently itself (large_resend_due()).
+    bool proof = proxy->transit_min_ns != 0 && proxy->transit_min_ns < window &&
+                 node->rate[pace_link(node, proxy->sender_ip)].adaptive;
+    if (proof) {
+        window = proxy->transit_min_ns;
+    }
+    int skip_count = repairs_in_flight_within(proxy, high_bit, tt_get_ns(), window, skips);
     if (!names_any_open(proxy, high_bit, skips, skip_count)) {
         RSTAT_INC(ack_request_in_flight);
         send_acknack_range(node, proxy, 0, -1);
         return;
     }
     RSTAT_INC(ack_request_answered);
+    if (proof) {
+        RSTAT_INC(ack_request_order_proof);
+    }
     send_acknack_skipping(node, proxy, 0, high_bit, skips, skip_count);
 }
 
