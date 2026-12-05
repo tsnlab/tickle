@@ -12928,6 +12928,7 @@ static void large_record_give_back(struct tt_Context* node, struct tt_Publisher*
 }
 
 static void large_send_resume(struct tt_Context* node, uint64_t time, void* param);
+static void large_deferred_resume(struct tt_Context* node, uint64_t time, void* param);
 
 // The region chunk a record's buffer is in (1 + its index), 0 for a caller's buffer.
 #if tt_LARGE_SHM
@@ -12972,6 +12973,11 @@ static void large_ack_chase(struct tt_Context* node, uint64_t time, void* param)
 
 static void large_release_publisher(struct tt_Context* node, struct tt_Publisher* pub) {
     large_cursor_stop(node, pub);
+    if (pub->large_cursor.deferred_scheduled) { // its refused repairs go with it (large_defer_repair())
+        tt_Context_unschedule(node, large_deferred_resume, pub);
+        pub->large_cursor.deferred_scheduled = false;
+    }
+    pub->large_cursor.deferred_count = 0;
 #if tt_LARGE_END_HEARTBEAT
     if (pub->large_ack_armed) {
         tt_Context_unschedule(node, large_ack_chase, pub);
@@ -14159,6 +14165,49 @@ static void large_tx_writable(struct tt_Context* node) {
 // the eviction HEARTBEAT).
 enum large_resend_result { LARGE_RESEND_NOT_LARGE, LARGE_RESEND_SENT, LARGE_RESEND_GONE };
 
+// A repair of `len` bytes to target that pace_repair_allowed() just refused, on an ADAPTIVE link: it waits in pub's
+// queue (tt_LargeCursor.deferred_seq) and goes from the scheduler when the bucket has room for it, rather than being
+// left to the reader's next request. The reader counts it as on its way from the request that named it
+// (repair_in_flight_ns()) and names it again only once its in-flight window has passed - hundreds of ms on a path whose
+// delay varies (2026-12-05, REPAIR_TIMING_128K: N4 128 KiB, a 460 ms wait). Another refusal of a unit already waiting
+// for the same reader adds nothing; one past tt_LARGE_DEFERRED_REPAIRS is left to the reader, as on any other link.
+static void large_defer_repair(struct tt_Context* node, struct tt_Publisher* pub, uint32_t seq_no,
+                               const struct tt_Peer* target, uint32_t len) {
+    uint8_t link = pace_link(node, target->ip);
+    if (!node->rate[link].adaptive) {
+        return;
+    }
+    struct tt_LargeCursor* cursor = &pub->large_cursor;
+    for (uint32_t i = 0; i < cursor->deferred_count; i++) {
+        if (cursor->deferred_seq[i] == seq_no && cursor->deferred_to[i].context_id == target->context_id &&
+            cursor->deferred_to[i].ip == target->ip) {
+            return;
+        }
+    }
+    if (cursor->deferred_count >= tt_LARGE_DEFERRED_REPAIRS) {
+        return;
+    }
+    uint64_t now = tt_get_ns();
+    uint32_t idx = cursor->deferred_count++;
+    cursor->deferred_seq[idx] = seq_no;
+    cursor->deferred_at[idx] = (uint32_t)(now >> LARGE_REPAIR_SHIFT);
+    cursor->deferred_to[idx] = *target;
+    node->large.repairs_requeued++;
+    if (cursor->deferred_scheduled) {
+        return;
+    }
+    // When pace_repair_allowed() lets it go: the backlog drained to two bursts less the datagram.
+    const struct tt_Pacer* pacer = &node->pacers[link];
+    uint64_t need = pace_backlog(pacer, now) + pace_cost_ns(pacer, len);
+    uint64_t room = 2U * pacer->burst_ns;
+    if (tt_Context_schedule(node, now + (need > room ? need - room : 0U), large_deferred_resume, pub)) {
+        cursor->deferred_scheduled = true;
+    } else {
+        cursor->deferred_count--; // nothing would send it: left to the reader's next request, as before
+        node->large.repairs_requeued--;
+    }
+}
+
 // Resends the one datagram of a large sample a reader asked for, addressed to it, straight from the record's buffer.
 // A datagram not yet sent the first time is left to the send in progress.
 static enum large_resend_result large_resend(struct tt_Context* node, struct tt_Publisher* pub, uint32_t seq_no,
@@ -14209,7 +14258,8 @@ static enum large_resend_result large_resend(struct tt_Context* node, struct tt_
     struct tx_datagram dgram = {framing + skip, framing_length - skip,
                                 record->buffer + tt_LARGE_CDR_OFFSET + large_offset(index), length};
     if (__builtin_expect(node->pacing, 0) && !pace_repair_allowed(node, target, framing_length - skip + length)) {
-        return LARGE_RESEND_SENT; // not gone: left to the reader's next request (pace_repair_allowed())
+        large_defer_repair(node, pub, seq_no, target, framing_length - skip + length); // ADAPTIVE: waits for room
+        return LARGE_RESEND_SENT; // not gone: sent when the bucket has room, or left to the reader's next request
     }
     node->tx_seq_span = 1;
     if (!send_datagram(node, &dgram, target, 1)) {
@@ -14224,6 +14274,47 @@ static enum large_resend_result large_resend(struct tt_Context* node, struct tt_
     RSTAT_INC(retransmitted);
     pub->retransmitted++;
     return LARGE_RESEND_SENT;
+}
+
+// The bucket has room for the oldest repair pacing refused (large_defer_repair()): the queue goes, oldest first, while
+// it is let go. A unit a request since resent (its resend order slot went after it was refused) is not sent twice; one
+// whose sample is gone is dropped. The first refused again keeps its place and reschedules the wait (large_resend()
+// puts it back), and every one after it waits with it, in order.
+static void large_deferred_resume(struct tt_Context* node, uint64_t time, void* param) {
+    UNUSED(time);
+    struct tt_Publisher* pub = (struct tt_Publisher*)param;
+    struct tt_LargeCursor* cursor = &pub->large_cursor;
+    cursor->deferred_scheduled = false;
+    uint32_t count = cursor->deferred_count;
+    uint32_t seqs[tt_LARGE_DEFERRED_REPAIRS];
+    uint32_t ats[tt_LARGE_DEFERRED_REPAIRS];
+    struct tt_Peer tos[tt_LARGE_DEFERRED_REPAIRS];
+    memcpy(seqs, cursor->deferred_seq, count * sizeof(seqs[0]));
+    memcpy(ats, cursor->deferred_at, count * sizeof(ats[0]));
+    memcpy(tos, cursor->deferred_to, count * sizeof(tos[0]));
+    cursor->deferred_count = 0;
+    const uint8_t outer_class = tx_class_enter(node, tt_TX_CLASS_REPAIR);
+    uint32_t i = 0;
+    for (; i < count; i++) {
+        const struct tt_LargeRepair* slot = large_repair_slot(node, seqs[i]);
+        if (large_repair_is(slot, pub, seqs[i], tos[i].context_id) && (int32_t)(slot->resent_at - ats[i]) >= 0) {
+            continue; // a request answered it since
+        }
+        uint64_t sent_before = pub->retransmitted;
+        (void)large_resend(node, pub, seqs[i], &tos[i]);
+        if (cursor->deferred_count != 0) {
+            i++; // refused again: back in the queue, the wait rescheduled
+            break;
+        }
+        node->large.requeued_sent += pub->retransmitted - sent_before;
+    }
+    for (; i < count && cursor->deferred_count < tt_LARGE_DEFERRED_REPAIRS; i++) {
+        uint32_t idx = cursor->deferred_count++;
+        cursor->deferred_seq[idx] = seqs[i];
+        cursor->deferred_at[idx] = ats[i];
+        cursor->deferred_to[idx] = tos[i];
+    }
+    tx_class_leave(node, outer_class);
 }
 
 // Every retained large record, oldest first, to a durable late joiner (deliver_durability_backlog()), each before the
@@ -29928,16 +30019,18 @@ static tt_ret_t node_destroy_locked(struct tt_Context* node) {
     lend_forget_all(node); // before the segment is unmapped: a later release must find nothing to write to
 #endif
 #if tt_LARGE_SAMPLES
-    TT_LOG_INFO("Node %u large: published=%lu reassembled=%lu abandoned=%lu no_buffer=%lu dropped=%lu duplicate=%lu "
-                "tail_abandoned=%lu window_too_small=%lu send_waits=%lu encoded_by_range=%lu encode_failed=%lu "
-                "send_writable=%lu discovery_replies_skipped=%lu resend_held=%lu",
-                node->id, (unsigned long)node->large.published, (unsigned long)node->large.reassembled,
-                (unsigned long)node->large.abandoned, (unsigned long)node->large.no_buffer,
-                (unsigned long)node->large.dropped, (unsigned long)node->large.duplicate,
-                (unsigned long)node->large.tail_abandoned, (unsigned long)node->large.window_too_small,
-                (unsigned long)node->large.send_waits, (unsigned long)node->large.encoded_by_range,
-                (unsigned long)node->large.encode_failed, (unsigned long)node->large.send_writable,
-                (unsigned long)node->large.discovery_replies_skipped, (unsigned long)node->large.resend_held);
+    TT_LOG_INFO(
+        "Node %u large: published=%lu reassembled=%lu abandoned=%lu no_buffer=%lu dropped=%lu duplicate=%lu "
+        "tail_abandoned=%lu window_too_small=%lu send_waits=%lu encoded_by_range=%lu encode_failed=%lu "
+        "send_writable=%lu discovery_replies_skipped=%lu resend_held=%lu repairs_requeued=%lu requeued_sent=%lu",
+        node->id, (unsigned long)node->large.published, (unsigned long)node->large.reassembled,
+        (unsigned long)node->large.abandoned, (unsigned long)node->large.no_buffer, (unsigned long)node->large.dropped,
+        (unsigned long)node->large.duplicate, (unsigned long)node->large.tail_abandoned,
+        (unsigned long)node->large.window_too_small, (unsigned long)node->large.send_waits,
+        (unsigned long)node->large.encoded_by_range, (unsigned long)node->large.encode_failed,
+        (unsigned long)node->large.send_writable, (unsigned long)node->large.discovery_replies_skipped,
+        (unsigned long)node->large.resend_held, (unsigned long)node->large.repairs_requeued,
+        (unsigned long)node->large.requeued_sent);
     large_release_assemblies(node); // every sample still being put together: its buffer back to the caller
 #if tt_LARGE_SHM
     TT_LOG_INFO("Node %u large_ref: sent=%lu received=%lu refused=%lu dropped=%lu region_full=%lu", node->id,
