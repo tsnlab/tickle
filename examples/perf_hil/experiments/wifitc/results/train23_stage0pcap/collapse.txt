@@ -1,0 +1,41 @@
+7fb539cc   AUTO r1  low-rate run  0.0 s  tail_abandoned 0  first sample 263 ms  p50 62  -> ok
+7fb539cc   AUTO r2  low-rate run  0.0 s  tail_abandoned 0  first sample 240 ms  p50 67  -> ok
+7fb539cc   AUTO r3  low-rate run  0.0 s  tail_abandoned 0  first sample 246 ms  p50 54  -> ok
+7fb539cc   AUTO r4  low-rate run  0.0 s  tail_abandoned 0  first sample 221 ms  p50 66  -> ok
+7fb539cc   AUTO r5  low-rate run  0.0 s  tail_abandoned 0  first sample 232 ms  p50 66  -> ok
+7fb539cc   AUTO r6  low-rate run  0.0 s  tail_abandoned 0  first sample 280 ms  p50 62  -> ok
+7fb539cc   fmtu r1  low-rate run  0.0 s  tail_abandoned 0  first sample 88 ms  p50 60  -> ok
+7fb539cc   fmtu r2  low-rate run  0.0 s  tail_abandoned 0  first sample 80 ms  p50 62  -> ok
+7fb539cc   fmtu r3  low-rate run  0.0 s  tail_abandoned 0  first sample 80 ms  p50 62  -> ok
+7fb539cc   fmtu r4  low-rate run  0.0 s  tail_abandoned 0  first sample 86 ms  p50 62  -> ok
+7fb539cc   fmtu r5  low-rate run  0.0 s  tail_abandoned 0  first sample 80 ms  p50 60  -> ok
+7fb539cc   fmtu r6  low-rate run  0.0 s  tail_abandoned 0  first sample 91 ms  p50 62  -> ok
+TOTAL 7fb539cc: 0 collapse(s) in 12 runs
+7fb539cc   AUTO r1  low-rate run  0.0 s  tail_abandoned 0  first sample 132 ms  p50 77  -> ok
+7fb539cc   AUTO r2  low-rate run  0.0 s  tail_abandoned 0  first sample 158 ms  p50 90  -> ok
+7fb539cc   AUTO r3  low-rate run  0.0 s  tail_abandoned 0  first sample 184 ms  p50 85  -> ok
+7fb539cc   AUTO r4  low-rate run  0.0 s  tail_abandoned 0  first sample 132 ms  p50 80  -> ok
+7fb539cc   AUTO r5  low-rate run  0.0 s  tail_abandoned 0  first sample 132 ms  p50 91  -> ok
+7fb539cc   AUTO r6  low-rate run  0.0 s  tail_abandoned 0  first sample 132 ms  p50 87  -> ok
+7fb539cc   fmtu r1  low-rate run  0.0 s  tail_abandoned 0  first sample 99 ms  p50 77  -> ok
+7fb539cc   fmtu r2  low-rate run  0.0 s  tail_abandoned 0  first sample 99 ms  p50 80  -> ok
+7fb539cc   fmtu r3  low-rate run  0.0 s  tail_abandoned 0  first sample 99 ms  p50 72  -> ok
+7fb539cc   fmtu r4  low-rate run  0.0 s  tail_abandoned 0  first sample 135 ms  p50 91  -> ok
+7fb539cc   fmtu r5  low-rate run  0.0 s  tail_abandoned 0  first sample 99 ms  p50 85  -> ok
+7fb539cc   fmtu r6  low-rate run  0.0 s  tail_abandoned 0  first sample 128 ms  p50 72  -> ok
+TOTAL 7fb539cc: 0 collapse(s) in 12 runs
+7fb539cc   AUTO r1  low-rate run  0.0 s  tail_abandoned 0  first sample 308 ms  p50 114  -> ok
+7fb539cc   AUTO r2  low-rate run  0.0 s  tail_abandoned 0  first sample 127 ms  p50 101  -> ok
+7fb539cc   AUTO r3  low-rate run  0.0 s  tail_abandoned 0  first sample 140 ms  p50 101  -> ok
+7fb539cc   AUTO r4  low-rate run  0.0 s  tail_abandoned 0  first sample 124 ms  p50 103  -> ok
+7fb539cc   AUTO r5  low-rate run  0.0 s  tail_abandoned 0  first sample 130 ms  p50 111  -> ok
+7fb539cc   AUTO r6  low-rate run  0.0 s  tail_abandoned 0  first sample 153 ms  p50 105  -> ok
+7fb539cc   fmtu r1  low-rate run  0.0 s  tail_abandoned 0  first sample 113 ms  p50 98  -> ok
+7fb539cc   fmtu r2  low-rate run  0.0 s  tail_abandoned 0  first sample 96 ms  p50 101  -> ok
+7fb539cc   fmtu r3  low-rate run  0.0 s  tail_abandoned 0  first sample 440 ms  p50 109  -> ok
+7fb539cc   fmtu r4  low-rate run  0.0 s  tail_abandoned 0  first sample 97 ms  p50 100  -> ok
+7fb539cc   fmtu r5  low-rate run  0.0 s  tail_abandoned 0  first sample 97 ms  p50 100  -> ok
+7fb539cc   fmtu r6  low-rate run  0.0 s  tail_abandoned 0  first sample 117 ms  p50 102  -> ok
+TOTAL 7fb539cc: 0 collapse(s) in 12 runs
+undelivered:
+TOTAL undelivered: 0

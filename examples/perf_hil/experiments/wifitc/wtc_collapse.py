@@ -6,12 +6,15 @@ Usage: wtc_collapse.py <label>=<root> ... (S2 1 MiB, both TickLE arms)  -> per r
 import os, sys
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__))); import wtc_ab_summary as S
 tot = {}
-W = "S2"; args = sys.argv[1:]
-if args and args[0].startswith("--cell="): W = args[0].split("=", 1)[1]; args = args[1:]  # S1 / S2 (1 MiB)
+W = "S2"; SIZE = "rl1m"; args = sys.argv[1:]
+while args and args[0].startswith("--"):
+    if args[0].startswith("--cell="): W = args[0].split("=", 1)[1]
+    elif args[0].startswith("--size="): SIZE = args[0].split("=", 1)[1]  # rl1m (default) or rl128k
+    args = args[1:]
 for spec in args:
     lab, root = spec.split("=", 1)
     for an, arm in S.ARMS:
-        for b in S.cellruns(root, W, "rl1m", W, arm):
+        for b in S.cellruns(root, W, SIZE, S.prof(W), arm):
             r = S.run(b); k = {}
             for d in S.kvs(b + ".near"): k.update(d)
             low = 0.0; worst = 0.0; t0 = float(r["tr"][0]["t_ms"]) if r["tr"] else 0
