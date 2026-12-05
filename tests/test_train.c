@@ -1290,6 +1290,98 @@ static void test_repairs_sent_from_the_wait_end_with_one_heartbeat(void) {
     destroy_adaptive();
 }
 
+// Part 4: whether the reader's request for `unit`, `after` its one resend, is answered at once under `order`.
+static bool due_after(uint32_t unit, uint64_t after, struct large_order* order) {
+    test_mock_now += after;
+    return large_resend_due(&node, &pub, unit, &repair_peer, order);
+}
+
+// Part 4: on an ADAPTIVE link RACK's time rule runs on the least round trip a repair took to be shown arrived when that
+// is shorter than RACK.rtt (which carries the reader's ACKNACK delay), and the repair timeout runs from the resend
+// whatever progress the reader shows on other units - without backing off for it. Off an ADAPTIVE link both are as
+// before (wire identity). Mutants: the floor ignores the link; progress still restarts the timeout.
+static void test_the_loss_timer_runs_on_the_least_repair_round_trip(void) {
+    create_adaptive(tt_RATE_CONTROL_ADAPTIVE);
+    uint32_t first_seq = pub.seq_no + 1U;
+    publish_and_send();
+    node.pacers[0].until_ns = test_mock_now;
+    struct tt_PeerAck* ack = find_peer_ack(&pub, PEER_ID, PEER_ENTITY);
+    EXPECT_TRUE(ack != NULL);
+    // The order of an ACKNACK naming the unit: RACK.rtt 200 ms, the least arrived round trip 40 ms.
+    ack->repair_rack_rtt_ns = 200U * (uint32_t)MS_NS;
+    ack->repair_min_rtt_ns = 40U * (uint32_t)MS_NS;
+    ack->repair_min_arrived_ns = 40U * (uint32_t)MS_NS;
+    ack->repair_srtt_ns = 500U * (uint32_t)MS_NS; // the repair timeout (1 s) stays out of the way
+    uint32_t unit = first_seq + 30U;
+    answer_request_for(unit); // its one resend, now
+    uint64_t bitmap[1] = {1U};
+    struct large_order order;
+    large_order_begin(&node, &pub, &repair_peer, PEER_ENTITY, unit, unit, bitmap, 1, &order);
+    EXPECT_TRUE(order.active && order.adaptive);
+    EXPECT_EQ_U32((uint32_t)((50U * MS_NS) >> LARGE_REPAIR_SHIFT) + 1U, order.rack_floor);
+    EXPECT_TRUE(!due_after(unit, 30U * MS_NS, &order)); // not yet the least round trip and its window
+    EXPECT_TRUE(due_after(unit, 30U * MS_NS, &order));  // 60 ms: past 50 ms, long before RACK.rtt's 210 ms
+    // Progress on another unit 80 ms after this unit's second resend does not restart its 100 ms timeout.
+    answer_request_for(unit);
+    struct large_order timed = {.active = true, .timeout = (uint32_t)((100U * MS_NS) >> LARGE_REPAIR_SHIFT)};
+    timed.adaptive = true;
+    timed.progressed = true;
+    timed.progress_at = (uint32_t)((test_mock_now + (80U * MS_NS)) >> LARGE_REPAIR_SHIFT);
+    EXPECT_TRUE(!due_after(unit, 90U * MS_NS, &timed));
+    EXPECT_TRUE(due_after(unit, 20U * MS_NS, &timed)); // 110 ms from the resend
+    destroy_adaptive();
+
+    // Not ADAPTIVE: RACK.rtt as before, and progress restarts the timeout.
+    create_adaptive(tt_RATE_CONTROL_OFF);
+    first_seq = pub.seq_no + 1U;
+    publish_and_send();
+    ack = find_peer_ack(&pub, PEER_ID, PEER_ENTITY);
+    ack->repair_rack_rtt_ns = 200U * (uint32_t)MS_NS;
+    ack->repair_min_rtt_ns = 40U * (uint32_t)MS_NS;
+    ack->repair_min_arrived_ns = 40U * (uint32_t)MS_NS;
+    ack->repair_srtt_ns = 500U * (uint32_t)MS_NS;
+    unit = first_seq + 30U;
+    answer_request_for(unit);
+    large_order_begin(&node, &pub, &repair_peer, PEER_ENTITY, unit, unit, bitmap, 1, &order);
+    EXPECT_TRUE(order.active && !order.adaptive);
+    EXPECT_EQ_U32(0, order.rack_floor);
+    EXPECT_TRUE(!due_after(unit, 60U * MS_NS, &order));
+    EXPECT_TRUE(due_after(unit, 160U * MS_NS, &order)); // 220 ms: past RACK.rtt + min_RTT / 4
+    answer_request_for(unit);
+    timed.adaptive = false;
+    timed.progress_at = (uint32_t)((test_mock_now + (80U * MS_NS)) >> LARGE_REPAIR_SHIFT);
+    EXPECT_TRUE(!due_after(unit, 110U * MS_NS, &timed)); // 30 ms after the progress
+    EXPECT_TRUE(due_after(unit, 80U * MS_NS, &timed));   // 110 ms after it
+    destroy_adaptive();
+}
+
+// Part 4: the least arrived round trip is fed by a repair the watermark showed arrived, never by one an ACKNACK left
+// out (which may read microseconds: test_large_sample's TVS case).
+static void test_the_least_arrived_round_trip_is_fed_by_arrivals_only(void) {
+    create_adaptive(tt_RATE_CONTROL_ADAPTIVE);
+    uint32_t first_seq = pub.seq_no + 1U;
+    publish_and_send();
+    node.pacers[0].until_ns = test_mock_now;
+    struct tt_PeerAck* ack = find_peer_ack(&pub, PEER_ID, PEER_ENTITY);
+    uint32_t a = first_seq + 10U;
+    uint32_t b = first_seq + 12U;
+    answer_request_for(a);
+    answer_request_for(b);
+    test_mock_now += 30U * MS_NS;
+    // An ACKNACK whose watermark passed a, naming b: a arrived, 30 ms after its resend.
+    uint64_t bitmap[1] = {1U};
+    struct large_order order;
+    large_order_begin(&node, &pub, &repair_peer, PEER_ENTITY, first_seq, b, bitmap, 1, &order);
+    EXPECT_TRUE(ack->repair_min_arrived_ns >= 29U * MS_NS && ack->repair_min_arrived_ns <= 31U * MS_NS);
+    // An ACKNACK that leaves b out between two units it names, 1 ms later: RACK.rtt reads it, the arrived floor not.
+    test_mock_now += MS_NS;
+    uint64_t around[1] = {(1U << 0) | (1U << 2)};
+    uint32_t arrived = ack->repair_min_arrived_ns;
+    large_order_begin(&node, &pub, &repair_peer, PEER_ENTITY, b, b - 1U, around, 1, &order);
+    EXPECT_EQ_U32(arrived, ack->repair_min_arrived_ns);
+    destroy_adaptive();
+}
+
 int main(void) {
     tt_current_log_level = TT_LOG_NONE;
     test_first_sample_sets_the_rate();
@@ -1341,6 +1433,8 @@ int main(void) {
     test_a_refused_repair_off_an_adaptive_link_is_left_to_the_reader();
     test_a_repair_batch_ends_with_a_heartbeat_that_asks();
     test_repairs_sent_from_the_wait_end_with_one_heartbeat();
+    test_the_loss_timer_runs_on_the_least_repair_round_trip();
+    test_the_least_arrived_round_trip_is_fed_by_arrivals_only();
     if (test_failures != 0) {
         printf("test_train: %d check(s) failed\n", test_failures);
         return 1;
