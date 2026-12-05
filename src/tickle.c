@@ -6665,6 +6665,7 @@ static struct tt_PeerAck* claim_peer_ack(struct tt_Publisher* pub, uint8_t node_
             pub->peer_acks[i].repair_rack_serial = 0;
             pub->peer_acks[i].repair_rack_rtt_ns = 0;
             pub->peer_acks[i].repair_min_rtt_ns = 0;
+            pub->peer_acks[i].repair_min_arrived_ns = 0;
             pub->peer_acks[i].repair_seen_valid = false; // no ACKNACK of its read by the resend order yet
             pub->peer_acks[i].repair_seen_ack = 0;
             pub->peer_acks[i].train_open = false; // no packet train sent to it
@@ -12369,6 +12370,10 @@ struct large_order {
     uint32_t rack;         // RACK.rtt + reo_wnd to this reader, the same units; 0: not measured yet
     bool progressed;       // progress_at is set
     uint32_t progress_at;  // when an ACKNACK of this reader's last showed a later send received (the same units)
+    // ADAPTIVE links (2026-12-05 repair timing): the reader's link is ADAPTIVE; RACK's time rule on the least arrived
+    // repair round trip, min_RTT + min_RTT / 4 (tt_PeerAck.repair_min_arrived_ns; the same units, 0: none yet).
+    bool adaptive;
+    uint32_t rack_floor;
 };
 
 // The bit positions (from the ACKNACK's seq_no) of its lowest and highest request; false when it names nothing.
@@ -12432,6 +12437,11 @@ static void large_order_arrived(struct tt_Context* node, struct tt_PeerAck* ack,
         uint64_t sample = (uint64_t)(now - slot->resent_at) << LARGE_REPAIR_SHIFT;
         rtt_estimate_fold(&ack->repair_srtt_ns, &ack->repair_rttvar_ns, sample);
         large_order_rack_sample(ack, slot, sample);
+        uint32_t arrived = sample < UINT32_MAX ? (uint32_t)sample : UINT32_MAX;
+        arrived = arrived != 0 ? arrived : 1U; // 0 stands for "none"
+        if (ack->repair_min_arrived_ns == 0 || arrived < ack->repair_min_arrived_ns) {
+            ack->repair_min_arrived_ns = arrived;
+        }
     }
     RSTAT_LRO_DONE(slot->seq_no);
     large_repair_free(node, slot);
@@ -12481,6 +12491,17 @@ static void large_order_times(const struct tt_PeerAck* ack, struct large_order* 
         // RACK's time rule (RFC 8985 6.2): lost once RACK.rtt + reo_wnd (min_RTT / 4) has passed since it went
         uint64_t rack = (uint64_t)ack->repair_rack_rtt_ns + (ack->repair_min_rtt_ns / 4U);
         order->rack = (uint32_t)(rack >> LARGE_REPAIR_SHIFT) + 1U;
+    }
+}
+
+// ADAPTIVE links: RACK's time rule on the least arrived repair round trip too, min_RTT + min_RTT / 4
+// (tt_PeerAck.repair_min_arrived_ns; large_resend_due() takes it where it is shorter than RACK.rtt's).
+static void large_order_adaptive(struct tt_Context* node, const struct tt_Peer* target, const struct tt_PeerAck* ack,
+                                 struct large_order* order) {
+    order->adaptive = node->rate[pace_link(node, target->ip)].adaptive;
+    if (order->adaptive && ack->repair_min_arrived_ns != 0) {
+        uint64_t floor = (uint64_t)ack->repair_min_arrived_ns + (ack->repair_min_arrived_ns / 4U);
+        order->rack_floor = (uint32_t)(floor >> LARGE_REPAIR_SHIFT) + 1U;
     }
 }
 
@@ -12570,6 +12591,7 @@ static void large_order_begin(struct tt_Context* node, struct tt_Publisher* pub,
     if (ack != NULL) {
         large_order_progress(ack, now, order);
         large_order_times(ack, order);
+        large_order_adaptive(node, target, ack, order);
     }
 }
 
@@ -12594,7 +12616,14 @@ static bool large_resend_due(struct tt_Context* node, const struct tt_Publisher*
         return true; // something sent after its resend arrived: on a path that keeps order, the resend was lost
     }
     uint32_t now = (uint32_t)(tt_get_ns() >> LARGE_REPAIR_SHIFT);
-    if (order->rack != 0 && slot->resends == 1 && now - slot->resent_at >= order->rack) {
+    // ADAPTIVE: RACK's round trip is the least one a repair took to be shown arrived, when that is shorter - RACK.rtt
+    // took the reader's ACKNACK delay with it, and the reader names a unit again only once its repair is overdue (its
+    // in-flight window, repair_in_flight_ns()).
+    uint32_t rack = order->rack;
+    if (order->adaptive && order->rack_floor != 0 && (rack == 0 || order->rack_floor < rack)) {
+        rack = order->rack_floor;
+    }
+    if (rack != 0 && slot->resends == 1 && now - slot->resent_at >= rack) {
         RSTAT_LRO_RACK(seq_no);
         return true; // still named past the round trip the path takes now: lost, though nothing later shows it
     }
@@ -12612,11 +12641,15 @@ static bool large_resend_due(struct tt_Context* node, const struct tt_Publisher*
     // once; test_a_stalled_reader_does_not_storm). A back-off kept through progress slowed a reader that drops at its
     // socket - its repairs keep arriving, a part of each burst - from 2 s to 8 s (EWS's candidate F): any progress
     // since a resend clears it.
+    // ADAPTIVE: the reader's progress since the resend no longer restarts it - progress on another unit, one sent
+    // before this resend, restarted it at every ACKNACK while a sample's tail waited (M2 128 KiB: a lost repair held
+    // 100 ms more, REPAIR_TIMING_128K_2026-12-05) - and, being progress, it does not back the timeout off either.
     uint32_t since = slot->resent_at;
     uint32_t wait = order->timeout != 0 ? order->timeout : slot->hold;
-    if (order->progressed && (int32_t)(order->progress_at - since) > 0) {
+    bool progressed = order->progressed && (int32_t)(order->progress_at - since) > 0;
+    if (progressed && !order->adaptive) {
         since = order->progress_at;
-    } else if (slot->stalls != 0) {
+    } else if (!progressed && slot->stalls != 0) {
         wait = wait <= (UINT32_MAX >> slot->stalls) ? wait << slot->stalls : UINT32_MAX;
     }
     if (now - since >= wait) {
