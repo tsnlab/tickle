@@ -1028,6 +1028,12 @@
 #ifndef tt_LARGE_REPAIR_SLOTS
 #define tt_LARGE_REPAIR_SLOTS tt_LARGE_MAX_FRAGMENTS
 #endif
+// Repairs of one Publisher's large samples an ADAPTIVE link's pacing refused (pace_repair_allowed()) that wait for the
+// bucket's room instead of being left to the reader's next request (large_defer_repair(), tickle.c). 20 B each. One
+// more refused while it is full is left to the reader, as on a link that is not ADAPTIVE.
+#ifndef tt_LARGE_DEFERRED_REPAIRS
+#define tt_LARGE_DEFERRED_REPAIRS 64
+#endif
 // A RELIABLE writer sends a non-FINAL HEARTBEAT after the last fragment of each large sample, so a lost tail is asked
 // for one round trip later rather than at the next sample (DESIGN.md L3: removed if it does not pay). 0: none.
 #ifndef tt_LARGE_END_HEARTBEAT
