@@ -324,7 +324,8 @@ static void print_discovery(const struct tt_Context* node) {
         "rate_drop_trips=%llu rate_stall_restarts=%llu rate_rtt_samples=%llu rate_units_sent=%llu rate_held_units=%llu "
         "rate_mark_units=%llu rate_jump_units=%llu rate_jump_events=%llu rate_delivered_bytes=%llu "
         "train_samples=%llu train_applied=%llu train_rejected=%llu train_block=%u train_bad=%u train_est_bps=%llu "
-        "trains_sent=%u retrains_sent=%u retrain_answers=%u train_skips=%u retrain_skips=%u burst_budget=%llu cur_burst=%llu",
+        "trains_sent=%u retrains_sent=%u retrain_answers=%u train_skips=%u retrain_skips=%u burst_budget=%llu "
+        "cur_burst=%llu",
         (unsigned)node->opts.net.links[0].rate_control, (unsigned long long)rate->ap.rate_bps,
         (unsigned long long)ap_btlbw_bps(&rate->ap), (unsigned long long)ap_rtprop_ns(&rate->ap),
         (unsigned long long)rate->ap.samples, (unsigned long long)rate->ap.queue_trips,
@@ -339,13 +340,21 @@ static void print_discovery(const struct tt_Context* node) {
         (unsigned)rate->train_skips, (unsigned)rate->retrain_skips, (unsigned long long)rate->burst_budget,
         (unsigned long long)rate->cur_burst);
 #ifdef tt_RATE_CONTROL_ADAPTIVE_MEASURE
-    // The receiver-side measurement (TT_RATE_CONTROL=adaptive-measure, research, ab/wire-ext): ACKNACK measurement blocks
-    // applied, stamped originals sent, and what the estimator did with them - receiver-signal queue trips, rule A floor
-    // holds, rule B probes. Printed only by a tree that has the measurement.
+    // The receiver-side measurement (TT_RATE_CONTROL=adaptive-measure, research, ab/wire-ext): ACKNACK measurement
+    // blocks applied, stamped originals sent, and what the estimator did with them - receiver-signal queue trips, rule
+    // A floor holds, rule B probes. Printed only by a tree that has the measurement.
     printf(" measure_blocks=%llu measure_stamped=%llu measure_trips=%llu measure_floor_holds=%llu measure_probes=%llu",
            (unsigned long long)rate->measure_blocks, (unsigned long long)rate->measure_stamped,
            (unsigned long long)rate->ap.m_trips, (unsigned long long)rate->ap.m_floor_holds,
            (unsigned long long)rate->ap.m_probes);
+#endif
+#ifdef tt_RATE_CONTROL_ADAPTIVE_MEASURE_NOKARN
+    // Karn in the measurement (ab/wire-ext, DESIGN.md 30.1): on or off, repair timeout samples taken from echoes,
+    // writer-side samples kept from RTprop, and from the fallback guard (kept, and taken all the same when starved).
+    printf(" measure_karn=%u karn_echo_samples=%llu karn_rtprop_skips=%llu karn_skips=%llu karn_fallbacks=%llu",
+           rate->karn ? 1U : 0U, (unsigned long long)rate->karn_echo_samples,
+           (unsigned long long)rate->ap.karn_rtprop_skips, (unsigned long long)rate->ap.karn_skips,
+           (unsigned long long)rate->ap.karn_fallbacks);
 #endif
 }
 
@@ -948,8 +957,10 @@ int main(int argc, char** argv) {
                                                     // second; unset: the profile's (off)
         if (pace != NULL && pace[0] != 0) {
             init.net.links[0].pacing_rate = strtoull(pace, NULL, 10);
-            const char* declared = getenv("TT_LINK_RATE_BPS"); // the link_rate this run declares; default 54 Mbit/s (a fixed rate above it needs this)
-            init.net.links[0].link_rate = (declared != NULL && declared[0] != 0) ? strtoull(declared, NULL, 10) : PACED_LINK_RATE_BPS;
+            const char* declared = getenv("TT_LINK_RATE_BPS"); // the link_rate this run declares; default 54 Mbit/s (a
+                                                               // fixed rate above it needs this)
+            init.net.links[0].link_rate =
+                (declared != NULL && declared[0] != 0) ? strtoull(declared, NULL, 10) : PACED_LINK_RATE_BPS;
         }
         const char* burst =
             getenv("TT_PACING_BURST"); // tt_LinkOptions.pacing_burst, bytes on the wire; unset: the default
@@ -959,20 +970,35 @@ int main(int argc, char** argv) {
         // TT_RATE_CONTROL=adaptive: the link finds its own rate (tt_LinkOptions.rate_control); TT_PACING_BPS is then
         // the cap. TT_RATE_MIN_BPS is its floor and TT_RATE_QUEUE_NS its queue-delay target; unset: the defaults.
         const char* rate_control = getenv("TT_RATE_CONTROL");
-        // TT_RATE_CONTROL=adaptive-measure: the same with the receiver-side measurement (research, ab/wire-ext); refused
-        // by a tree without it rather than run as something else.
+        // TT_RATE_CONTROL=adaptive-measure: the same with the receiver-side measurement (research, ab/wire-ext);
+        // refused by a tree without it rather than run as something else.
         bool measure = rate_control != NULL && strcmp(rate_control, "adaptive-measure") == 0;
+        // TT_RATE_CONTROL=adaptive-measure-nokarn: the same without Karn's rule (ab/wire-ext, the A/B arm removing it).
+        bool nokarn = rate_control != NULL && strcmp(rate_control, "adaptive-measure-nokarn") == 0;
+#ifndef tt_RATE_CONTROL_ADAPTIVE_MEASURE_NOKARN
+        if (nokarn) {
+            fprintf(
+                stderr,
+                "TT_RATE_CONTROL=adaptive-measure-nokarn: this tree has no tt_RATE_CONTROL_ADAPTIVE_MEASURE_NOKARN\n");
+            return 1;
+        }
+#endif
 #ifndef tt_RATE_CONTROL_ADAPTIVE_MEASURE
         if (measure) {
             fprintf(stderr, "TT_RATE_CONTROL=adaptive-measure: this tree has no tt_RATE_CONTROL_ADAPTIVE_MEASURE\n");
             return 1;
         }
 #endif
-        if (rate_control != NULL && (strcmp(rate_control, "adaptive") == 0 || measure)) {
+        if (rate_control != NULL && (strcmp(rate_control, "adaptive") == 0 || measure || nokarn)) {
             init.net.links[0].rate_control = tt_RATE_CONTROL_ADAPTIVE;
 #ifdef tt_RATE_CONTROL_ADAPTIVE_MEASURE
             if (measure) {
                 init.net.links[0].rate_control = tt_RATE_CONTROL_ADAPTIVE_MEASURE;
+            }
+#endif
+#ifdef tt_RATE_CONTROL_ADAPTIVE_MEASURE_NOKARN
+            if (nokarn) {
+                init.net.links[0].rate_control = tt_RATE_CONTROL_ADAPTIVE_MEASURE_NOKARN;
             }
 #endif
             const char* rate_min = getenv("TT_RATE_MIN_BPS");

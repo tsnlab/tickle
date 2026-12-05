@@ -88,7 +88,8 @@ if os.environ.get("WTC_AB_ARMS"):
     ARMS = tuple(tuple(x.split("=", 1)) for x in os.environ["WTC_AB_ARMS"].split(","))
 # The writer's RESULT counters of the receiver-side measurement (ab/wire-ext's large bench): ACKNACK blocks applied, stamped originals sent,
 # receiver-signal queue trips, rule A floor holds, rule B probes. A build without the measurement prints none of them.
-MEASURE_KEYS = ("measure_blocks", "measure_stamped", "measure_trips", "measure_floor_holds", "measure_probes")
+MEASURE_KEYS = ("measure_blocks", "measure_stamped", "measure_trips", "measure_floor_holds", "measure_probes", "measure_karn",
+                "karn_echo_samples", "karn_rtprop_skips", "karn_skips", "karn_fallbacks")
 
 
 def cell_table(builds, cells, dds_root, ref_roots=()):
@@ -152,8 +153,10 @@ def measure_table(roots, cells, arms):
             for arm in arms:
                 for b in cellruns(root, w, size, prof(w), arm):
                     r = run(b)
-                    if "adm" in arm:
-                        ok = r["rc"] == "3" and int(r["measure_blocks"] or 0) > 0 and int(r["measure_stamped"] or 0) > 0
+                    if "admnk" in arm:  # Karn off (DESIGN.md 30.1): rate_control 4, measure_karn=0
+                        ok = r["rc"] == "4" and r["measure_karn"] == "0" and int(r["measure_blocks"] or 0) > 0 and int(r["measure_stamped"] or 0) > 0
+                    elif "adm" in arm:  # Karn on where the build has it (measure_karn printed): 1
+                        ok = r["rc"] == "3" and r["measure_karn"] in (None, "1") and int(r["measure_blocks"] or 0) > 0 and int(r["measure_stamped"] or 0) > 0
                     else:
                         ok = int(r["measure_blocks"] or 0) == 0 and int(r["measure_stamped"] or 0) == 0
                     void += not ok
@@ -169,7 +172,7 @@ if __name__ == "__main__":
     if mode == "measure":  # measure <label=root>[,...] <W:size>[,...] [arm,...]: the measurement counters per run and the treatment check
         roots = [tuple(x.split("=", 1)) for x in sys.argv[2].split(",")]
         cells = [tuple(x.split(":")) for x in sys.argv[3].split(",")]
-        arms = sys.argv[4].split(",") if len(sys.argv) > 4 else ["tickle-adm", "tickle-adm-fmtu", "tickle-ad", "tickle-ad-fmtu"]
+        arms = sys.argv[4].split(",") if len(sys.argv) > 4 else ["tickle-adm", "tickle-adm-fmtu", "tickle-admnk", "tickle-admnk-fmtu", "tickle-ad", "tickle-ad-fmtu"]
         sys.exit(1 if measure_table(roots, cells, arms) else 0)
     if mode == "p5a":
         L = H + "/wtc_ab_p5a_20261202"

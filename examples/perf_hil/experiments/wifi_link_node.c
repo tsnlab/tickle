@@ -364,6 +364,16 @@ static bool create_context(void) {
         return false;
 #endif
     }
+    // TT_RATE_CONTROL=adaptive-measure-nokarn: the same without Karn's rule (ab/wire-ext); refused likewise.
+    if (rate_control != NULL && strcmp(rate_control, "adaptive-measure-nokarn") == 0) {
+#ifdef tt_RATE_CONTROL_ADAPTIVE_MEASURE_NOKARN
+        init.net.links[0].rate_control = tt_RATE_CONTROL_ADAPTIVE_MEASURE_NOKARN;
+#else
+        fprintf(stderr,
+                "TT_RATE_CONTROL=adaptive-measure-nokarn: this tree has no tt_RATE_CONTROL_ADAPTIVE_MEASURE_NOKARN\n");
+        return false;
+#endif
+    }
     init.net.link_count = 1;
     tt_ret_t created = tt_Context_create_with(&ctx, &init);
     if (created != tt_RET_OK) {
