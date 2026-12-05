@@ -355,6 +355,8 @@ static bool create_context(void) {
         init.net.links[0].rate_control = tt_RATE_CONTROL_ADAPTIVE;
     } else if (rate_control != NULL && strcmp(rate_control, "adaptive-measure") == 0) {
         init.net.links[0].rate_control = tt_RATE_CONTROL_ADAPTIVE_MEASURE; // with the receiver-side measurement
+    } else if (rate_control != NULL && strcmp(rate_control, "adaptive-measure-nokarn") == 0) {
+        init.net.links[0].rate_control = tt_RATE_CONTROL_ADAPTIVE_MEASURE_NOKARN; // ... without Karn's rule
     }
     init.net.link_count = 1;
     tt_ret_t created = tt_Context_create_with(&ctx, &init);

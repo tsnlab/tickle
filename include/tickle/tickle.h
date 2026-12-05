@@ -960,6 +960,17 @@ struct tt_HybridState {
 // send time (tt_SUBMESSAGE_TYPE_FRAG_FIRST_LT / _CONT_LT). Nothing on the wire changes for a peer that does not take
 // part, and nothing at all on a link that is not set to this.
 #define tt_RATE_CONTROL_ADAPTIVE_MEASURE 3U
+// The same without Karn's rule (research, the A/B arm that removes it): RTprop, the repair timeout's round trip and the
+// fallback queue guard take every round trip sample, as before Karn. ADAPTIVE_MEASURE applies it: while a reader's
+// blocks come, RTprop and that reader's repair timeout are timed from its echoes of stamped originals only - a
+// transmission each names exactly - never from a unit that was repaired; without blocks the writer-side queue guard
+// keeps a unit sent before the last repair from it once it has the samples it needs to trip (adaptive_pacing
+// DESIGN.md 29.18-19).
+#define tt_RATE_CONTROL_ADAPTIVE_MEASURE_NOKARN 4U
+// Karn's rule in ADAPTIVE_MEASURE (research): 0 builds ADAPTIVE_MEASURE without it, as ADAPTIVE_MEASURE_NOKARN.
+#ifndef tt_MEASURE_KARN
+#define tt_MEASURE_KARN 1
+#endif
 #define tt_RATE_MIN_DEFAULT \
     100000U // tt_LinkOptions.rate_min_rate 0: this, or the cap if that is lower (bits per second)
 #define tt_RATE_QUEUE_MIN_NS 100000U // tt_LinkOptions.rate_queue_ns' least
@@ -1380,11 +1391,14 @@ struct tt_RateControl {
                           // unit counts as
     bool repair_next; // pace_repair_allowed() let a repair go and the seam has not yet counted it: it is not a new unit
     bool adaptive;
-    bool measure; // tt_RATE_CONTROL_ADAPTIVE_MEASURE: announce it, read the readers' blocks, stamp the originals
-    uint64_t measure_blocks;  // the readers' blocks read (research counter)
-    uint64_t measure_stamped; // originals sent stamped (FRAG_FIRST_LT / _CONT_LT; research counter)
-    uint32_t train_round;     // one per large sample sent with a train: the readers' trains of one sample share it
-    uint16_t train_skip;      // samples still to go without a train (the last ones went unanswered)
+    bool measure; // tt_RATE_CONTROL_ADAPTIVE_MEASURE(_NOKARN): announce it, read the readers' blocks, stamp the
+                  // originals
+    bool karn;    // ... with Karn's rule (ADAPTIVE_MEASURE and tt_MEASURE_KARN)
+    uint64_t karn_echo_samples; // repair timeout samples taken from echoes (research counter)
+    uint64_t measure_blocks;    // the readers' blocks read (research counter)
+    uint64_t measure_stamped;   // originals sent stamped (FRAG_FIRST_LT / _CONT_LT; research counter)
+    uint32_t train_round;       // one per large sample sent with a train: the readers' trains of one sample share it
+    uint16_t train_skip;        // samples still to go without a train (the last ones went unanswered)
     bool train_waited; // the link's first train has been waited for (once: a link whose trains are never read pays it
                        // once)
     // 2.3.0 (adaptive_pacing/DESIGN.md 29). The burst budget: datagrams of a sample's head sent unpaced, the train's
@@ -3282,6 +3296,9 @@ struct tt_PeerAck {
     // measure_misses ACKNACKs in a row without one.
     bool measure_capable;
     uint8_t measure_misses;
+    // Karn (tt_RateControl.karn): this reader's repair timeout is timed from its echoes - the time from a stamped
+    // original's send to the ACKNACK that echoed it - and its resends are not timed. Cleared with measure_capable.
+    bool repair_echo;
 #endif
 };
 

@@ -13,8 +13,8 @@
 //   - the zero value keeps what pacing_rate always meant: a program that sets only pacing_rate is FIXED at it, T1S's
 //     profile still paces at 75 % of its link_rate, the other profiles still do not pace, tt_PACING_OFF still turns
 //     pacing off - and rate_control holds the concrete mode after resolution;
-//   - FIXED without a pacing_rate, a value past tt_RATE_CONTROL_ADAPTIVE_MEASURE, the adaptive tunables on a link that
-//   is not
+//   - FIXED without a pacing_rate, a value past tt_RATE_CONTROL_ADAPTIVE_MEASURE_NOKARN, the adaptive tunables on a
+//   link that is not
 //     ADAPTIVE, ADAPTIVE with pacing off, a floor above the cap or below tt_LINK_RATE_MIN and a queue target below
 //     tt_RATE_QUEUE_MIN_NS are refused with tt_RET_INVALID_ARGUMENT, and each bound itself is accepted;
 //   - ADAPTIVE's defaults: the cap is link_rate, the floor tt_LINK_RATE_MIN, the burst four frames.
@@ -280,12 +280,14 @@ static void test_adaptive_defaults(void) {
 
 static void test_validation(void) {
     struct tt_InitOptions opts = one_link(tt_LINK_PROFILE_WIFI);
-    opts.net.links[0].rate_control = tt_RATE_CONTROL_ADAPTIVE_MEASURE + 1U;
-    expect_created(&opts, tt_RET_INVALID_ARGUMENT, "rate_control past ADAPTIVE_MEASURE");
+    opts.net.links[0].rate_control = tt_RATE_CONTROL_ADAPTIVE_MEASURE_NOKARN + 1U;
+    expect_created(&opts, tt_RET_INVALID_ARGUMENT, "rate_control past ADAPTIVE_MEASURE_NOKARN");
     opts.net.links[0].rate_control = tt_RATE_CONTROL_ADAPTIVE;
     expect_created(&opts, tt_RET_OK, "rate_control ADAPTIVE");
     opts.net.links[0].rate_control = tt_RATE_CONTROL_ADAPTIVE_MEASURE; // ADAPTIVE with the measurement (research)
     expect_created(&opts, tt_RET_OK, "rate_control ADAPTIVE_MEASURE");
+    opts.net.links[0].rate_control = tt_RATE_CONTROL_ADAPTIVE_MEASURE_NOKARN; // ... without Karn's rule (research)
+    expect_created(&opts, tt_RET_OK, "rate_control ADAPTIVE_MEASURE_NOKARN");
 
     opts = one_link(tt_LINK_PROFILE_WIFI);
     opts.net.links[0].rate_control = tt_RATE_CONTROL_FIXED;

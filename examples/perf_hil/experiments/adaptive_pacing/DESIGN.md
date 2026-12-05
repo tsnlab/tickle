@@ -1436,3 +1436,20 @@ A receiver-timed reading accumulates blocks until it holds 16 datagrams over 20 
 With rule A, rule B or the guard hand-over switched off, the matching test fails.
 
 **Counters (RESULT):** `measure_blocks`, `measure_stamped`, `measure_trips`, `measure_floor_holds`, `measure_probes`.
+
+#### 30.1 Karn in the measurement (toggle)
+
+The user's decision of 2026-12-05: Karn goes into the wire-extension path, and comes out again if it costs performance. It is a toggle, on by default:
+
+- `tt_RATE_CONTROL_ADAPTIVE_MEASURE` (3) applies it; `tt_RATE_CONTROL_ADAPTIVE_MEASURE_NOKARN` (4) measures without it, as 4cc77ab6 did. Building with `-Dtt_MEASURE_KARN=0` makes 3 behave as 4.
+- The benches take `TT_RATE_CONTROL=adaptive-measure` or `adaptive-measure-nokarn`, so the rig can run the two as separate arms.
+
+With an echo naming the exact transmission (`echo_tx_us` of a stamped original), Karn's rule is:
+
+- **RTprop** takes the readers' echoes only while blocks come (`ap_measure_active()`). A writer-side watermark sample may be a unit that waited behind a hole or went twice, so it is not taken (`karn_rtprop_skips`).
+- **The repair timeout** to a reader whose blocks echo is timed from the echoes. That covers srtt/rttvar, RACK's round trip and its least (`karn_echo_samples`), and a resend shown arrived is not timed: the original may be what arrived. The sample runs from the original's send to the ACKNACK that echoed it, the reader's ACKNACK delay included, as a resend's sample did. When the reader drops back (3 ACKNACKs without a block), its resends time it again.
+- **The writer-side fallback guard** (no blocks for 1 s) applies ff0e0c53's rule: a unit sent before the last repair gives no guard sample once the guard has `AP_KARN_AFTER_SAMPLES` (3) samples, while the link keeps up, unless it has had none for `AP_KARN_STARVE_RTTS` round trips (`karn_skips`, `karn_fallbacks`).
+
+**Tests:** the toggle; the repair timer from echoes, with the resend not timed and the drop-back; RTprop taking echoes only; and the fallback guard (S2's 450 ms repair waits: no trip once the guard has its samples; at a start they still go to it; without Karn they trip it). With the echo check taken out of the repair timer, the test fails.
+
+**Counters (RESULT):** `measure_karn`, `karn_echo_samples`, `karn_rtprop_skips`, `karn_skips`, `karn_fallbacks`.
