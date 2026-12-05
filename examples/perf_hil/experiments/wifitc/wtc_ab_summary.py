@@ -62,7 +62,7 @@ def run(b):
     return {"p50": st.median(v) if v else None, "first": lat.get(0, (0, None))[1], "lats": v, "lat_by_idx": lat, "n": len(v),
             "retx": g("retransmitted"), "deferred": g("pacing_repairs_deferred"), "holds": g("repair_holds"), "trains_sent": g("trains_sent"),
             "train_applied": g("train_applied"), "retrains": g("retrains_sent"), "retrain_answers": g("retrain_answers"), "first_st": first_st,
-            "bpb": bpb, "tr": tr}
+            "bpb": bpb, "tr": tr, "rc": g("rate_control"), **{k: g(k) for k in MEASURE_KEYS}}
 
 
 def med(xs):
@@ -82,6 +82,13 @@ def prof(w): return "M1" if w.startswith(("P", "RS")) else w
 
 
 ARMS = (("AUTO", "tickle-ad"), ("fmtu", "tickle-ad-fmtu"))
+# WTC_AB_ARMS="label=arm,label=arm": other arms for every reader that iterates ARMS (wtc_tails.py, wtc_collapse.py, wtc_undelivered.py), e.g. the
+# receiver-side measurement arms "AUTO=tickle-adm,fmtu=tickle-adm-fmtu". Two arms, as wtc_tails.py's verdict expects.
+if os.environ.get("WTC_AB_ARMS"):
+    ARMS = tuple(tuple(x.split("=", 1)) for x in os.environ["WTC_AB_ARMS"].split(","))
+# The writer's RESULT counters of the receiver-side measurement (ab/wire-ext's large bench): ACKNACK blocks applied, stamped originals sent,
+# receiver-signal queue trips, rule A floor holds, rule B probes. A build without the measurement prints none of them.
+MEASURE_KEYS = ("measure_blocks", "measure_stamped", "measure_trips", "measure_floor_holds", "measure_probes")
 
 
 def cell_table(builds, cells, dds_root, ref_roots=()):
@@ -133,9 +140,37 @@ def straddle(builds, H):
                       f"{', '.join(f'{p:.1f}x' for p in peaks)} |")
 
 
+def measure_table(roots, cells, arms):
+    """Per run: the writer's measurement counters (MEASURE_KEYS) and the treatment check - an arm whose name has "adm" must show
+    rate_control=3, measure_blocks > 0 and measure_stamped > 0; every other arm measure_blocks = measure_stamped = 0 (or no such keys: a build
+    without the measurement). A run that fails it is VOID. Returns the number of VOID runs."""
+    print("| cell | build | arm | run | p50 ms | rate_control | " + " | ".join(MEASURE_KEYS) + " | treatment |")
+    print("|---|---|---|---|---|---|" + "---|" * len(MEASURE_KEYS) + "---|")
+    void = 0
+    for w, size in cells:
+        for lab, root in roots:
+            for arm in arms:
+                for b in cellruns(root, w, size, prof(w), arm):
+                    r = run(b)
+                    if "adm" in arm:
+                        ok = r["rc"] == "3" and int(r["measure_blocks"] or 0) > 0 and int(r["measure_stamped"] or 0) > 0
+                    else:
+                        ok = int(r["measure_blocks"] or 0) == 0 and int(r["measure_stamped"] or 0) == 0
+                    void += not ok
+                    print(f"| {w} {size} | {lab} | {arm} | {b.split('/')[-1][:3].rstrip('_')} | {f(r['p50'])} | {r['rc'] or '-'} | "
+                          + " | ".join(str(r[k]) if r[k] is not None else "-" for k in MEASURE_KEYS) + f" | {'ok' if ok else 'VOID'} |")
+    print(f"\nMEASURE_TREATMENT {'OK' if void == 0 else 'VOID'} void_runs={void}")
+    return void
+
+
 if __name__ == "__main__":
     H = os.path.expanduser("~/rig_results_safe"); D10 = H + "/wtc_train10_20261202/full"
     mode = sys.argv[1]
+    if mode == "measure":  # measure <label=root>[,...] <W:size>[,...] [arm,...]: the measurement counters per run and the treatment check
+        roots = [tuple(x.split("=", 1)) for x in sys.argv[2].split(",")]
+        cells = [tuple(x.split(":")) for x in sys.argv[3].split(",")]
+        arms = sys.argv[4].split(",") if len(sys.argv) > 4 else ["tickle-adm", "tickle-adm-fmtu", "tickle-ad", "tickle-ad-fmtu"]
+        sys.exit(1 if measure_table(roots, cells, arms) else 0)
     if mode == "p5a":
         L = H + "/wtc_ab_p5a_20261202"
         cell_table([("8d4a5d71", L + "/base"), ("dee6b8d1 (P5a cap)", L + "/p5a")], [("P5a", "rl1m"), ("S2", "rl1m"), ("N4", "rl1m")], D10)

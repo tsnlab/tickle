@@ -9,6 +9,9 @@
 #   OUT=$HOME/rig_results_safe/wtc_<set>  LARGE_SZ=131072  DUR_SMALL=30 DUR_LARGE=60  FIRST_ROUND=1
 #   MODE=cal runs the calibration of every profile instead (PLAN.md section 4).
 #   ADAPTIVE_PLAN.md: FWS may name "tickle-lg" (the small-sample node as a large-samples build: the control of "tickle-ad" in the small cells), "tickle-ad" (tt_LinkOptions.rate_control = ADAPTIVE; TT_RATE_CONTROL=adaptive) or
+#   "tickle-adm" (tt_RATE_CONTROL_ADAPTIVE_MEASURE, research: TT_RATE_CONTROL=adaptive-measure; binaries from wtc_build_measure.sh <commit> <bin dir>,
+#   e.g. ab/wire-ext 4cc77ab6, run with WTC_PI_BIN=<bin dir>. This tree's bench refuses the value in a library without it; an older bench ignores it
+#   and runs without rate control - wtc_ab_summary.py measure flags either run VOID),
 #   "tickle-ad-c<Mbit/s>" (the same, capped), RATE_STEP="<second>:<Mbit/s> ..." steps the link's rate that many seconds
 #   after the near side starts (both taps, other netem settings kept), READERS=<n> runs n reader processes of a rel_large
 #   cell in the far namespace (TT_CONTEXT_ID 4, 5, ...; their outputs in <run>.far2, .far3).
@@ -85,6 +88,7 @@ variant_env() {
         r[0-9]*) TV_ENV="$TV_ENV TT_PACING_BPS=$((${part#r} * 1000000))" ;;
         p[0-9]*) TV_ENV="$TV_ENV TT_PACING_BPS=$((${CARRIED_KBIT:?CARRIED_KBIT unset} * ${part#p} * 10))" ;; # percent of the profile's carried rate (PLAN.md section 10)
         ad) TV_ENV="$TV_ENV TT_RATE_CONTROL=adaptive"; TV_BIN=lg ;; # rate_control ADAPTIVE (ADAPTIVE_PLAN.md)
+        adm) TV_ENV="$TV_ENV TT_RATE_CONTROL=adaptive-measure"; TV_BIN=lg ;; # ADAPTIVE with the receiver-side measurement (research, ab/wire-ext)
         lg) TV_BIN=lg ;;                                              # the large-samples small-sample node, no option: ad's control
         c[0-9]*) TV_ENV="$TV_ENV TT_PACING_BPS=$((${part#c} * 1000000))" ;; # with ad: the cap, Mbit/s
         k[0-9]*) TV_ENV="$TV_ENV TT_PACING_BPS=$((${part#k} * 1000)) TT_LINK_RATE_BPS=1000000000" ;; # a fixed rate in kbit/s (without ad), e.g. tickle-k3770

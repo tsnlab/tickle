@@ -354,6 +354,16 @@ static bool create_context(void) {
     if (rate_control != NULL && strcmp(rate_control, "adaptive") == 0) {
         init.net.links[0].rate_control = tt_RATE_CONTROL_ADAPTIVE;
     }
+    // TT_RATE_CONTROL=adaptive-measure: the same with the receiver-side measurement (research, ab/wire-ext); refused by
+    // a tree without it rather than run as something else.
+    if (rate_control != NULL && strcmp(rate_control, "adaptive-measure") == 0) {
+#ifdef tt_RATE_CONTROL_ADAPTIVE_MEASURE
+        init.net.links[0].rate_control = tt_RATE_CONTROL_ADAPTIVE_MEASURE;
+#else
+        fprintf(stderr, "TT_RATE_CONTROL=adaptive-measure: this tree has no tt_RATE_CONTROL_ADAPTIVE_MEASURE\n");
+        return false;
+#endif
+    }
     init.net.link_count = 1;
     tt_ret_t created = tt_Context_create_with(&ctx, &init);
     if (created != tt_RET_OK) {
