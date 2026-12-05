@@ -1571,6 +1571,36 @@ static void test_measure_karn_fallback_guard(void) {
     EXPECT_EQ_U64(0, ap.karn_skips);
 }
 
+static void test_measure_rate_counts_the_intervals_of_a_block(void) {
+    // A block's span is first to last arrival: rx_units - 1 intervals. Blocks of 21 units 20 unit-times apart on a
+    // 4 Mbit/s link read 4 Mbit/s (counting 21 units read 4.2); a block of one unit gives no rate.
+    create_adaptive(tt_RATE_CONTROL_ADAPTIVE_MEASURE);
+    publish_and_send();
+    struct tt_PeerAck* ack = find_peer_ack(&pub, PEER_ID, PEER_ENTITY);
+    struct tt_Header header = {.magic_value = NATIVE_MAGIC_VALUE, .version = tt_VERSION, .source = PEER_ID};
+    const uint64_t link_bps = 4000000ULL;
+    const uint64_t unit_bits = (uint64_t)node.rate[0].unit_wire * 8U;
+    const uint32_t span_us = (uint32_t)((20U * unit_bits * 1000000ULL) / link_bps);
+    struct tt_AckNackMeasure block = {.kind = tt_ACKNACK_MEASURE_KIND,
+                                      .length = sizeof(struct tt_AckNackMeasure),
+                                      .q_floor_8us = 0,
+                                      .rx_units = 21,
+                                      .rx_bytes = 21U * 1468U,
+                                      .rx_span_us = span_us};
+    struct ap_pacer* ap = &node.rate[0].ap;
+    rate_measure(&node, PEER_IP, &header, ack, &block);
+    rate_measure(&node, PEER_IP, &header, ack, &block);
+    EXPECT_TRUE(ap->m_last_rx_bps != 0);
+    EXPECT_TRUE(ap->m_last_rx_bps * 1000U >= link_bps * 995U && ap->m_last_rx_bps * 1000U <= link_bps * 1005U);
+    uint32_t acc = ap->m_acc_units;
+    block.rx_units = 1;
+    block.rx_span_us = 0;
+    rate_measure(&node, PEER_IP, &header, ack, &block);
+    EXPECT_EQ_U32(acc, ap->m_acc_units);
+    EXPECT_EQ_U64(3, node.rate[0].measure_blocks); // read all the same: its queue and echo still count
+    destroy_adaptive();
+}
+
 int main(void) {
     tt_current_log_level = TT_LOG_NONE;
     test_first_sample_sets_the_rate();
@@ -1627,6 +1657,7 @@ int main(void) {
     test_measure_rule_b_probes_a_held_low_rate();
     test_measure_falls_back_without_blocks();
     test_measure_karn_toggle();
+    test_measure_rate_counts_the_intervals_of_a_block();
     test_measure_karn_repair_timer_from_echoes();
     test_measure_karn_rtprop_takes_echoes_only();
     test_measure_karn_fallback_guard();

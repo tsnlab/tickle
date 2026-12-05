@@ -24096,8 +24096,14 @@ static void rate_measure_apply(struct tt_Context* node, uint8_t link, struct tt_
     rate->measure_blocks++;
     uint16_t q_8us = rd16(header, block->q_floor_8us);
     uint64_t q_ns = q_8us == tt_ACKNACK_MEASURE_NONE ? UINT64_MAX : (uint64_t)q_8us * MEASURE_UNIT_NS;
-    uint32_t units = rd16(header, block->rx_units);
-    uint64_t span_ns = (uint64_t)rd32(header, block->rx_span_us) * tt_MICROSECOND;
+    // The block's span runs from its first arrival to its last: rx_units - 1 intervals, so the data delivered in it is
+    // that many units, not rx_units (the fencepost: counted as rx_units, the receiver-timed rate read units / (units -
+    // 1) high - ~7 % at the ~15 units a block of the rig's P6 carried, 1.055 x the link against 7fb539cc's 1.025, and
+    // the pacing that followed built the queue the receiver guard then drained; WIRE_AB_2026-12-05.md). A block of
+    // one unit has no interval and gives no rate.
+    uint32_t rx_units = rd16(header, block->rx_units);
+    uint32_t units = rx_units >= 2U ? rx_units - 1U : 0U;
+    uint64_t span_ns = units != 0 ? (uint64_t)rd32(header, block->rx_span_us) * tt_MICROSECOND : 0U;
     uint64_t bits = (uint64_t)units * rate->unit_wire * BITS_IN_1BYTE;
     uint64_t since_ns = 0;
     uint64_t rtt_ns = measure_echo_rtt(header, block, now, &since_ns);
