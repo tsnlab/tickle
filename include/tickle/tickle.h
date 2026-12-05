@@ -3240,6 +3240,11 @@ struct tt_PeerAck {
     uint32_t repair_rack_serial;
     uint32_t repair_rack_rtt_ns;
     uint32_t repair_min_rtt_ns;
+    // ADAPTIVE links: the least round trip of a repair its watermark showed arrived (large_order_arrived() only - not
+    // one an ACKNACK left out, which may read microseconds). RACK's time rule runs on it there (large_resend_due()):
+    // RACK.rtt includes the reader's ACKNACK delay, 120-230 ms on a 40 ms path (REPAIR_TIMING_128K_2026-12-05). 0:
+    // none.
+    uint32_t repair_min_arrived_ns;
     // The latest large send this reader has shown received (the context's order of large sends; 0: none yet), and
     // when an ACKNACK first showed it (tt_get_ns() >> 10): the reader's progress through what went before a pending
     // resend, which holds the repair timeout (large_resend_due()).
