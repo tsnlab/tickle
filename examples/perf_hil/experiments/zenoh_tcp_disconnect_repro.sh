@@ -69,7 +69,7 @@ netns_up() {
     if [ -n "$NETEM" ]; then
         # shellcheck disable=SC2086 # NETEM is a deliberate word list
         sudo -n ip netns exec "$NS2" tc qdisc add dev zfv2 root netem $NETEM || return 1
-        sudo -n ip netns exec "$NS2" tc qdisc show dev zfv2 | grep -q netem || return 1
+        grep -q netem < <(sudo -n ip netns exec "$NS2" tc qdisc show dev zfv2) || return 1
     fi
 }
 

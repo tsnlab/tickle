@@ -89,7 +89,7 @@ hatched=0
 code_lines() { grep -nv '^[[:space:]]*#' "$1"; }
 
 flag() { # file line kind message
-    if sed -n "${2}p" "$1" | grep -q 'whole-log-not-needed:'; then
+    if grep -q 'whole-log-not-needed:' < <(sed -n "${2}p" "$1"); then
         hatched=$((hatched + 1))
         return
     fi
@@ -108,7 +108,7 @@ while IFS= read -r f; do
     # (a) a benchmark binary piped straight into a filter.
     while IFS=: read -r ln rest; do
         [ -n "${ln:-}" ] || continue
-        printf '%s' "$rest" | grep -qE "${PRODUCER}[^|]*\|[[:space:]]*($FILTERS)\b" || continue
+        grep -qE "${PRODUCER}[^|]*\|[[:space:]]*($FILTERS)\b" < <(printf '%s' "$rest") || continue
         flag "$f" "$ln" "a" "a measured process's output goes straight into a filter; the rest is unreachable"
     done < <(code_lines "$f")
 
@@ -127,15 +127,15 @@ while IFS= read -r f; do
         filter_lines=""
         while IFS=: read -r ln text; do
             [ -n "${ln:-}" ] || continue
-            printf '%s' "$text" | grep -qE "($pat)" || continue
+            grep -qE "($pat)" < <(printf '%s' "$text") || continue
             # A redirect target is a write, not a consumption.
             stripped=$(printf '%s' "$text" | sed -E "s#[0-9]*>>?[[:space:]]*($pat)##g")
-            printf '%s' "$stripped" | grep -qE "($pat)" || continue
-            if printf '%s' "$stripped" | grep -qE "\b($WHOLE)\b[^|;]*($pat)"; then
+            grep -qE "($pat)" < <(printf '%s' "$stripped") || continue
+            if grep -qE "\b($WHOLE)\b[^|;]*($pat)" < <(printf '%s' "$stripped"); then
                 whole_seen=1
                 break
             fi
-            if printf '%s' "$stripped" | grep -qE "\b($FILTERS)\b[^|;]*($pat)"; then
+            if grep -qE "\b($FILTERS)\b[^|;]*($pat)" < <(printf '%s' "$stripped"); then
                 filter_lines="$filter_lines $ln"
             fi
         done < <(code_lines "$f")

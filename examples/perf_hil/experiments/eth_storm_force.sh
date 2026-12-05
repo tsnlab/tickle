@@ -33,7 +33,7 @@ for t in FM FB FP FPB; do
         echo "REFUSED: $TREES/$t exists"
         exit 2
     fi
-    mkdir -p "$TREES/$t" && cp -r "$REPO/src" "$REPO/include" "$REPO/examples" "$TREES/$t/" || exit 1
+    mkdir -p "$TREES/$t" && cp -R "$REPO/src" "$REPO/include" "$REPO/examples" "$TREES/$t/" || exit 1
     python3 -I "$HERE/eth_storm_force.py" make "$TREES/$t" "${PIN[$t]}" "${BACKOFF[$t]}" "$FORCE_EVERY" || exit 1
     echo "--- $t: diff against this checkout"
     diff "$REPO/src/tickle.c" "$TREES/$t/src/tickle.c" | grep -c '^>'

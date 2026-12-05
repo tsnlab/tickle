@@ -42,7 +42,7 @@ for tree in "${trees[@]}"; do
     dir="$TMP/$tree"
     mkdir -p "$dir"
     if [ "$tree" = WORKTREE ]; then
-        cp -r "$ROOT/src" "$ROOT/include" "$ROOT/tests" "$dir/"
+        cp -R "$ROOT/src" "$ROOT/include" "$ROOT/tests" "$dir/"
     else
         git -C "$ROOT" archive "$tree" src include tests | tar -x -C "$dir" || {
             echo "FAIL  $tree: cannot extract"
@@ -79,13 +79,13 @@ for tree in "${trees[@]}"; do
         fi
     }
     # A reader's ACKNACK to an ordinary HEARTBEAT carries 0 in reserved in every build.
-    if printf '%s\n' "$out" | grep -Eq '^R-plain-res +reserved=0$'; then
+    if grep -Eq '^R-plain-res +reserved=0$' < <(printf '%s\n' "$out"); then
         echo "PASS  $tree: an ordinary HEARTBEAT is answered with reserved 0"
     else
         echo "FAIL  $tree: an ordinary HEARTBEAT is not answered with reserved 0"
         failed=1
     fi
-    if printf '%s\n' "$out" | grep -q '^R-train-span *n/a'; then
+    if grep -q '^R-train-span *n/a' < <(printf '%s\n' "$out"); then
         echo "PASS  $tree: no packet train in this build (the reader answers every HEARTBEAT as above)"
     else
         span=$(printf '%s\n' "$out" | sed -n 's/^R-train-span .*reserved=//p')

@@ -274,7 +274,7 @@ else
 fi
 
 override=()
-if colcon build --help 2>/dev/null | grep -q -- --allow-overriding; then
+if grep -q -- --allow-overriding < <(colcon build --help 2>/dev/null); then
     override=(--allow-overriding "${PACKAGES[@]}")
 fi
 build() {

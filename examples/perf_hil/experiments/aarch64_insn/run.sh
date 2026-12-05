@@ -90,7 +90,7 @@ for spec in $ARMS; do
     build "$l" "${spec#*=}" || { echo "FATAL: build $l" | tee -a "$OUTD/summary.txt"; exit 1; }
 done
 # A2: A's binaries, run again - the A/A control.
-cp -r "$WORK/bin/${LABELS[0]}" "$WORK/bin/A2"
+cp -R "$WORK/bin/${LABELS[0]}" "$WORK/bin/A2"
 LABELS+=(A2)
 
 run_one() { # $1 label $2 shape $3 rep

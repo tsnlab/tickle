@@ -7,7 +7,7 @@
 set -uo pipefail
 input=$(cat)
 cmd=$(printf '%s' "$input" | jq -r '.tool_input.command // empty')
-printf '%s' "$cmd" | grep -qE '(^|[;&|[:space:]])git[[:space:]]+add([[:space:]]|$)' || exit 0
+grep -qE '(^|[;&|[:space:]])git[[:space:]]+add([[:space:]]|$)' < <(printf '%s' "$cmd") || exit 0
 
 root=$(git rev-parse --show-toplevel 2>/dev/null || exit 0)
 [ -f "$root/.clang-format" ] || exit 0

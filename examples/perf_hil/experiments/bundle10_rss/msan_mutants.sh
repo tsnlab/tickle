@@ -25,8 +25,8 @@ failed=0
 mutant() {
     local name=$1 dir="$TMP/$1"
     mkdir -p "$dir/src" "$dir/platform/linux"
-    cp -r "$ROOT/include" "$dir/"
-    cp -r "$ROOT/examples" "$dir/"
+    cp -R "$ROOT/include" "$dir/"
+    cp -R "$ROOT/examples" "$dir/"
     cp "$ROOT/src/"*.c "$ROOT/src/"*.h "$dir/src/"
     cp "$ROOT/platform/linux/garbage_ctx_check.c" "$ROOT/platform/linux/garbage_ctx_check.sh" "$dir/platform/linux/"
     # A mutant whose anchor is gone is a check that did not run: it fails the script, not just this function.
