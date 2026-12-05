@@ -11,7 +11,7 @@ read them with `git show 3c0c505b:<path>` ([DESIGN.md](DESIGN.md), section 16).
 
 ## [Unreleased]
 
-## [2.2.0] - 2026-11-13
+## [2.2.0] - 2026-12-05
 
 The wireless and time-varying stage of the user's release order (2026-11-01), on emulated links (netem, `tc`) and the two-Pi
 rig: no real wireless hardware is used at any stage. Compatible with 2.1.0 on the wire: `tt_VERSION` stays 14 (checked 2026-11-12:
