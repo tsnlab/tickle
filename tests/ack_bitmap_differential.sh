@@ -44,7 +44,7 @@ build() { # build <tree-root> <out>
 
 mkdir -p "$WORK/old" "$WORK/new"
 git -C "$ROOT" archive "$BASE" src include | tar -x -C "$WORK/old"
-cp -r "$ROOT/src" "$ROOT/include" "$WORK/new/"
+cp -R "$ROOT/src" "$ROOT/include" "$WORK/new/"
 build "$WORK/old" "$WORK/old.bin"
 build "$WORK/new" "$WORK/new.bin"
 

@@ -54,7 +54,7 @@ git -C "$REPO" archive HEAD | tar -x -C "$WORK" -f - --one-top-level=src_plain |
 # K = 1, 5 and 9: 4, 20 and 36 bytes on aarch64, none a multiple of 32.
 PADS="1 5 9"
 for k in $PADS; do
-    cp -r "$WORK/src_plain" "$WORK/src_pert$k"
+    cp -R "$WORK/src_plain" "$WORK/src_pert$k"
     {
         printf '__asm__(".text\\n\\t%s");\n' "$(for _ in $(seq 1 "$k"); do printf 'nop\\n\\t'; done)"
         cat "$WORK/src_plain/src/tickle.c"

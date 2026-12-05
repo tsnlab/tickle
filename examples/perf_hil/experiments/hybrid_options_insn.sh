@@ -39,7 +39,7 @@ if [ -n "$B_REF" ]; then
     git -C "$ROOT" archive "$B_REF" src include tests/test_mock.h | tar -x -C "$WORK/B"
     B_NAME=$(git -C "$ROOT" rev-parse --short "$B_REF")
 else
-    cp -r "$ROOT/src" "$ROOT/include" "$WORK/B/"
+    cp -R "$ROOT/src" "$ROOT/include" "$WORK/B/"
     mkdir -p "$WORK/B/tests" && cp "$ROOT/tests/test_mock.h" "$WORK/B/tests/"
     B_NAME="working tree on $(git -C "$ROOT" rev-parse --short HEAD)"
 fi

@@ -303,7 +303,7 @@ done
 # maps_ok <maps file> <arm>: the arm's rmw library is loaded, and for rmw_tickle exactly the one built here and no other.
 maps_ok() {
     case "$2" in
-        tickle) grep -qx "$TICKLE_LIB" "$1" && ! grep 'librmw_tickle\.so' "$1" | grep -vqx "$TICKLE_LIB" ;;
+        tickle) grep -qx "$TICKLE_LIB" "$1" && ! grep -vqx "$TICKLE_LIB" < <(grep 'librmw_tickle\.so' "$1") ;;
         fastdds*) grep -q '/librmw_fastrtps_cpp\.so' "$1" ;;
         cyclonedds) grep -q '/librmw_cyclonedds_cpp\.so' "$1" ;;
     esac

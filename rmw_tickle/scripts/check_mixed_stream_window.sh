@@ -65,7 +65,7 @@ DEADLINE=135
         echo "FATAL: ROS_DISTRO unset after sourcing $ros_setup"
         exit 2
     }
-    echo "rmw_tickle on AMENT_PREFIX_PATH: $(echo "${AMENT_PREFIX_PATH:-}" | tr ':' '\n' | grep -m1 rmw_tickle || echo NONE)"
+    echo "rmw_tickle on AMENT_PREFIX_PATH: $(grep -m1 rmw_tickle < <(echo "${AMENT_PREFIX_PATH:-}" | tr ':' '\n') || echo NONE)"
     export RMW_IMPLEMENTATION=rmw_tickle
     # The counters live in each process's own log, not in the check's summary: the traffic line is
     # printed by node_destroy_locked, and the check only tails a few lines of each process. Reading

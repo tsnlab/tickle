@@ -90,7 +90,7 @@ ZBUILD_ENV=${ZBUILD_ENV:-}
 # options; a figure from it may never be presented as zenoh-pico out of the box.
 K=$HOME/.ssh/tickle_ci_ed25519; CLIENT=10.1.1.214; SERVER=10.1.1.213
 sh_() { ssh -i "$K" -o BatchMode=yes -o ConnectTimeout=10 "ci@$1" "${@:2}"; }
-tc_netem_present() { sh_ "$CLIENT" "tc qdisc show dev eth0" 2>/dev/null | grep -q netem; }
+tc_netem_present() { grep -q netem < <(sh_ "$CLIENT" "tc qdisc show dev eth0" 2>/dev/null); }
 tc_apply() {
     case "$1" in
     N0) sh_ "$CLIENT" "sudo -n tc qdisc del dev eth0 root" >/dev/null 2>&1 || true

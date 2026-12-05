@@ -295,7 +295,7 @@ rep_tickle() { # rep_tickle <rep>
     fi
     # The history identity, checked here for TickLE as record_rep() checks it for the vendors: a repetition whose
     # client or server line does not echo it is dropped whole, before anything reads it.
-    if [ -n "$WANT_HISTORY" ] && grep -E '^arm=\S+ RESULT:' "$sub" | grep -vqF " $WANT_HISTORY "; then
+    if [ -n "$WANT_HISTORY" ] && grep -vqF " $WANT_HISTORY " < <(grep -E '^arm=\S+ RESULT:' "$sub"); then
         say "  tickle HISTORY IDENTITY FAILED: a RESULT line in $sub does not echo $WANT_HISTORY. This rep is not recorded."
         return 0
     fi
@@ -543,7 +543,7 @@ echo scan=ok" </dev/null 2>&1)
     *scan=ok*) ;;
     *) say "  leftovers before $1: the scan could not look ($(printf '%s' "$out" | tail -1))"; return 0 ;;
     esac
-    if printf '%s\n' "$out" | grep -q '^LEFTOVER'; then
+    if grep -q '^LEFTOVER' < <(printf '%s\n' "$out"); then
         say "  leftovers before $1, stopped with TERM:"
         printf '%s\n' "$out" | grep '^LEFTOVER' | sed 's/^/    /' | tee -a "$OUT"
     else

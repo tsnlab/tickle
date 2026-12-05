@@ -112,8 +112,8 @@ for spec in $ARMS; do
     build "$l" "${src#@}" >"$OUTD/build_$l.log" 2>&1 || { echo "FATAL: build $l (build_$l.log)" | tee -a "$SUM"; exit 1; }
     echo "built $l from ${src#@}" | tee -a "$SUM"
 done
-cp -r "$WORK/bin/${LABELS[0]}" "$WORK/bin/${LABELS[0]}2"
-cp -r "$WORK/bin" "$OUTD/bin" # kept, so a block's pc in a .count file can be disassembled afterwards
+cp -R "$WORK/bin/${LABELS[0]}" "$WORK/bin/${LABELS[0]}2"
+cp -R "$WORK/bin" "$OUTD/bin" # kept, so a block's pc in a .count file can be disassembled afterwards
 LABELS+=("${LABELS[0]}2")
 
 NSID=0

@@ -117,7 +117,7 @@ for rep in $(seq 1 "$REPS"); do
     done
     if [ "$rc" -ne 0 ]; then
         mkdir -p "$CAPDIR/rep${rep}.evidence"
-        cp -r "$RMW_PERF_WS/build/buildfarm_perf_tests/launch_test/"*two_process_rmw_*.txt \
+        cp -R "$RMW_PERF_WS/build/buildfarm_perf_tests/launch_test/"*two_process_rmw_*.txt \
               "$RMW_PERF_WS/build/buildfarm_perf_tests/test_results/" "$CAPDIR/rep${rep}.evidence/" 2>/dev/null || true
         # Name every cell whose xunit reports a failure, so a second failure mode is visible in the
         # summary rather than only in a directory nobody opens.

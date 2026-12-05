@@ -239,7 +239,7 @@ if [ "$void" = 1 ]; then
     echo "SESSION: VOID" | tee -a "$OUT"
     exit 3
 fi
-if printf '%s\n' "${verdict[@]}" | grep -q FAIL; then
+if grep -q FAIL < <(printf '%s\n' "${verdict[@]}"); then
     echo "SESSION: TickLE FAILS - row 47's TickLE cell does not read works" | tee -a "$OUT"
     exit 4
 fi

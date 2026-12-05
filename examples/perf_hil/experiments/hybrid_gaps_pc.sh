@@ -69,7 +69,7 @@ patched_src() { # <K> -> prints the copy's root
     local k=$1 root=$WORK/src_c$1
     rm -rf "$root"
     mkdir -p "$root"
-    cp -r "$TREE/src" "$TREE/include" "$root/"
+    cp -R "$TREE/src" "$TREE/include" "$root/"
     local pattern='for (; k < LARGE_BATCH \&\& next < last; k++) {'
     local hits
     hits=$(grep -c "for (; k < LARGE_BATCH && next < last; k++) {" "$root/src/tickle.c")

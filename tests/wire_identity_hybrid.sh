@@ -48,7 +48,7 @@ grep -q HYBRID_SEND_WIRE_PRINT "$TMP/tests/test_hybrid_send.c" ||
 git -C "$ROOT" archive "$PARENT" src include tests/test_mock.h tests/test_common.h | tar -x -C "$TMP/parent" || exit 1
 for t in change mutant; do
     mkdir -p "$TMP/$t/tests"
-    cp -r "$ROOT/src" "$ROOT/include" "$TMP/$t/"
+    cp -R "$ROOT/src" "$ROOT/include" "$TMP/$t/"
     cp "$ROOT/tests/test_mock.h" "$ROOT/tests/test_common.h" "$TMP/$t/tests/"
 done
 if [ "$(grep -c 'header_l->zero = 0;' "$TMP/mutant/src/tickle.c")" != 1 ]; then

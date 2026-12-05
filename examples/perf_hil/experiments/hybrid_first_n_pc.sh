@@ -87,9 +87,9 @@ export_tree() { # <commit|WORKTREE> <dir>
     rm -rf "$2"
     mkdir -p "$2"
     if [ "$1" = WORKTREE ]; then
-        cp -r "$TREE/src" "$TREE/include" "$2/" || return 1
+        cp -R "$TREE/src" "$TREE/include" "$2/" || return 1
     elif [ "${1#DIR:}" != "$1" ]; then # DIR:<path>: a tree's src/ and include/ copied as they are (an instrumented copy)
-        cp -r "${1#DIR:}/src" "${1#DIR:}/include" "$2/" || return 1
+        cp -R "${1#DIR:}/src" "${1#DIR:}/include" "$2/" || return 1
     else
         git -C "$TREE" archive "$1" src include | tar -x -C "$2" || return 1
     fi

@@ -31,7 +31,7 @@ for t in P1 P2; do
         echo "REFUSED: $TREES/$t exists"
         exit 2
     fi
-    mkdir -p "$TREES/$t" && cp -r "$REPO/src" "$REPO/include" "$REPO/examples" "$TREES/$t/" || exit 1
+    mkdir -p "$TREES/$t" && cp -R "$REPO/src" "$REPO/include" "$REPO/examples" "$TREES/$t/" || exit 1
 done
 python3 -I "$HERE/eth_storm_provoke.py" make "$TREES/P1" 0 || exit 1
 python3 -I "$HERE/eth_storm_provoke.py" make "$TREES/P2" 1 || exit 1

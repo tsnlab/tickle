@@ -60,7 +60,7 @@ set_loss() {
         sudo -n ip netns exec "${pair%%:*}" tc qdisc del dev "${pair#*:}" root 2>/dev/null
         if [ "$1" != 0 ]; then
             sudo -n ip netns exec "${pair%%:*}" tc qdisc add dev "${pair#*:}" root netem loss "$1%" || return 1
-            sudo -n ip netns exec "${pair%%:*}" tc qdisc show dev "${pair#*:}" | grep -q "loss $1%" || return 1
+            grep -q "loss $1%" < <(sudo -n ip netns exec "${pair%%:*}" tc qdisc show dev "${pair#*:}") || return 1
         fi
     done
 }

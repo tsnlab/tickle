@@ -284,7 +284,7 @@ build_arm() { # $1 arm
 for arm in $ARMS; do build_arm "$arm" & done
 wait
 for arm in $ARMS; do
-    tail -1 "$OUTD/build_$arm.log" | grep -q '^BUILD_OK$' || { say "FATAL: build of $arm failed - $OUTD/build_$arm.log"; exit 1; }
+    grep -q '^BUILD_OK$' < <(tail -1 "$OUTD/build_$arm.log") || { say "FATAL: build of $arm failed - $OUTD/build_$arm.log"; exit 1; }
 done
 say "    built in $(($(date +%s) - T0)) s"
 

@@ -57,7 +57,7 @@ for doc in "${DOCS[@]}"; do
     # matched by grep, not a command substitution - single quotes are what keeps it literal.
     while IFS= read -r candidate; do
         sha="${candidate//\`/}"
-        if grep -n -- "$sha" "$doc" | grep -q 'doc-shas-ignore'; then
+        if grep -q 'doc-shas-ignore' < <(grep -n -- "$sha" "$doc"); then
             continue
         fi
         checked=$((checked + 1))

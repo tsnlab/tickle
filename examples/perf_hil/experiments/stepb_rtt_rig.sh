@@ -97,7 +97,7 @@ for a in $ARMS $CONTROL_ARMS; do
 done
 
 # The reader decides every verdict; one that cannot pass its own selftest is not trusted with a rig session.
-python3 "$X/stepb_rtt_read.py" --selftest 2>&1 | tail -1 | grep -qx 'SELFTEST PASS' ||
+grep -qx 'SELFTEST PASS' < <(python3 "$X/stepb_rtt_read.py" --selftest 2>&1 | tail -1) ||
     { echo "REFUSED: stepb_rtt_read.py --selftest does not pass" >&2; exit 1; }
 
 if [ "$PC_PREFLIGHT" = 1 ]; then
@@ -273,7 +273,7 @@ done
 # maps_ok <maps file> <arm>: the arm's rmw library is loaded, and for rmw_tickle exactly the one built here and no other.
 maps_ok() {
     case "$2" in
-        tickle@*) grep -qx "$TICKLE_LIB" "$1" && ! grep 'librmw_tickle\.so' "$1" | grep -vqx "$TICKLE_LIB" ;;
+        tickle@*) grep -qx "$TICKLE_LIB" "$1" && ! grep -vqx "$TICKLE_LIB" < <(grep 'librmw_tickle\.so' "$1") ;;
         fastdds) grep -q '/librmw_fastrtps_cpp\.so' "$1" ;;
         cyclonedds) grep -q '/librmw_cyclonedds_cpp\.so' "$1" ;;
     esac

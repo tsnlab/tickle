@@ -106,7 +106,7 @@ echo "run_rmw_suite: checkout $TOP -> $BASE"
 TS_C_DIR="$INSTALL_BASE/rosidl_typesupport_tickle_c/share/rosidl_typesupport_tickle_c/cmake"
 TS_CPP_DIR="$INSTALL_BASE/rosidl_typesupport_tickle_cpp/share/rosidl_typesupport_tickle_cpp/cmake"
 override=()
-if colcon build --help 2>/dev/null | grep -q -- --allow-overriding; then
+if grep -q -- --allow-overriding < <(colcon build --help 2>/dev/null); then
     override=(--allow-overriding rosidl_typesupport_tickle_c rosidl_typesupport_tickle_cpp rmw_tickle)
 fi
 if ! colcon build --base-paths "$SRC" \

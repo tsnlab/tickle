@@ -87,7 +87,7 @@ if [ "${DEBT2_LOCKED:-0}" != 1 ]; then
         say "REFUSED: $REPO has local changes under examples/perf_hil - the harness would not be $SHA's"
         exit 1
     fi
-    python3 "$HERE/debt2_read.py" --selftest | tail -1 | grep -q '^SELFTEST OK' ||
+    grep -q '^SELFTEST OK' < <(python3 "$HERE/debt2_read.py" --selftest | tail -1) ||
         { say "REFUSED: debt2_read.py's selftest does not pass"; exit 1; }
     case "$REPS" in '' | *[!0-9]*) say "REFUSED: REPS='$REPS'"; exit 2 ;; esac
     say "=== debt 2: sha ${SHA:0:8}; F 4-fragment DATA_FRAG under loss ($REPS reps an arm); M discovery join (M3) ==="

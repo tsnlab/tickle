@@ -23,7 +23,7 @@ trap 'rm -rf "$WORK"' EXIT
 
 mkdir -p "$WORK/A" "$WORK/B"
 git -C "$ROOT" archive "$BASE" src include tests/test_mock.h | tar -x -C "$WORK/A"
-cp -r "$ROOT/src" "$ROOT/include" "$WORK/B/"
+cp -R "$ROOT/src" "$ROOT/include" "$WORK/B/"
 mkdir -p "$WORK/B/tests" && cp "$ROOT/tests/test_mock.h" "$WORK/B/tests/"
 for arm in A B; do
     mkdir -p "$WORK/$arm/examples/perf_hil/experiments"
