@@ -52,7 +52,7 @@ if [ -z "$asserted" ]; then
     exit 1
 fi
 for name in $asserted; do
-    if ! printf '%s\n' "$defined" | grep -qx "$name"; then
+    if ! grep -qx "$name" < <(printf '%s\n' "$defined"); then
         echo "check-unsupported-list: FAIL $name is asserted UNSUPPORTED by the test but rmw_unsupported.c"
         echo "  no longer defines it - the entry point is implemented, so it must leave the test's list too,"
         echo "  and be counted as supported in docs/RMW.md's support table."

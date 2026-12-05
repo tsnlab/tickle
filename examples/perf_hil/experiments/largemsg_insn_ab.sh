@@ -102,7 +102,7 @@ build_arm() { # $1 label, $2 commit or @dir
 for spec in $ARMS; do build_arm "${spec%%=*}" "${spec#*=}" & done
 wait
 for l in "${LABELS[@]}"; do
-    tail -1 "$OUTD/build_$l.log" | grep -q '^BUILD_OK$' || { say "FATAL: build of $l failed - $OUTD/build_$l.log"; exit 1; }
+    grep -q '^BUILD_OK$' < <(tail -1 "$OUTD/build_$l.log") || { say "FATAL: build of $l failed - $OUTD/build_$l.log"; exit 1; }
 done
 say "    built in $(($(date +%s) - T0)) s"
 PROBE="$WORK/probe.c"

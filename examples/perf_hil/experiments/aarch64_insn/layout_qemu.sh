@@ -140,9 +140,9 @@ for spec in $ARMS; do
     build "$l" "$fl" >"$OUTD/build_$l.log" 2>&1 || { echo "FATAL: build $l (build_$l.log)" | tee -a "$SUM"; exit 1; }
     echo "built $l with '$fl'" | tee -a "$SUM"
 done
-cp -r "$WORK/bin/${LABELS[0]}" "$WORK/bin/${LABELS[0]}2"
+cp -R "$WORK/bin/${LABELS[0]}" "$WORK/bin/${LABELS[0]}2"
 LABELS+=("${LABELS[0]}2")
-cp -r "$WORK/bin" "$OUTD/bin" # kept: the .nops files are read afterwards, and a block's pc can be disassembled
+cp -R "$WORK/bin" "$OUTD/bin" # kept: the .nops files are read afterwards, and a block's pc can be disassembled
 
 NSID=0
 run_one() { # $1 label $2 cell $3 rep

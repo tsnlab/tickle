@@ -95,9 +95,9 @@ if [ "${DEBT_LOCKED:-0}" != 1 ]; then
         say "REFUSED: $REPO has local changes under examples/perf_hil - the harness would not be $SHA's"
         exit 1
     fi
-    python3 "$HERE/debt_crosshost_read.py" --selftest | tail -1 | grep -q '^SELFTEST OK' ||
+    grep -q '^SELFTEST OK' < <(python3 "$HERE/debt_crosshost_read.py" --selftest | tail -1) ||
         { say "REFUSED: debt_crosshost_read.py's selftest does not pass"; exit 1; }
-    python3 "$HERE/campaign_summary.py" --selftest | tail -1 | grep -q '^SELFTEST OK' ||
+    grep -q '^SELFTEST OK' < <(python3 "$HERE/campaign_summary.py" --selftest | tail -1) ||
         { say "REFUSED: campaign_summary.py's selftest does not pass"; exit 1; }
     case "$REPS" in '' | *[!0-9]*) say "REFUSED: REPS='$REPS'"; exit 2 ;; esac
     say "=== cross-host debt re-measure: sha ${SHA:0:8}, T cells '$T_CELLS', A cells '$A_CELLS', $REPS reps, unpinned ==="

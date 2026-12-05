@@ -221,10 +221,10 @@ if [ "$ARM" = zenoh ]; then
     ROUTER=router
     launch router "$ZENOHD"
     for _ in $(seq 1 50); do
-        ss -ltn 2>/dev/null | grep -q ':7447 ' && break
+        grep -q ':7447 ' < <(ss -ltn 2>/dev/null) && break
         sleep 0.1
     done
-    if ss -ltn 2>/dev/null | grep -q ':7447 '; then meta "router=listening"; else meta "router=not_listening"; fi
+    if grep -q ':7447 ' < <(ss -ltn 2>/dev/null); then meta "router=listening"; else meta "router=not_listening"; fi
 fi
 
 if [ "$KIND" = rtt ]; then

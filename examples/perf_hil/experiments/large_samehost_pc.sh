@@ -67,7 +67,7 @@ run() {
     local cell=$1 arm=$2 size=$3 flags=$4 rep=$5 g=0
     [ "$arm" = B ] && g=$CHUNKS
     local sublog=$WORK/lgsh_sub_$$.log publog=$WORK/lgsh_pub_$$.log
-    rm -f "$SHMDIR"/* 2>/dev/null
+    rm -f "${SHMDIR:?}"/* 2>/dev/null
     # shellcheck disable=SC2024,SC2086
     sudo -n ip netns exec "$NS" "$BIN" sub -s "$size" -d $((DURATION + 8)) -b "$BCAST" $flags > "$sublog" 2>&1 &
     local sub_pid=$!

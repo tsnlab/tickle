@@ -13,8 +13,8 @@ cmd=$(printf '%s' "$input" | jq -r '.tool_input.command // empty')
 [ -n "$cmd" ] || exit 0
 
 hit=""
-printf '%s' "$cmd" | grep -qE '(^|[;&|[:space:]])pgrep[[:space:]]+(-[a-zA-Z]*f|[^|]*-f)' && hit="pgrep -f"
-printf '%s' "$cmd" | grep -qE 'ps[[:space:]][^|]*\|[[:space:]]*grep' && hit="${hit:+$hit and }ps | grep"
+grep -qE '(^|[;&|[:space:]])pgrep[[:space:]]+(-[a-zA-Z]*f|[^|]*-f)' < <(printf '%s' "$cmd") && hit="pgrep -f"
+grep -qE 'ps[[:space:]][^|]*\|[[:space:]]*grep' < <(printf '%s' "$cmd") && hit="${hit:+$hit and }ps | grep"
 [ -n "$hit" ] || exit 0
 
 jq -n --arg r "$hit identifies a process by its command line, which contains the text of whatever is checking. Ask the subject instead: /proc/<pid>/comm is the executable's name and /proc/<pid>/exe its path, and no shell's arguments can appear in either. If you need a PID, capture it at launch with \$!. A keyword match is not allowed; an exact, complete command-line match followed by its PID is." \

@@ -34,7 +34,7 @@ count() { # dir -> one number per rep, "-" when the run has no RESULT
 read -ra u <<<"$(count "$OUT/unpinned")"; read -ra p <<<"$(count "$OUT/pinned")"
 echo "unpinned resent: ${u[*]}"
 echo "pinned   resent: ${p[*]}"
-if [ "${#u[@]}" -ne "$REPS" ] || [ "${#p[@]}" -ne "$REPS" ] || printf '%s\n' "${u[@]}" "${p[@]}" | grep -qx -- -; then
+if [ "${#u[@]}" -ne "$REPS" ] || [ "${#p[@]}" -ne "$REPS" ] || grep -qx -- - < <(printf '%s\n' "${u[@]}" "${p[@]}"); then
     verdict=VOID
 else
     pz=0; pn=0; un=0

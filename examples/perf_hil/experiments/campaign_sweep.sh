@@ -273,7 +273,7 @@ ssh_h() { ssh -i "$SSH_KEY" -o BatchMode=yes -o ConnectTimeout=8 "ci@$1" "${@:2}
 # exists for. Every other condition removes the ingress qdisc first, and tc_netem_present() counts it as shaping.
 # Each tc is its own ssh command of the plain form "sudo -n tc <args>": the Pis' sudoers grant tc alone, and
 # rig_dryrun.sh's stand-in maps exactly that form (no shell operators) into its namespace.
-tc_netem_present() { ssh_h "$RPI_CLIENT" "tc qdisc show dev eth0" 2>/dev/null | grep -qE 'netem|ingress'; }
+tc_netem_present() { grep -qE 'netem|ingress' < <(ssh_h "$RPI_CLIENT" "tc qdisc show dev eth0" 2>/dev/null); }
 tc_apply() {
     # The ingress drop exists only under N4; any other condition starts without it ("del" fails when there is none).
     ssh_h "$RPI_CLIENT" "sudo -n tc qdisc del dev eth0 ingress" >/dev/null 2>&1 || true
@@ -295,7 +295,7 @@ tc_apply() {
                 return 1
             # Read back, not trusted from the exit status: a kernel without the ingress qdisc or gact must stop the
             # campaign here rather than run a "loss each way" cell that lost one way.
-            if ! ssh_h "$RPI_CLIENT" "tc filter show dev eth0 ingress" 2>/dev/null | grep -q gact; then
+            if ! grep -q gact < <(ssh_h "$RPI_CLIENT" "tc filter show dev eth0 ingress" 2>/dev/null); then
                 echo "FATAL: N4's ingress drop is not on $RPI_CLIENT eth0 (tc filter show dev eth0 ingress has no gact)" >&2
                 return 1
             fi ;;

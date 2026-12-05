@@ -116,7 +116,7 @@ run_arm() { # run_arm <rep> <size> <interval> <len:short|long> <dur> <pf:none|pr
     say "ARM $tag client_sha=$csha"
     printf '%s\n' "$clog" | grep -E '^(RESULT|RUSAGE|PREFAULT)' | sed "s/^/  $tag client /" | tee -a "$OUT" >/dev/null
     printf '%s\n' "$slog" | grep -E '^(RUSAGE|PREFAULT)' | sed "s/^/  $tag server /" | tee -a "$OUT" >/dev/null
-    printf '%s\n' "$clog" | grep -q '^RESULT' || { say "  $tag client printed no RESULT; its last lines:"; printf '%s\n' "$clog" | tail -4 | sed 's/^/     | /' | tee -a "$OUT"; }
+    grep -q '^RESULT' < <(printf '%s\n' "$clog") || { say "  $tag client printed no RESULT; its last lines:"; printf '%s\n' "$clog" | tail -4 | sed 's/^/     | /' | tee -a "$OUT"; }
 }
 
 # Arms in one fixed list; even reps run it backwards so no arm always runs first or last.

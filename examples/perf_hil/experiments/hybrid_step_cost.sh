@@ -169,7 +169,7 @@ build_arm() { # $1 arm. One exported tree per arm: build.sh cleans its tree, and
 for arm in $ARMS; do build_arm "$arm" & done
 wait
 for arm in $ARMS; do
-    tail -1 "$OUTD/build_$arm.log" | grep -q '^BUILD_OK$' || {
+    grep -q '^BUILD_OK$' < <(tail -1 "$OUTD/build_$arm.log") || {
         say "FATAL: build of $arm failed - $OUTD/build_$arm.log"
         exit 1
     }

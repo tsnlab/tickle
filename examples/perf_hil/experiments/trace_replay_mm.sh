@@ -391,8 +391,8 @@ nscheck() {
     fi
     ns=$(readlink "/proc/$pid/ns/net" 2>/dev/null || sudo -n ip netns exec "$O_NS" readlink "/proc/$pid/ns/net")
     real=$(readlink "/proc/$pid/exe" 2>/dev/null || sudo -n ip netns exec "$O_NS" readlink "/proc/$pid/exe")
-    sudo -n ip netns pids "$O_NS" | grep -qx "$pid" && in_o=1
-    sudo -n ip netns pids "$I_NS" | grep -qx "$pid" && in_i=1
+    grep -qx "$pid" < <(sudo -n ip netns pids "$O_NS") && in_o=1
+    grep -qx "$pid" < <(sudo -n ip netns pids "$I_NS") && in_i=1
     [ "$real" = "$(readlink -f "$exe")" ] || verdict=NOT_THE_NODE
     [ -n "$ns" ] || verdict=MISSING
     [ "$ns" = "$DEFAULT_NS" ] && verdict=DEFAULT_NETNS

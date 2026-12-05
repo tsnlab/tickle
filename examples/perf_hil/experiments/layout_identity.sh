@@ -73,7 +73,7 @@ sha=$(git -C "$REPO" rev-parse --short=8 "$COMMIT") || exit 1
 say "=== layout_identity $(date -Is) commit=$sha targets=[$TARGETS] flagsets=[$FLAGSETS] perts=[$PERTS] out=$OUTD ==="
 git -C "$REPO" archive "$sha" | tar -x -C "$WORK" -f - --one-top-level=base || exit 1
 for p in $PERTS; do
-    if ! cp -r "$WORK/base" "$WORK/$p" || ! "$HERE/layout_perturb.sh" "$WORK/$p" "$p"; then
+    if ! cp -R "$WORK/base" "$WORK/$p" || ! "$HERE/layout_perturb.sh" "$WORK/$p" "$p"; then
         say "FATAL: perturbation $p"
         exit 1
     fi
