@@ -676,6 +676,10 @@ struct tt_LargeState {
     uint32_t repair_serial;
     uint32_t repairs_live;
     uint64_t resend_held;
+    // ADAPTIVE links (2026-12-05 repair timing): repairs pacing refused that waited for the bucket's room
+    // (tt_LargeCursor.deferred_seq), and of those, the ones sent from that wait.
+    uint64_t repairs_requeued;
+    uint64_t requeued_sent;
 };
 #endif
 
@@ -3194,6 +3198,15 @@ struct tt_LargeCursor {
     uint16_t burst_left;
     uint64_t
         train_wait_ns; // the link's first train: the rest of the sample waits for its answer until then (0: no wait)
+    // ADAPTIVE links only: repairs pace_repair_allowed() refused, oldest first - each unit, the reader it was asked
+    // for, and when it was refused (tt_get_ns() >> 10) - sent when the bucket has room (large_deferred_resume(),
+    // tickle.c). Left to the reader's next request they waited out its in-flight window, which took them as on their
+    // way (2026-12-05, REPAIR_TIMING_128K: N4 128 KiB, 460 ms). deferred_scheduled: its scheduler entry is set.
+    uint32_t deferred_seq[tt_LARGE_DEFERRED_REPAIRS];
+    uint32_t deferred_at[tt_LARGE_DEFERRED_REPAIRS];
+    struct tt_Peer deferred_to[tt_LARGE_DEFERRED_REPAIRS];
+    uint8_t deferred_count;
+    bool deferred_scheduled;
 #if tt_HYBRID_TRANSPORT
     uint8_t run_n[tt_LARGE_DESTINATIONS];      // units per datagram to each destination, fixed for the sample (1: MTU)
     uint16_t run_until[tt_LARGE_DESTINATIONS]; // units [0, run_until) go in runs; a re-probe sends only its first

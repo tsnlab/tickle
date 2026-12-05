@@ -1601,6 +1601,109 @@ static void test_measure_rate_counts_the_intervals_of_a_block(void) {
     destroy_adaptive();
 }
 
+// --- repair timing (2026-12-05, REPAIR_TIMING_128K_2026-12-05.md) ----------------------------------------------------
+
+static const struct tt_Peer repair_peer = {.context_id = PEER_ID, .ip = PEER_IP, .port = 8282};
+
+// Runs the scheduler's entries due up to `until` on the mock clock.
+static void run_until(uint64_t until) {
+    uint32_t entries = 0;
+    while (entries < 100000U) {
+        uint64_t next = 0;
+        bool has_next = false;
+        if (!sched_next_time(&node, &next) || next > until) {
+            break;
+        }
+        test_mock_now = next > test_mock_now ? next : test_mock_now;
+        if (!run_due_entry(&node, test_mock_now, &has_next, &next)) {
+            break;
+        }
+        entries++;
+    }
+    test_mock_now = until > test_mock_now ? until : test_mock_now;
+}
+
+static uint32_t count_fragments_from(uint32_t from) {
+    uint32_t fragments = 0;
+    for (uint32_t i = from; i < sent_n; i++) {
+        fragments += sent_log[i].kind == SENT_FRAGMENT ? 1U : 0U;
+    }
+    return fragments;
+}
+
+// Part 1: a repair an ADAPTIVE link's pacing refuses waits for the bucket's room and goes then, once, instead of being
+// left to the reader's next request (which counted it on its way: N4 128 KiB, 460 ms). Mutants: the refusal is dropped
+// (nothing goes); a second refusal of the same unit queues a second copy (two go).
+static void test_a_refused_repair_waits_for_room_and_goes_once(void) {
+    create_adaptive(tt_RATE_CONTROL_ADAPTIVE);
+    uint32_t first_seq = pub.seq_no + 1U;
+    publish_and_send();
+    struct tt_Pacer* pacer = &node.pacers[0];
+    EXPECT_TRUE(node.pacing && pacer->burst_ns != 0);
+    pacer->until_ns = test_mock_now + (8U * pacer->burst_ns); // a backlog of 8 bursts: no repair may go now
+    uint32_t mark = sent_n;
+    uint64_t deferred = node.pacing_repairs_deferred;
+    uint32_t resent = pub.retransmitted;
+    EXPECT_EQ_INT(LARGE_RESEND_SENT, large_resend(&node, &pub, first_seq + 5U, &repair_peer));
+    EXPECT_EQ_INT(LARGE_RESEND_SENT, large_resend(&node, &pub, first_seq + 5U, &repair_peer)); // asked again
+    EXPECT_EQ_INT(LARGE_RESEND_SENT, large_resend(&node, &pub, first_seq + 9U, &repair_peer));
+    EXPECT_EQ_U64(deferred + 3U, node.pacing_repairs_deferred);
+    EXPECT_EQ_U32(2, pub.large_cursor.deferred_count); // the unit asked twice waits once
+    EXPECT_TRUE(pub.large_cursor.deferred_scheduled);
+    EXPECT_EQ_U32(0, count_fragments_from(mark));
+    // Not before the backlog is down to two bursts less the datagram; both by the time it is empty.
+    uint64_t room_at = pacer->until_ns - (2U * pacer->burst_ns);
+    run_until(room_at - (pacer->burst_ns / 2U));
+    EXPECT_EQ_U32(0, count_fragments_from(mark));
+    run_until(pacer->until_ns + (10U * MS_NS));
+    EXPECT_EQ_U32(2, count_fragments_from(mark));
+    EXPECT_EQ_U32(resent + 2U, pub.retransmitted);
+    EXPECT_EQ_U32(0, pub.large_cursor.deferred_count);
+    EXPECT_TRUE(node.large.repairs_requeued >=
+                2U); // each refusal that waited: the end HEARTBEATs may refill the bucket
+    EXPECT_EQ_U64(2, node.large.requeued_sent);
+    destroy_adaptive();
+}
+
+// Part 1: a refused repair that a request answered meanwhile is not sent a second time from the queue, and a Publisher
+// destroyed with repairs waiting leaves no scheduler entry behind.
+static void test_a_waiting_repair_answered_meanwhile_is_not_sent_twice(void) {
+    create_adaptive(tt_RATE_CONTROL_ADAPTIVE);
+    uint32_t first_seq = pub.seq_no + 1U;
+    publish_and_send();
+    struct tt_Pacer* pacer = &node.pacers[0];
+    pacer->until_ns = test_mock_now + (8U * pacer->burst_ns);
+    (void)large_resend(&node, &pub, first_seq + 7U, &repair_peer);
+    EXPECT_EQ_U32(1, pub.large_cursor.deferred_count);
+    test_mock_now += MS_NS;
+    pacer->until_ns = test_mock_now; // room now: the reader's next request is answered at once
+    uint32_t mark = sent_n;
+    (void)large_resend(&node, &pub, first_seq + 7U, &repair_peer);
+    EXPECT_EQ_U32(1, count_fragments_from(mark));
+    run_until(test_mock_now + (100U * MS_NS));
+    EXPECT_EQ_U32(1, count_fragments_from(mark)); // the queue's copy is not sent
+    EXPECT_EQ_U64(0, node.large.requeued_sent);
+    // Destroyed with one waiting: its entry goes with it (tt_Context_destroy() would run it on a freed Publisher).
+    pacer->until_ns = test_mock_now + (8U * pacer->burst_ns);
+    (void)large_resend(&node, &pub, first_seq + 11U, &repair_peer);
+    EXPECT_TRUE(pub.large_cursor.deferred_scheduled);
+    EXPECT_EQ_INT(tt_RET_OK, tt_Publisher_destroy(&pub));
+    EXPECT_TRUE(!tt_Context_unschedule(&node, large_deferred_resume, &pub)); // nothing of it was left to find
+    destroy_adaptive();
+}
+
+// Part 1: off an ADAPTIVE link a refused repair is left to the reader's next request, as before (wire identity).
+static void test_a_refused_repair_off_an_adaptive_link_is_left_to_the_reader(void) {
+    create_adaptive(tt_RATE_CONTROL_OFF);
+    uint32_t first_seq = pub.seq_no + 1U;
+    publish_and_send();
+    large_defer_repair(&node, &pub, first_seq + 3U, &repair_peer, 1400U);
+    EXPECT_EQ_U32(0, pub.large_cursor.deferred_count);
+    EXPECT_TRUE(!pub.large_cursor.deferred_scheduled);
+    EXPECT_EQ_U64(0, node.large.repairs_requeued);
+    destroy_adaptive();
+}
+
 int main(void) {
     tt_current_log_level = TT_LOG_NONE;
     test_first_sample_sets_the_rate();
@@ -1661,6 +1764,9 @@ int main(void) {
     test_measure_karn_repair_timer_from_echoes();
     test_measure_karn_rtprop_takes_echoes_only();
     test_measure_karn_fallback_guard();
+    test_a_refused_repair_waits_for_room_and_goes_once();
+    test_a_waiting_repair_answered_meanwhile_is_not_sent_twice();
+    test_a_refused_repair_off_an_adaptive_link_is_left_to_the_reader();
     if (test_failures != 0) {
         printf("test_train: %d check(s) failed\n", test_failures);
         return 1;
