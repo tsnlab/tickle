@@ -14165,6 +14165,24 @@ static void large_tx_writable(struct tt_Context* node) {
 // the eviction HEARTBEAT).
 enum large_resend_result { LARGE_RESEND_NOT_LARGE, LARGE_RESEND_SENT, LARGE_RESEND_GONE };
 
+// A batch of large-sample repairs just went to target, on an ADAPTIVE link: it ends with a HEARTBEAT that asks for an
+// answer (FINAL clear), as Fast DDS follows a resend with one. On a path that keeps order it reaches the reader after
+// the repairs, so the reader's answer names at once a unit whose repair was lost (answer_ack_request()) instead of
+// after its in-flight window and the writer's next idle HEARTBEAT - 120 to 460 ms on the rig (2026-12-05,
+// REPAIR_TIMING_128K: M2 128 KiB, a lost repair asked for again 122 ms later). An existing HEARTBEAT, no wire change; a
+// link that is not ADAPTIVE sends none.
+static void large_repair_probe(struct tt_Context* node, struct tt_Publisher* pub, const struct tt_Peer* target) {
+    if (!node->rate[pace_link(node, target->ip)].adaptive) {
+        return;
+    }
+    uint32_t first = 0;
+    if (!publisher_oldest_seq_no(pub, &first)) {
+        return;
+    }
+    node->large.repair_heartbeats++;
+    encode_and_send_heartbeat(node, pub, first, target, 1, 0);
+}
+
 // A repair of `len` bytes to target that pace_repair_allowed() just refused, on an ADAPTIVE link: it waits in pub's
 // queue (tt_LargeCursor.deferred_seq) and goes from the scheduler when the bucket has room for it, rather than being
 // left to the reader's next request. The reader counts it as on its way from the request that named it
@@ -14294,19 +14312,30 @@ static void large_deferred_resume(struct tt_Context* node, uint64_t time, void* 
     memcpy(tos, cursor->deferred_to, count * sizeof(tos[0]));
     cursor->deferred_count = 0;
     const uint8_t outer_class = tx_class_enter(node, tt_TX_CLASS_REPAIR);
+    const struct tt_Peer* sent_to = NULL; // the reader the last of these repairs went to: its batch's HEARTBEAT is owed
     uint32_t i = 0;
     for (; i < count; i++) {
         const struct tt_LargeRepair* slot = large_repair_slot(node, seqs[i]);
         if (large_repair_is(slot, pub, seqs[i], tos[i].context_id) && (int32_t)(slot->resent_at - ats[i]) >= 0) {
             continue; // a request answered it since
         }
+        if (sent_to != NULL && (sent_to->context_id != tos[i].context_id || sent_to->ip != tos[i].ip)) {
+            large_repair_probe(node, pub, sent_to);
+            sent_to = NULL;
+        }
         uint64_t sent_before = pub->retransmitted;
         (void)large_resend(node, pub, seqs[i], &tos[i]);
+        if (pub->retransmitted != sent_before) {
+            sent_to = &tos[i];
+        }
         if (cursor->deferred_count != 0) {
             i++; // refused again: back in the queue, the wait rescheduled
             break;
         }
         node->large.requeued_sent += pub->retransmitted - sent_before;
+    }
+    if (sent_to != NULL) {
+        large_repair_probe(node, pub, sent_to);
     }
     for (; i < count && cursor->deferred_count < tt_LARGE_DEFERRED_REPAIRS; i++) {
         uint32_t idx = cursor->deferred_count++;
@@ -23689,6 +23718,9 @@ static void retransmit_reliable_samples(struct tt_Context* node, struct tt_Publi
     // inner loop walks set bits only, so a window widened to tt_RELIABLE_BITMAP_MAX_BITS costs
     // nothing here unless the gaps really are that spread out: O(words + set bits), never
     // O(window).
+#if tt_LARGE_SAMPLES
+    uint32_t resent_before = pub->retransmitted;
+#endif
     for (uint16_t word_idx = 0; word_idx < words; word_idx++) {
         uint64_t word = bitmap[word_idx];
         while (word != 0) {
@@ -23698,6 +23730,11 @@ static void retransmit_reliable_samples(struct tt_Context* node, struct tt_Publi
             any_gone |= retransmit_one_sample(node, pub, cache, depth, missing_seq_no, target);
         }
     }
+#if tt_LARGE_SAMPLES
+    if (pub->retransmitted != resent_before && pub->large_count != 0) {
+        large_repair_probe(node, pub, target); // ADAPTIVE: the batch ends with a HEARTBEAT that asks for an answer
+    }
+#endif
 
     // Phase 1-c (git show 3c0c505b:rmw_tickle/PLAN.md, B2) - at least one requested sample no longer exists here:
     // tell the requester where this Publisher's resendable history now starts, with one FINAL
@@ -30022,7 +30059,8 @@ static tt_ret_t node_destroy_locked(struct tt_Context* node) {
     TT_LOG_INFO(
         "Node %u large: published=%lu reassembled=%lu abandoned=%lu no_buffer=%lu dropped=%lu duplicate=%lu "
         "tail_abandoned=%lu window_too_small=%lu send_waits=%lu encoded_by_range=%lu encode_failed=%lu "
-        "send_writable=%lu discovery_replies_skipped=%lu resend_held=%lu repairs_requeued=%lu requeued_sent=%lu",
+        "send_writable=%lu discovery_replies_skipped=%lu resend_held=%lu repairs_requeued=%lu requeued_sent=%lu "
+        "repair_heartbeats=%lu",
         node->id, (unsigned long)node->large.published, (unsigned long)node->large.reassembled,
         (unsigned long)node->large.abandoned, (unsigned long)node->large.no_buffer, (unsigned long)node->large.dropped,
         (unsigned long)node->large.duplicate, (unsigned long)node->large.tail_abandoned,
@@ -30030,7 +30068,7 @@ static tt_ret_t node_destroy_locked(struct tt_Context* node) {
         (unsigned long)node->large.encoded_by_range, (unsigned long)node->large.encode_failed,
         (unsigned long)node->large.send_writable, (unsigned long)node->large.discovery_replies_skipped,
         (unsigned long)node->large.resend_held, (unsigned long)node->large.repairs_requeued,
-        (unsigned long)node->large.requeued_sent);
+        (unsigned long)node->large.requeued_sent, (unsigned long)node->large.repair_heartbeats);
     large_release_assemblies(node); // every sample still being put together: its buffer back to the caller
 #if tt_LARGE_SHM
     TT_LOG_INFO("Node %u large_ref: sent=%lu received=%lu refused=%lu dropped=%lu region_full=%lu", node->id,

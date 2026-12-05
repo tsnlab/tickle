@@ -680,6 +680,8 @@ struct tt_LargeState {
     // (tt_LargeCursor.deferred_seq), and of those, the ones sent from that wait.
     uint64_t repairs_requeued;
     uint64_t requeued_sent;
+    // ADAPTIVE links: HEARTBEATs that asked for an answer after a batch of repairs (large_repair_probe(), tickle.c).
+    uint64_t repair_heartbeats;
 };
 #endif
 

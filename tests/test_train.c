@@ -1203,6 +1203,93 @@ static void test_a_refused_repair_off_an_adaptive_link_is_left_to_the_reader(voi
     destroy_adaptive();
 }
 
+// The index of the first HEARTBEAT at or after `from`, or UINT32_MAX.
+static uint32_t heartbeat_from(uint32_t from) {
+    for (uint32_t i = from; i < sent_n; i++) {
+        if (sent_log[i].kind == SENT_HEARTBEAT) {
+            return i;
+        }
+    }
+    return UINT32_MAX;
+}
+
+// Answers an ACKNACK of the reader naming `unit` (and nothing else), as process_acknack() does.
+static void answer_request_for(uint32_t unit) {
+    uint64_t bitmap[1] = {1U};
+    retransmit_reliable_samples(&node, &pub, pub.reliable_cache, reliable_cache_depth(pub.reliable_cache), unit, bitmap,
+                                1, &repair_peer);
+}
+
+// Part 2: on an ADAPTIVE link a batch of repairs ends with a HEARTBEAT that asks for an answer (FINAL clear), after the
+// repairs; a request answered with nothing sends none, and a link that is not ADAPTIVE sends none (wire identity).
+// Mutants: no HEARTBEAT; a FINAL one; one before the repairs.
+static void test_a_repair_batch_ends_with_a_heartbeat_that_asks(void) {
+    create_adaptive(tt_RATE_CONTROL_ADAPTIVE);
+    uint32_t first_seq = pub.seq_no + 1U;
+    publish_and_send();
+    node.pacers[0].until_ns = test_mock_now; // room for the repair
+    uint32_t mark = sent_n;
+    answer_request_for(first_seq + 4U);
+    EXPECT_EQ_U32(1, count_fragments_from(mark));
+    uint32_t beat = heartbeat_from(mark);
+    EXPECT_TRUE(beat != UINT32_MAX && sent_log[mark].kind == SENT_FRAGMENT && beat > mark);
+    EXPECT_EQ_U32(0, beat != UINT32_MAX ? sent_log[beat].flags & tt_HEARTBEAT_FLAG_FINAL : 1U);
+    EXPECT_EQ_U32(first_seq + count_fragments_from(0) - 2U, beat != UINT32_MAX ? sent_log[beat].seq_no : 0U);
+    EXPECT_EQ_U64(1, node.large.repair_heartbeats);
+    // A request for a unit already on its way to the reader, answered with nothing: no HEARTBEAT.
+    struct large_order order;
+    uint64_t bitmap[1] = {1U};
+    large_order_begin(&node, &pub, &repair_peer, PEER_ENTITY, first_seq, first_seq + 4U, bitmap, 1, &order);
+    node.large.acknack_order = &order;
+    mark = sent_n;
+    answer_request_for(first_seq + 4U);
+    node.large.acknack_order = NULL;
+    EXPECT_EQ_U32(0, count_fragments_from(mark));
+    EXPECT_EQ_U32(UINT32_MAX, heartbeat_from(mark));
+    EXPECT_EQ_U64(1, node.large.repair_heartbeats);
+    destroy_adaptive();
+    // Not ADAPTIVE: the repair goes, alone.
+    create_adaptive(tt_RATE_CONTROL_OFF);
+    first_seq = pub.seq_no + 1U;
+    publish_and_send();
+    mark = sent_n;
+    answer_request_for(first_seq + 4U);
+    EXPECT_EQ_U32(1, count_fragments_from(mark));
+    EXPECT_EQ_U32(UINT32_MAX, heartbeat_from(mark));
+    EXPECT_EQ_U64(0, node.large.repair_heartbeats);
+    destroy_adaptive();
+}
+
+// Part 2: repairs that waited for the bucket (part 1) end with the HEARTBEAT too: each batch the bucket lets go, after
+// its last repair.
+static void test_repairs_sent_from_the_wait_end_with_one_heartbeat(void) {
+    create_adaptive(tt_RATE_CONTROL_ADAPTIVE);
+    uint32_t first_seq = pub.seq_no + 1U;
+    publish_and_send();
+    run_until(test_mock_now + tt_SECOND); // the sample's own end HEARTBEATs go first
+    struct tt_Pacer* pacer = &node.pacers[0];
+    pacer->until_ns = test_mock_now + (8U * pacer->burst_ns);
+    (void)large_resend(&node, &pub, first_seq + 5U, &repair_peer);
+    (void)large_resend(&node, &pub, first_seq + 6U, &repair_peer);
+    uint32_t mark = sent_n;
+    uint64_t beats = node.large.repair_heartbeats;
+    run_until(pacer->until_ns + (5U * MS_NS));
+    EXPECT_EQ_U32(2, count_fragments_from(mark));
+    // One batch or two (the bucket may let one go at a time); every repair is followed by its batch's HEARTBEAT.
+    uint64_t batches = node.large.repair_heartbeats - beats;
+    EXPECT_TRUE(batches >= 1U && batches <= 2U);
+    // Each repair is followed, at the same instant (the same scheduler entry), by its batch's HEARTBEAT, asking.
+    for (uint32_t i = mark; i < sent_n; i++) {
+        if (sent_log[i].kind != SENT_FRAGMENT) {
+            continue;
+        }
+        uint32_t beat = heartbeat_from(i);
+        EXPECT_TRUE(beat != UINT32_MAX && sent_log[beat].at_ns == sent_log[i].at_ns &&
+                    (sent_log[beat].flags & tt_HEARTBEAT_FLAG_FINAL) == 0);
+    }
+    destroy_adaptive();
+}
+
 int main(void) {
     tt_current_log_level = TT_LOG_NONE;
     test_first_sample_sets_the_rate();
@@ -1252,6 +1339,8 @@ int main(void) {
     test_a_refused_repair_waits_for_room_and_goes_once();
     test_a_waiting_repair_answered_meanwhile_is_not_sent_twice();
     test_a_refused_repair_off_an_adaptive_link_is_left_to_the_reader();
+    test_a_repair_batch_ends_with_a_heartbeat_that_asks();
+    test_repairs_sent_from_the_wait_end_with_one_heartbeat();
     if (test_failures != 0) {
         printf("test_train: %d check(s) failed\n", test_failures);
         return 1;
