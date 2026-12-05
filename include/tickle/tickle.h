@@ -954,6 +954,12 @@ struct tt_HybridState {
     0U // no rate set: pacing_rate absent or tt_PACING_OFF (resolved), or "as pacing_rate says" (given)
 #define tt_RATE_CONTROL_FIXED 1U    // paced at pacing_rate, as tt_LinkOptions.pacing_rate has always meant
 #define tt_RATE_CONTROL_ADAPTIVE 2U // paced at the rate the link is found to deliver, up to pacing_rate (the cap)
+// ADAPTIVE, and with readers that agree to it, the receiver-side measurement (research, adaptive_pacing
+// WIRE_EXT_DESIGN_2026-12-04.md Revision 1): the writer announces tt_HEARTBEAT_FLAG_MEASURE, a reader that saw it
+// appends struct tt_AckNackMeasure to its ACKNACKs, and once a reader has, the writer stamps its originals with their
+// send time (tt_SUBMESSAGE_TYPE_FRAG_FIRST_LT / _CONT_LT). Nothing on the wire changes for a peer that does not take
+// part, and nothing at all on a link that is not set to this.
+#define tt_RATE_CONTROL_ADAPTIVE_MEASURE 3U
 #define tt_RATE_MIN_DEFAULT \
     100000U // tt_LinkOptions.rate_min_rate 0: this, or the cap if that is lower (bits per second)
 #define tt_RATE_QUEUE_MIN_NS 100000U // tt_LinkOptions.rate_queue_ns' least
@@ -1374,8 +1380,11 @@ struct tt_RateControl {
                           // unit counts as
     bool repair_next; // pace_repair_allowed() let a repair go and the seam has not yet counted it: it is not a new unit
     bool adaptive;
-    uint32_t train_round; // one per large sample sent with a train: the readers' trains of one sample share it
-    uint16_t train_skip;  // samples still to go without a train (the last ones went unanswered)
+    bool measure; // tt_RATE_CONTROL_ADAPTIVE_MEASURE: announce it, read the readers' blocks, stamp the originals
+    uint64_t measure_blocks;  // the readers' blocks read (research counter)
+    uint64_t measure_stamped; // originals sent stamped (FRAG_FIRST_LT / _CONT_LT; research counter)
+    uint32_t train_round;     // one per large sample sent with a train: the readers' trains of one sample share it
+    uint16_t train_skip;      // samples still to go without a train (the last ones went unanswered)
     bool train_waited; // the link's first train has been waited for (once: a link whose trains are never read pays it
                        // once)
     // 2.3.0 (adaptive_pacing/DESIGN.md 29). The burst budget: datagrams of a sample's head sent unpaced, the train's
@@ -1431,6 +1440,20 @@ struct tt_TrainRx {
     uint64_t valid;
     uint64_t pending_ns;
     uint32_t us[tt_TRAIN_MAX_K];
+    // The receiver-side measurement of this writer (tt_HEARTBEAT_FLAG_MEASURE seen; research):
+    bool measure;
+    uint32_t m_raw;       // the last stamped datagram's (arrival us - tx_us), as the wire's 32 bits
+    int64_t m_owd;        // the same, unwrapped
+    int64_t m_min[8];     // its least in each of the last eight 1.25 s buckets (10 s); INT64_MAX empty
+    uint64_t m_bucket_ns; // when the current bucket began
+    uint8_t m_head;       // the current bucket
+    uint32_t m_q_ns;      // the interval's least queue; UINT32_MAX: no stamped datagram yet
+    uint32_t m_bytes;     // the interval's data bytes
+    uint16_t m_units;     // and datagrams
+    uint64_t m_first_ns;  // the first's arrival
+    uint64_t m_last_ns;   // the last's
+    uint32_t m_echo_tx;   // the newest stamped datagram's tx_us
+    uint64_t m_echo_ns;   // and its arrival (0: none)
 };
 #endif
 
@@ -3255,6 +3278,10 @@ struct tt_PeerAck {
     // and an unanswered one is a train that did not arrive whole, not an older reader - it stops nothing.
     bool train_capable;
     bool retrain_capable;
+    // The reader sends struct tt_AckNackMeasure (research): its originals may be stamped. Dropped after
+    // measure_misses ACKNACKs in a row without one.
+    bool measure_capable;
+    uint8_t measure_misses;
 #endif
 };
 
@@ -5102,6 +5129,13 @@ struct tt_SingleHeader {
 // the one place the numbers live.
 #define tt_SUBMESSAGE_TYPE_FRAG_RUN_L 14
 #define tt_SUBMESSAGE_TYPE_FRAG_RUN 15
+// FRAG_FIRST_L / FRAG_CONT_L with the writer's send time appended (struct tt_FragFirstLTHeader, tt_FragContLTHeader;
+// tt_RATE_CONTROL_ADAPTIVE_MEASURE, research). Only ever sent in the single-submessage form, to a destination every
+// reliable reader of which has sent a struct tt_AckNackMeasure, so a reader built without them never receives one; the
+// single form leaves exactly the four bytes the stamp takes, so the payload of each fragment is unchanged. 18 is kept
+// for a stamped FRAG_RUN_L.
+#define tt_SUBMESSAGE_TYPE_FRAG_FIRST_LT 16
+#define tt_SUBMESSAGE_TYPE_FRAG_CONT_LT 17
 
 struct tt_SubmessageHeader {
     uint8_t type;     // tt_SUBMESSAGE_TYPE_* above
@@ -5322,6 +5356,18 @@ struct tt_FragContLHeader {
     uint16_t frag_count; // the same in every fragment of a sample
 } __attribute__((packed));
 
+// The same with the writer's send time (tt_SUBMESSAGE_TYPE_FRAG_FIRST_LT / _CONT_LT): the low 32 bits of its clock in
+// microseconds when the datagram was handed to the socket. The reader only takes differences.
+struct tt_FragFirstLTHeader {
+    struct tt_FragFirstLHeader l;
+    uint32_t tx_us;
+} __attribute__((packed));
+
+struct tt_FragContLTHeader {
+    struct tt_FragContLHeader l;
+    uint32_t tx_us;
+} __attribute__((packed));
+
 // How much less CDR a large sample's fragment 0 carries than its continuations: 6 bytes.
 #define tt_FRAG_FIRST_L_SHORTFALL (sizeof(struct tt_FragFirstLHeader) - sizeof(struct tt_FragContLHeader))
 
@@ -5428,6 +5474,22 @@ struct tt_AckNackHeader {
     uint64_t bitmap[];
 } __attribute__((packed));
 
+// Appended after an ACKNACK's bitmap by a reader of a writer that announced tt_HEARTBEAT_FLAG_MEASURE
+// (tt_RATE_CONTROL_ADAPTIVE_MEASURE, research). A reader built before it never sends one, and a writer built before it
+// reads the ACKNACK's header and bitmap only, so the block is ignored. Over the interval since the reader's last block:
+#define tt_ACKNACK_MEASURE_KIND 1U
+#define tt_ACKNACK_MEASURE_NONE 0xFFFFU // q_floor_8us: no stamped datagram arrived in the interval
+struct tt_AckNackMeasure {
+    uint8_t kind;           // tt_ACKNACK_MEASURE_KIND; a block of another kind or length is skipped
+    uint8_t length;         // sizeof(struct tt_AckNackMeasure)
+    uint16_t q_floor_8us;   // the least queue its stamped datagrams showed: one-way delay over its 10 s minimum
+    uint32_t echo_tx_us;    // tx_us of the newest stamped datagram received
+    uint16_t echo_hold_8us; // from that datagram's arrival to this ACKNACK
+    uint16_t rx_units;      // data datagrams received from the writer (originals and repairs)
+    uint32_t rx_bytes;      // their bytes
+    uint32_t rx_span_us;    // from the first of them to arrive to the last
+} __attribute__((packed));
+
 // tt_HeartbeatHeader.flags's own tt_HEARTBEAT_FLAG_FINAL - same name and meaning as RTPS's own
 // HEARTBEAT finalFlag. Set: a Subscriber only needs to reply with an ACKNACK if it actually has a
 // gap to report (today's only behavior before this bit existed - both send_heartbeat()'s periodic
@@ -5449,6 +5511,9 @@ struct tt_AckNackHeader {
 // measurement). A reader built before this reads only FINAL and LIVELINESS: it answers as it would any HEARTBEAT, with
 // 0 in that field.
 #define tt_HEARTBEAT_FLAG_TRAIN (1U << 2)
+// The writer takes the receiver-side measurement (tt_RATE_CONTROL_ADAPTIVE_MEASURE, research): a reader that sees it
+// appends struct tt_AckNackMeasure to its ACKNACKs to this writer. A reader built before it ignores the bit.
+#define tt_HEARTBEAT_FLAG_MEASURE (1U << 3)
 
 // QoS roadmap #5 (RELIABILITY) follow-up - a RELIABLE Publisher's own periodic self-announce of
 // what it currently has retained, same role as RTPS's own HEARTBEAT submessage (firstSN/lastSN).

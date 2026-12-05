@@ -73,6 +73,15 @@
 #define AP_RTT_MIN_ADVANCE_UNITS \
     4U // a round trip sample is taken only where the watermark moved by at most this many units, or two
        // data datagrams (a unit it moved to by a repair was sent long before it was shown: Karn)
+// The receiver-side measurement (tt_RATE_CONTROL_ADAPTIVE_MEASURE, research; WIRE_EXT_DESIGN_2026-12-04.md Revision 1).
+#define AP_MEASURE_STALE_NS 1000000000ULL  // no reader block for this long: back to the writer-side signals
+#define AP_MEASURE_Q_MIN_NS 5000000ULL     // the receiver queue's target is at least this, else RTprop / 4
+#define AP_MEASURE_MIN_SPAN_NS 20000000ULL // a receiver-timed rate needs this span of arrivals ...
+#define AP_MEASURE_MIN_UNITS 16U           // ... and this many datagrams
+#define AP_MEASURE_FLOOR_PCT \
+    95U // rule A: a reading taken while the writer sent at least this share of it sets the floor
+#define AP_MEASURE_KEEP_PCT 90U // rule B: a round that delivered at least this share of the rate kept up
+#define AP_MEASURE_B_ROUNDS 4U  // rule B: so many rounds kept up with no queue start a probe at once
 #define AP_START_HOLD_PCT \
     125U // when START finds the link's rate it holds this share of the best round, not another doubling
 #define AP_DRAIN_MAX_ROUNDS \
@@ -248,6 +257,24 @@ struct ap_pacer {
     // counters
     uint64_t samples;
     uint64_t queue_trips;
+    // The receiver-side measurement (research): the readers' blocks (ap_note_measure()).
+    uint64_t m_last_ns;       // the last block (0: none yet)
+    uint64_t m_q_ns;          // its receiver queue
+    bool m_queue;             // that queue is over the target
+    uint32_t m_over;          // blocks in a row over the target
+    uint64_t m_last_rx_bps;   // the newest valid receiver-timed rate
+    uint64_t m_floor_bps;     // rule A: the newest such rate taken while the writer sent at least that
+    uint64_t m_round_bits;    // the round's receiver-timed arrivals, all blocks ...
+    uint64_t m_round_span_ns; // ... their span
+    uint32_t m_round_units;   // ... and datagrams
+    uint64_t m_acc_bits;      // blocks since the last receiver-timed reading: a reading needs AP_MEASURE_MIN_UNITS over
+    uint64_t m_acc_span_ns;   // AP_MEASURE_MIN_SPAN_NS, which one ACKNACK interval of a slow link does not hold
+    uint32_t m_acc_units;
+    uint32_t m_quiet_rounds; // rule B: rounds in a row that kept up with no receiver queue
+    uint64_t m_blocks;       // counters
+    uint64_t m_trips;
+    uint64_t m_floor_holds;
+    uint64_t m_probes;
     uint64_t drain_floor_bps; // a drain's lowest BtlBw: AP_DRAIN_FLOOR_DIV under where it began (2.3.0)
     uint64_t drop_trips;
     uint64_t stall_restarts;
@@ -467,6 +494,14 @@ static inline void ap_round_begin(struct ap_pacer* ctl, uint64_t now) {
     ctl->round_sent = 0;
     ctl->round_repair = 0;
     ctl->round_units0 = ctl->units_sent;
+    ctl->m_round_bits = 0;
+    ctl->m_round_span_ns = 0;
+    ctl->m_round_units = 0;
+}
+
+// Whether the readers' blocks drive the guard and BtlBw now (research): one came within AP_MEASURE_STALE_NS.
+static inline bool ap_measure_active(const struct ap_pacer* ctl, uint64_t now) {
+    return ctl->m_last_ns != 0 && now - ctl->m_last_ns < AP_MEASURE_STALE_NS;
 }
 
 // Quiet for AP_IDLE_RESTART_NS: the remembered rate may be stale. The send starts again from it, keeping the filters
@@ -630,6 +665,17 @@ static inline uint64_t ap_drop_guard(struct ap_pacer* ctl, const struct ap_round
     ctl->drop_trips++;
     ctl->train_late_trips += ctl->round_end_ns >= ctl->train_settle_ns ? 1U : 0U;
     uint64_t lowered = ap_max_u64(round->sample_bps, bandwidth / AP_BW_RESET_FRACTION);
+    if (ap_measure_active(ctl, ctl->round_end_ns) && !ctl->m_queue && ctl->m_floor_bps != 0 && lowered < bandwidth) {
+        // Rule A (research): with no queue at the receiver, a loss cut goes no lower than the rate the receiver last
+        // timed while the writer sent at least that - a loss with no queue behind it is no measure of the link (N4,
+        // P6 and S2 over-cuts, WIRE_STAGE0_2026-12-05.md). With a queue the floor does not hold: right after a step
+        // down a reading straddling the step was up to 1.5 x the new link.
+        uint64_t floor_bps = ap_min_u64(ctl->m_floor_bps, bandwidth);
+        if (floor_bps > lowered) {
+            lowered = floor_bps;
+            ctl->m_floor_holds++;
+        }
+    }
     if (start_cut) {
         // START's overshoot cut ends the search; it does not take the rate under a quarter of the start rate (DESIGN.md
         // 29.11): a round read in a loss storm with repairs on their way (150 kbit/s on S2's 4 Mbit/s link) is no
@@ -772,6 +818,16 @@ static inline bool ap_start_distrusts(const struct ap_pacer* ctl, const struct a
            round->sample_bps * AP_PERCENT > ctl->prev_round_bps * AP_START_JUMP_PCT;
 }
 
+// Rule B (research): rounds that kept up with no queue at the receiver say the link is not full - probe now (S2:
+// 1 Mbit/s held 5 s with no queue; P4/P5a: 0.95-2.1 s to follow a step up). Counts a probe it brings forward.
+static inline bool ap_measured_room(struct ap_pacer* ctl, bool due) {
+    bool room = ap_measure_active(ctl, ctl->round_end_ns) && ctl->m_quiet_rounds >= AP_MEASURE_B_ROUNDS;
+    if (room && !due) {
+        ctl->m_probes++;
+    }
+    return room;
+}
+
 // CRUISE: BtlBw, a probe round now and then, and a drain round after a probe that found nothing.
 static inline void ap_cruise_round(struct ap_pacer* ctl, const struct ap_round* round, uint64_t bandwidth) {
     if (ctl->draining && ++ctl->drain_rounds >= AP_DRAIN_MAX_ROUNDS) {
@@ -806,7 +862,9 @@ static inline void ap_cruise_round(struct ap_pacer* ctl, const struct ap_round* 
         bool due = ctl->rounds_since_probe >= AP_PROBE_EVERY_ROUNDS ||
                    (round->big && ctl->rounds_since_probe >= 2U &&
                     ctl->round_end_ns - ctl->last_probe_ns >= AP_PROBE_EVERY_NS);
+        due = ap_measured_room(ctl, due) || due;
         if (due && !ctl->draining && !round->app_limited && ctl->round_end_ns >= ctl->train_fresh_until_ns) {
+            ctl->m_quiet_rounds = 0;
             ctl->phase = AP_PH_PROBE;
             ctl->probe_base_bps = bandwidth;
             ctl->probe_gain_pct = ctl->damp_probe_rounds != 0 ? AP_DAMPED_PROBE_GAIN_PCT : AP_PROBE_GAIN_PCT;
@@ -1196,6 +1254,18 @@ static inline void ap_end_round(struct ap_pacer* ctl, uint64_t now) {
         // guards.
         round.sample_bps = ap_min_u64(round.sample_bps, ctl->train_est_bps * ap_train_pct(ctl) / AP_PERCENT);
     }
+    if (ap_measure_active(ctl, now)) {
+        if (ctl->m_round_span_ns >= AP_MEASURE_MIN_SPAN_NS && ctl->m_round_units >= AP_MEASURE_MIN_UNITS) {
+            // The readers' receiver-timed rate is the round's sample (research): it never counts a unit whose repair
+            // is on its way as delivered, nor reads more than the link carries (WIRE_STAGE0_2026-12-05.md).
+            round.sample_bps = (ctl->m_round_bits * AP_NS_PER_SECOND) / ctl->m_round_span_ns;
+        }
+        // Rule B's count: no queue at the receiver and the round delivered what was sent - whichever reading the round
+        // has (a slow link's round holds fewer units than a receiver-timed reading needs).
+        bool kept_up = !ctl->m_queue && !round.app_limited && !round.idle &&
+                       round.sample_bps * AP_PERCENT >= ctl->rate_bps * AP_MEASURE_KEEP_PCT;
+        ctl->m_quiet_rounds = kept_up ? ctl->m_quiet_rounds + 1U : 0U;
+    }
     uint64_t bandwidth = ap_btlbw_bps(ctl);
     ctl->samples++;
     bool quiet = round.quiet; // a gap between samples
@@ -1295,9 +1365,100 @@ static inline void ap_note_held_units(struct ap_pacer* ctl, uint64_t now, uint64
     if (idx >= ctl->train_unit_lo && idx < ctl->train_unit_hi) {
         return; // a unit of a packet train: it waited behind the train's own burst, which is no standing queue
     }
+    if (ap_measure_active(ctl, now)) {
+        return; // the readers' blocks drive the queue guard (ap_note_measure()): a writer-side round trip carries the
+                // waits behind holes still being repaired as if they were queue (S2's false drains)
+    }
     ctl->recent_rtt[ctl->recent_n % AP_RECENT_RTTS] = rtt_ns;
     ctl->recent_n++;
     ap_queue_guard(ctl, now);
+}
+
+// The receiver-side queue's target (research): at least AP_MEASURE_Q_MIN_NS, else RTprop / AP_QUEUE_TARGET_RTT_DIV. It
+// is a one-way delay against its own minimum, so the report resolution the writer-side target allows for is not in it.
+static inline uint64_t ap_measure_target_ns(const struct ap_pacer* ctl) {
+    if (ctl->queue_cfg_ns != 0) {
+        return ctl->queue_cfg_ns;
+    }
+    return ap_max_u64(AP_MEASURE_Q_MIN_NS, ap_rtprop_ns(ctl) / AP_QUEUE_TARGET_RTT_DIV);
+}
+
+// A receiver queue over its target AP_QUEUE_TRIPS blocks in a row (research): a drain, BtlBw cut to the rate the
+// receiver timed - a real queue, so rule A's floor does not hold.
+static inline void ap_measure_trip(struct ap_pacer* ctl) {
+    ctl->queue_trips++;
+    ctl->m_trips++;
+    ctl->m_over = 0;
+    if (ctl->state == AP_ANCHOR) {
+        ctl->anchor_qtrip = true;
+        return;
+    }
+    bool again = ctl->draining && ctl->drain_floor_bps != 0;
+    ctl->phase = AP_PH_CRUISE;
+    ctl->draining = true;
+    ctl->drain_rounds = 0;
+    if (ctl->state == AP_START) {
+        ctl->state = AP_CRUISE;
+    }
+    uint64_t bandwidth = ap_btlbw_bps(ctl);
+    if (!again) {
+        ctl->drain_floor_bps = bandwidth / AP_DRAIN_FLOOR_DIV;
+    }
+    uint64_t rx_bps = ctl->m_last_rx_bps;
+    if (rx_bps != 0 && rx_bps < bandwidth) {
+        uint64_t target = ap_max_u64(rx_bps, bandwidth / AP_BW_RESET_FRACTION);
+        target = again ? ap_max_u64(target, ap_min_u64(ctl->drain_floor_bps, bandwidth)) : target;
+        ap_filter_reset(&ctl->bw, target, ctl->rounds);
+        bandwidth = ap_btlbw_bps(ctl);
+    }
+    ctl->rate_bps = ap_clamp_rate(ctl, (bandwidth != 0 ? bandwidth : ctl->rate_bps) * AP_DRAIN_GAIN_PCT / AP_PERCENT);
+    ctl->rounds_since_probe = 0;
+}
+
+// One reader's block (struct tt_AckNackMeasure, research), at `now`: q_ns its least receiver queue over the interval
+// (UINT64_MAX: none stamped), `bits` the data it received in span_ns (units of them), rtt_ns the echoed round trip
+// (0: none). Drives the queue guard, the round's sample, rule A's floor and RTprop.
+static inline void ap_note_measure(struct ap_pacer* ctl, uint64_t now, uint64_t q_ns, uint64_t bits, uint32_t units,
+                                   uint64_t span_ns, uint64_t rtt_ns) {
+    ctl->m_last_ns = now;
+    ctl->m_blocks++;
+    if (rtt_ns != 0 && rtt_ns <= AP_RTT_MAX_NS) {
+        ap_filter_put(&ctl->rtt, rtt_ns, now); // an echo: the path's round trip with no hole behind it
+    }
+    if (units != 0 && span_ns != 0) {
+        ctl->m_round_bits += bits;
+        ctl->m_round_span_ns += span_ns;
+        ctl->m_round_units += units;
+        ctl->m_acc_bits += bits;
+        ctl->m_acc_span_ns += span_ns;
+        ctl->m_acc_units += units;
+    }
+    if (ctl->m_acc_units >= AP_MEASURE_MIN_UNITS && ctl->m_acc_span_ns >= AP_MEASURE_MIN_SPAN_NS) {
+        uint64_t rx_bps = (ctl->m_acc_bits * AP_NS_PER_SECOND) / ctl->m_acc_span_ns;
+        ctl->m_last_rx_bps = rx_bps;
+        if (ctl->rate_bps * AP_PERCENT >= rx_bps * AP_MEASURE_FLOOR_PCT) {
+            ctl->m_floor_bps = rx_bps; // rule A: the link carried this while the writer sent at least that
+        }
+        ctl->m_acc_bits = 0;
+        ctl->m_acc_span_ns = 0;
+        ctl->m_acc_units = 0;
+    }
+    if (q_ns == UINT64_MAX) {
+        return;
+    }
+    ctl->m_q_ns = q_ns;
+    uint64_t target = ap_measure_target_ns(ctl);
+    ctl->m_queue = q_ns > target;
+    if (!ctl->m_queue) {
+        ctl->m_over = 0;
+        if (q_ns < target / 2U) {
+            ctl->draining = false; // the queue is back under half its target
+        }
+        return;
+    }
+    if (++ctl->m_over >= AP_QUEUE_TRIPS) {
+        ap_measure_trip(ctl);
+    }
 }
 
 // Feedback at `now`, pooled over the link's readers (cumulative, in units): `held_units` is what the readers' ACKNACKs

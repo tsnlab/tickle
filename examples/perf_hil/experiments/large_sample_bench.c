@@ -322,7 +322,8 @@ static void print_discovery(const struct tt_Context* node) {
     printf(
         " rate_control=%u rate_bps=%llu btlbw_bps=%llu rtprop_ns=%llu rate_rounds=%llu rate_queue_trips=%llu "
         "rate_drop_trips=%llu rate_stall_restarts=%llu rate_rtt_samples=%llu rate_units_sent=%llu rate_held_units=%llu "
-        "rate_mark_units=%llu rate_jump_units=%llu rate_jump_events=%llu rate_delivered_bytes=%llu",
+        "rate_mark_units=%llu rate_jump_units=%llu rate_jump_events=%llu rate_delivered_bytes=%llu "
+        "measure_blocks=%llu measure_stamped=%llu measure_trips=%llu measure_floor_holds=%llu measure_probes=%llu",
         (unsigned)node->opts.net.links[0].rate_control, (unsigned long long)rate->ap.rate_bps,
         (unsigned long long)ap_btlbw_bps(&rate->ap), (unsigned long long)ap_rtprop_ns(&rate->ap),
         (unsigned long long)rate->ap.samples, (unsigned long long)rate->ap.queue_trips,
@@ -330,7 +331,9 @@ static void print_discovery(const struct tt_Context* node) {
         (unsigned long long)rate->ap.rtt_samples, (unsigned long long)rate->ap.units_sent,
         (unsigned long long)rate->ap.held_units, (unsigned long long)rate->ap.mark_units,
         (unsigned long long)rate->ap.jump_units, (unsigned long long)rate->ap.jump_events,
-        (unsigned long long)rate->ap.delivered);
+        (unsigned long long)rate->ap.delivered, (unsigned long long)rate->measure_blocks,
+        (unsigned long long)rate->measure_stamped, (unsigned long long)rate->ap.m_trips,
+        (unsigned long long)rate->ap.m_floor_holds, (unsigned long long)rate->ap.m_probes);
 }
 
 static void print_large(const struct tt_Context* node) {
@@ -942,8 +945,10 @@ int main(int argc, char** argv) {
         // TT_RATE_CONTROL=adaptive: the link finds its own rate (tt_LinkOptions.rate_control); TT_PACING_BPS is then
         // the cap. TT_RATE_MIN_BPS is its floor and TT_RATE_QUEUE_NS its queue-delay target; unset: the defaults.
         const char* rate_control = getenv("TT_RATE_CONTROL");
-        if (rate_control != NULL && strcmp(rate_control, "adaptive") == 0) {
-            init.net.links[0].rate_control = tt_RATE_CONTROL_ADAPTIVE;
+        // TT_RATE_CONTROL=adaptive-measure: the same with the receiver-side measurement (research).
+        bool measure = rate_control != NULL && strcmp(rate_control, "adaptive-measure") == 0;
+        if (rate_control != NULL && (strcmp(rate_control, "adaptive") == 0 || measure)) {
+            init.net.links[0].rate_control = measure ? tt_RATE_CONTROL_ADAPTIVE_MEASURE : tt_RATE_CONTROL_ADAPTIVE;
             const char* rate_min = getenv("TT_RATE_MIN_BPS");
             const char* rate_queue = getenv("TT_RATE_QUEUE_NS");
             init.net.links[0].rate_min_rate = rate_min != NULL && rate_min[0] != 0 ? strtoull(rate_min, NULL, 10) : 0;

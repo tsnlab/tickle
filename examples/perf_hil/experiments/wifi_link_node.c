@@ -353,6 +353,8 @@ static bool create_context(void) {
     const char* rate_control = getenv("TT_RATE_CONTROL");
     if (rate_control != NULL && strcmp(rate_control, "adaptive") == 0) {
         init.net.links[0].rate_control = tt_RATE_CONTROL_ADAPTIVE;
+    } else if (rate_control != NULL && strcmp(rate_control, "adaptive-measure") == 0) {
+        init.net.links[0].rate_control = tt_RATE_CONTROL_ADAPTIVE_MEASURE; // with the receiver-side measurement
     }
     init.net.link_count = 1;
     tt_ret_t created = tt_Context_create_with(&ctx, &init);

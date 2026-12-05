@@ -742,6 +742,7 @@ struct sent {
     uint64_t at_ns;
     uint8_t kind;
     uint8_t flags;
+    uint8_t type;    // the submessage type
     uint32_t seq_no; // a HEARTBEAT's last_seq_no
 };
 static struct sent sent_log[1024];
@@ -755,8 +756,9 @@ static void capture(const void* buf, size_t len) {
     bool single = bytes[0] == tt_SINGLE_MARKER_LE || bytes[0] == tt_SINGLE_MARKER_BE;
     uint8_t type = single ? bytes[3] : bytes[4];
     struct sent* entry = &sent_log[sent_n++];
-    *entry = (struct sent) {.at_ns = test_mock_now};
-    if (type == tt_SUBMESSAGE_TYPE_FRAG_FIRST_L || type == tt_SUBMESSAGE_TYPE_FRAG_CONT_L) {
+    *entry = (struct sent) {.at_ns = test_mock_now, .type = type};
+    if (type == tt_SUBMESSAGE_TYPE_FRAG_FIRST_L || type == tt_SUBMESSAGE_TYPE_FRAG_CONT_L ||
+        type == tt_SUBMESSAGE_TYPE_FRAG_FIRST_LT || type == tt_SUBMESSAGE_TYPE_FRAG_CONT_LT) {
         entry->kind = SENT_FRAGMENT;
     } else if (type == tt_SUBMESSAGE_TYPE_HEARTBEAT) {
         const struct tt_HeartbeatHeader* beat =
@@ -1100,6 +1102,310 @@ static void test_a_retrain_at_fragment_256_and_its_misses_apart(void) {
     destroy_adaptive();
 }
 
+// ---- The receiver-side measurement (tt_RATE_CONTROL_ADAPTIVE_MEASURE, research) ----
+
+// Fragments of the last publish: stamped (FRAG_FIRST_LT / _CONT_LT) and not.
+static void count_fragments(uint32_t* stamped, uint32_t* plain) {
+    *stamped = 0;
+    *plain = 0;
+    for (uint32_t i = 0; i < sent_n; i++) {
+        if (sent_log[i].kind != SENT_FRAGMENT) {
+            continue;
+        }
+        bool lt =
+            sent_log[i].type == tt_SUBMESSAGE_TYPE_FRAG_FIRST_LT || sent_log[i].type == tt_SUBMESSAGE_TYPE_FRAG_CONT_LT;
+        *stamped += lt ? 1U : 0U;
+        *plain += lt ? 0U : 1U;
+    }
+}
+
+static uint32_t count_measure_heartbeats(void) {
+    uint32_t n = 0;
+    for (uint32_t i = 0; i < sent_n; i++) {
+        n += sent_log[i].kind == SENT_HEARTBEAT && (sent_log[i].flags & tt_HEARTBEAT_FLAG_MEASURE) != 0 ? 1U : 0U;
+    }
+    return n;
+}
+
+static void test_measure_negotiation(void) {
+    // The writer announces; its originals stay unstamped until the reader has sent a block, go stamped after, and
+    // drop back after MEASURE_MISS_LIMIT ACKNACKs without one.
+    create_adaptive(tt_RATE_CONTROL_ADAPTIVE_MEASURE);
+    EXPECT_TRUE(node.rate[0].measure && node.rate[0].adaptive);
+    publish_and_send();
+    uint32_t stamped = 0;
+    uint32_t plain = 0;
+    count_fragments(&stamped, &plain);
+    EXPECT_EQ_U32(0, stamped);
+    EXPECT_TRUE(plain > 100U);
+    EXPECT_TRUE(count_measure_heartbeats() >= 1U); // the sample's TRAIN HEARTBEAT, at least
+    struct tt_PeerAck* ack = find_peer_ack(&pub, PEER_ID, PEER_ENTITY);
+    EXPECT_TRUE(ack != NULL && ack->reliable_reader && !ack->measure_capable);
+    struct tt_Header header = {.magic_value = NATIVE_MAGIC_VALUE, .version = tt_VERSION, .source = PEER_ID};
+    struct tt_AckNackMeasure block = {.kind = tt_ACKNACK_MEASURE_KIND,
+                                      .length = sizeof(struct tt_AckNackMeasure),
+                                      .q_floor_8us = 0,
+                                      .rx_units = 20,
+                                      .rx_bytes = 20U * 1468U,
+                                      .rx_span_us = 30000U};
+    rate_measure(&node, PEER_IP, &header, ack, &block);
+    EXPECT_TRUE(ack->measure_capable);
+    EXPECT_EQ_U64(1, node.rate[0].measure_blocks);
+    sent_n = 0;
+    publish_and_send();
+    count_fragments(&stamped, &plain);
+    EXPECT_TRUE(stamped > 100U);
+    EXPECT_EQ_U32(0, plain);
+    for (uint32_t i = 0; i < MEASURE_MISS_LIMIT; i++) {
+        rate_measure(&node, PEER_IP, &header, ack, NULL); // ACKNACKs without a block
+    }
+    EXPECT_TRUE(!ack->measure_capable);
+    sent_n = 0;
+    publish_and_send();
+    count_fragments(&stamped, &plain);
+    EXPECT_EQ_U32(0, stamped);
+    destroy_adaptive();
+}
+
+static void test_measure_block_read_from_an_acknack(void) {
+    // The writer's side end to end: an ACKNACK as a reader of a measuring writer sends it - header, a one-word bitmap,
+    // the block after it - read by process_acknack(): the reader takes part, and the estimator has the block.
+    create_adaptive(tt_RATE_CONTROL_ADAPTIVE_MEASURE);
+    publish_and_send();
+    uint8_t datagram[sizeof(struct tt_AckNackHeader) + sizeof(uint64_t) + sizeof(struct tt_AckNackMeasure)];
+    memset(datagram, 0, sizeof(datagram));
+    struct tt_AckNackHeader* acknack = (struct tt_AckNackHeader*)datagram;
+    acknack->endpoint_id = pub.endpoint.id;
+    acknack->entity_id = pub.endpoint.entity_id;
+    acknack->sender_entity_id = PEER_ENTITY;
+    acknack->seq_no = pub.seq_no + 1U; // everything received
+    acknack->bitmap_words = 1;
+    struct tt_AckNackMeasure* block =
+        (struct tt_AckNackMeasure*)(datagram + sizeof(struct tt_AckNackHeader) + sizeof(uint64_t));
+    block->kind = tt_ACKNACK_MEASURE_KIND;
+    block->length = sizeof(struct tt_AckNackMeasure);
+    block->q_floor_8us = 0;
+    block->rx_units = 40;
+    block->rx_span_us = 100000U;
+    struct tt_Header header = {.magic_value = NATIVE_MAGIC_VALUE, .version = tt_VERSION, .source = PEER_ID};
+    EXPECT_TRUE(process_acknack(&node, &header, datagram, 0, (uint32_t)sizeof(datagram), PEER_IP, 8282));
+    const struct tt_PeerAck* ack = find_peer_ack(&pub, PEER_ID, PEER_ENTITY);
+    EXPECT_TRUE(ack != NULL && ack->measure_capable);
+    EXPECT_EQ_U64(1, node.rate[0].measure_blocks);
+    EXPECT_EQ_U64(1, node.rate[0].ap.m_blocks);
+    // the same ACKNACK with a block of another kind: not read, and after MEASURE_MISS_LIMIT the reader is dropped
+    block->kind = 9;
+    for (uint32_t i = 0; i < MEASURE_MISS_LIMIT; i++) {
+        EXPECT_TRUE(process_acknack(&node, &header, datagram, 0, (uint32_t)sizeof(datagram), PEER_IP, 8282));
+    }
+    EXPECT_EQ_U64(1, node.rate[0].measure_blocks);
+    EXPECT_TRUE(!ack->measure_capable);
+    destroy_adaptive();
+}
+
+static void test_measure_off_on_plain_adaptive(void) {
+    // ADAPTIVE without the measurement: no announcement, nothing stamped, a reader's block ignored.
+    create_adaptive(tt_RATE_CONTROL_ADAPTIVE);
+    EXPECT_TRUE(!node.rate[0].measure);
+    publish_and_send();
+    EXPECT_EQ_U32(0, count_measure_heartbeats());
+    struct tt_PeerAck* ack = find_peer_ack(&pub, PEER_ID, PEER_ENTITY);
+    struct tt_Header header = {.magic_value = NATIVE_MAGIC_VALUE, .version = tt_VERSION, .source = PEER_ID};
+    struct tt_AckNackMeasure block = {.kind = tt_ACKNACK_MEASURE_KIND, .length = sizeof(struct tt_AckNackMeasure)};
+    rate_measure(&node, PEER_IP, &header, ack, &block);
+    EXPECT_TRUE(!ack->measure_capable);
+    uint32_t stamped = 0;
+    uint32_t plain = 0;
+    sent_n = 0;
+    publish_and_send();
+    count_fragments(&stamped, &plain);
+    EXPECT_EQ_U32(0, stamped);
+    destroy_adaptive();
+}
+
+static void test_measure_reader_block(void) {
+    // The reader's side: the one-way delay against its least is the queue; the block carries the interval's least, its
+    // datagrams, bytes and span, and the newest stamp with its hold. Stamps cross the 32-bit wrap.
+    create_adaptive(tt_RATE_CONTROL_ADAPTIVE_MEASURE);
+    struct tt_TrainRx* slot = train_rx_find(&node, 5, 0x77, true);
+    measure_rx_start(slot);
+    // The writer's clock runs OFFSET ahead of the reader's, near the 32-bit wrap: stamps wrap within the test.
+    const uint32_t offset = UINT32_MAX - (uint32_t)(test_mock_now / tt_MICROSECOND) - 5000U;
+    for (uint32_t i = 0; i < 10; i++) { // 20 ms on the path, no queue
+        test_mock_now += tt_MILLISECOND;
+        uint32_t arrive_us = (uint32_t)(test_mock_now / tt_MICROSECOND);
+        measure_rx_note(&node, 5, 0x77, true, arrive_us + offset - 20000U, 1468U);
+    }
+    struct tt_AckNackMeasure block;
+    measure_rx_fill(slot, &block);
+    EXPECT_EQ_U32(0, block.q_floor_8us);
+    EXPECT_EQ_U32(10, block.rx_units);
+    EXPECT_EQ_U32(10U * 1468U, block.rx_bytes);
+    EXPECT_EQ_U32(9000U, block.rx_span_us);
+    // a queue of 50 ms on every datagram of the next interval, the stamps past the wrap
+    for (uint32_t i = 0; i < 5; i++) {
+        test_mock_now += tt_MILLISECOND;
+        uint32_t arrive_us = (uint32_t)(test_mock_now / tt_MICROSECOND);
+        measure_rx_note(&node, 5, 0x77, true, arrive_us + offset - 70000U, 1468U);
+    }
+    test_mock_now += 4U * tt_MILLISECOND; // the ACKNACK goes 4 ms after the last arrival
+    measure_rx_fill(slot, &block);
+    EXPECT_EQ_U32(50000U / 8U, block.q_floor_8us);
+    EXPECT_EQ_U32(5, block.rx_units);
+    EXPECT_EQ_U32(4000U / 8U, block.echo_hold_8us);
+    // an interval with nothing stamped says so
+    measure_rx_note(&node, 5, 0x77, false, 0, 1472U);
+    measure_rx_fill(slot, &block);
+    EXPECT_EQ_U32(tt_ACKNACK_MEASURE_NONE, block.q_floor_8us);
+    EXPECT_EQ_U32(1, block.rx_units);
+    destroy_adaptive();
+}
+
+// A CRUISE on S2's 4 Mbit/s, 41 ms path with BtlBw `bw_bps` and rate `rate_bps`, the RTT filter holding 10 s of the
+// path, at `now`.
+static void measure_cruise(struct ap_pacer* ap, uint64_t now, uint64_t bw_bps, uint64_t rate_bps) {
+    ap_init(ap, 100000ULL, 1000000000ULL, 0, 41U * MS_NS, 1538U);
+    for (uint64_t back = AP_BUCKETS; back > 0; back--) {
+        ap_filter_put(&ap->rtt, 41U * MS_NS, now - (back * (AP_RTT_WINDOW_NS / AP_BUCKETS)));
+    }
+    ap_filter_put(&ap->rtt, 41U * MS_NS, now);
+    ap->rtt_samples = 3U;
+    ap->state = AP_CRUISE;
+    ap->phase = AP_PH_CRUISE;
+    ap_filter_reset(&ap->bw, bw_bps, ap->rounds);
+    ap->rate_bps = rate_bps;
+    ap_round_begin(ap, now);
+}
+
+// A block at `now`: queue q_ms (UINT64_MAX: none), received at `rx_bps` for `span_ms` in 1538-byte units.
+static void measure_block(struct ap_pacer* ap, uint64_t now, uint64_t q_ms, uint64_t rx_bps, uint64_t span_ms) {
+    uint64_t bits = rx_bps * span_ms / 1000U;
+    uint32_t units = (uint32_t)(bits / (1538ULL * 8ULL));
+    ap_note_measure(ap, now, q_ms == UINT64_MAX ? UINT64_MAX : q_ms * MS_NS, bits, units, span_ms * MS_NS, 0);
+}
+
+static void test_measure_guard_reads_the_receiver_queue(void) {
+    // S2 1 MiB AUTO collapse replay (WIRE_STAGE0_2026-12-05.md): the writer-side round trips were 450 ms waits behind
+    // holes being repaired while the receiver's queue was 0; with the readers' blocks the guard does not trip on them.
+    // A real queue (60 ms, twice) trips it, and BtlBw goes to the rate the receiver timed.
+    struct ap_pacer ap;
+    uint64_t now = 20U * tt_SECOND;
+    measure_cruise(&ap, now, 2031000ULL, 1523000ULL);
+    for (uint32_t i = 0; i < 8; i++) {
+        now += 100U * MS_NS;
+        measure_block(&ap, now, 0, 1500000ULL, 100);
+        ap.stamp_ns[ap.units_sent % AP_STAMPS] = now - (450U * MS_NS);
+        ap.units_sent++;
+        ap_note_held_units(&ap, now, ap.units_sent, 1U); // a 450 ms writer-side round trip
+    }
+    EXPECT_EQ_U64(0, ap.queue_trips);
+    EXPECT_TRUE(!ap.draining);
+    EXPECT_EQ_U64(2031000ULL, ap_btlbw_bps(&ap));
+    // a real queue: START's overshoot into the 4 Mbit/s link, the receiver timing the link
+    measure_cruise(&ap, now, 7600000ULL, 7600000ULL);
+    now += 50U * MS_NS;
+    measure_block(&ap, now, 60, 3990000ULL, 50);
+    EXPECT_EQ_U64(0, ap.queue_trips);
+    now += 50U * MS_NS;
+    measure_block(&ap, now, 62, 3990000ULL, 50);
+    EXPECT_EQ_U64(1, ap.queue_trips);
+    EXPECT_TRUE(ap.draining);
+    EXPECT_TRUE(ap_btlbw_bps(&ap) <= 4000000ULL);
+    EXPECT_TRUE(ap.rate_bps <= 3000000ULL); // the drain, 75 % of it
+}
+
+static void test_measure_btlbw_is_receiver_timed(void) {
+    // S1 replay: the writer's count read 7.7 Mbit/s on the 4 Mbit/s link (units whose repairs were on their way); the
+    // round's sample is the rate the receiver timed.
+    struct ap_pacer ap;
+    uint64_t now = 20U * tt_SECOND;
+    measure_cruise(&ap, now, 4000000ULL, 4000000ULL);
+    measure_block(&ap, now + (20U * MS_NS), 0, 3990000ULL, 25); // two ACKNACK intervals of 25 ms: 8 units each,
+    measure_block(&ap, now + (45U * MS_NS), 0, 3990000ULL, 25); // a reading together
+    s1_round(&ap, now, 50U, 48000U, 25000U, 0U);                // 7.7 Mbit/s by the writer's count
+    EXPECT_TRUE(ap_btlbw_bps(&ap) <= 4000000ULL);
+    // fewer than AP_MEASURE_MIN_UNITS or a span under AP_MEASURE_MIN_SPAN_NS is no reading
+    measure_cruise(&ap, now, 4000000ULL, 4000000ULL);
+    measure_block(&ap, now + (5U * MS_NS), 0, 400000ULL, 5);
+    EXPECT_EQ_U64(0, ap.m_last_rx_bps); // and the readings that follow carry it until they reach both
+}
+
+static void test_measure_rule_a_floor(void) {
+    // Rule A: a loss cut (the drop guard) goes no lower than the rate the receiver last timed while the writer sent at
+    // least that - with no queue at the receiver (P6, N4: drop-guard cuts to 1 Mbit/s on links timed at 4).
+    struct ap_pacer ap;
+    uint64_t now = 20U * tt_SECOND;
+    measure_cruise(&ap, now, 4000000ULL, 4000000ULL);
+    measure_block(&ap, now + (20U * MS_NS), 0, 3990000ULL, 50);
+    ap.round_end_ns = now + (50U * MS_NS);
+    struct ap_round lossy = {.sample_bps = 1000000ULL};
+    ap.round_repair = 30000U; // most of the round went on repairs
+    ap.round_sent = 40000U;
+    uint64_t kept = ap_drop_guard(&ap, &lossy, ap_btlbw_bps(&ap));
+    EXPECT_EQ_U64(3990000ULL, kept);
+    EXPECT_EQ_U64(1, ap.m_floor_holds);
+    // with a queue at the receiver the floor does not hold: the cut goes to the round's reading (a quarter at least)
+    measure_cruise(&ap, now, 4000000ULL, 4000000ULL);
+    measure_block(&ap, now + (20U * MS_NS), 40, 3990000ULL, 50);
+    ap.round_end_ns = now + (50U * MS_NS);
+    ap.round_repair = 30000U;
+    ap.round_sent = 40000U;
+    kept = ap_drop_guard(&ap, &lossy, ap_btlbw_bps(&ap));
+    EXPECT_EQ_U64(4000000ULL / AP_BW_RESET_FRACTION, kept); // the guard's own cut, as without the measurement
+    // a step down 30 -> 10 Mbit/s: the reading that straddles it (14.7) is replaced by the new link's (10) before the
+    // queue the step made clears - the floor never holds above the link
+    measure_cruise(&ap, now, 30000000ULL, 30000000ULL);
+    measure_block(&ap, now + (60U * MS_NS), 30, 14700000ULL, 60);
+    measure_block(&ap, now + (120U * MS_NS), 45, 10000000ULL, 60);
+    measure_block(&ap, now + (400U * MS_NS), 0, 10000000ULL, 60);
+    EXPECT_EQ_U64(10000000ULL, ap.m_floor_bps);
+}
+
+static void test_measure_rule_b_probes_a_held_low_rate(void) {
+    // Rule B: rounds that kept up with no receiver queue start a probe at once (S2: 1 Mbit/s held 5 s with no queue on
+    // a 4 Mbit/s link), not after AP_PROBE_EVERY_ROUNDS.
+    struct ap_pacer ap;
+    uint64_t now = 20U * tt_SECOND;
+    measure_cruise(&ap, now, 1015000ULL, 1015000ULL);
+    uint32_t round = 0;
+    for (; round < AP_PROBE_EVERY_ROUNDS && ap.phase != AP_PH_PROBE; round++) {
+        measure_block(&ap, now + (80U * MS_NS), 0, 1015000ULL, 90);
+        s1_round(&ap, now, 100U, 12700U, 12700U, 0U); // sent at the rate, all delivered
+        now += 100U * MS_NS;
+        ap_round_begin(&ap, now);
+    }
+    EXPECT_TRUE(ap.phase == AP_PH_PROBE);
+    EXPECT_TRUE(round <= AP_MEASURE_B_ROUNDS + 1U);
+    EXPECT_TRUE(ap.m_probes >= 1U);
+    // the same rounds with a queue at the receiver: no early probe
+    measure_cruise(&ap, now, 1015000ULL, 1015000ULL);
+    for (round = 0; round < AP_MEASURE_B_ROUNDS + 1U; round++) {
+        measure_block(&ap, now + (80U * MS_NS), 20, 1015000ULL, 90);
+        measure_block(&ap, now + (85U * MS_NS), 3, 1015000ULL, 90); // over then under: no trip, but a queue was seen
+        ap.m_queue = true;
+        s1_round(&ap, now, 100U, 12700U, 12700U, 0U);
+        now += 100U * MS_NS;
+        ap_round_begin(&ap, now);
+    }
+    EXPECT_TRUE(ap.phase != AP_PH_PROBE);
+}
+
+static void test_measure_falls_back_without_blocks(void) {
+    // No block for AP_MEASURE_STALE_NS: the writer-side round trips drive the guard again.
+    struct ap_pacer ap;
+    uint64_t now = 20U * tt_SECOND;
+    measure_cruise(&ap, now, 4000000ULL, 4000000ULL);
+    measure_block(&ap, now, 0, 3990000ULL, 25);
+    EXPECT_TRUE(ap_measure_active(&ap, now + (500U * MS_NS)));
+    EXPECT_TRUE(!ap_measure_active(&ap, now + AP_MEASURE_STALE_NS));
+    uint32_t taken = ap.recent_n;
+    now += AP_MEASURE_STALE_NS + MS_NS;
+    ap.stamp_ns[ap.units_sent % AP_STAMPS] = now - (60U * MS_NS);
+    ap.units_sent++;
+    ap_note_held_units(&ap, now, ap.units_sent, 1U);
+    EXPECT_EQ_U32(taken + 1U, ap.recent_n);
+}
+
 int main(void) {
     tt_current_log_level = TT_LOG_NONE;
     test_first_sample_sets_the_rate();
@@ -1146,6 +1452,15 @@ int main(void) {
     test_a_retrain_at_fragment_256_and_its_misses_apart();
     test_a_reader_that_answered_is_never_skipped();
     test_lost_trains_do_not_stop_trains();
+    test_measure_negotiation();
+    test_measure_off_on_plain_adaptive();
+    test_measure_block_read_from_an_acknack();
+    test_measure_reader_block();
+    test_measure_guard_reads_the_receiver_queue();
+    test_measure_btlbw_is_receiver_timed();
+    test_measure_rule_a_floor();
+    test_measure_rule_b_probes_a_held_low_rate();
+    test_measure_falls_back_without_blocks();
     if (test_failures != 0) {
         printf("test_train: %d check(s) failed\n", test_failures);
         return 1;

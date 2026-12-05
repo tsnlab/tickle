@@ -105,11 +105,31 @@ for tree in "${trees[@]}"; do
     fi
     same "reader ignores HEARTBEAT bit 2" R-ctl R-bit2
     same "reader ignores every unknown HEARTBEAT flag bit" R-ctl R-bit2-hi
+    # The receiver-side measurement (research, tt_HEARTBEAT_FLAG_MEASURE, bit 3): a build without it answers exactly as
+    # without the bit; a build with it answers with the same datagram and the 20-byte block after the bitmap.
+    if printf '%s\n' "$out" | grep -Eq '^R-measure-conv +yes$'; then
+        ctl_line=$(digest_of "$out" R-ctl)
+        m_line=$(digest_of "$out" R-measure)
+        ctl_bytes=$(printf '%s' "$ctl_line" | sed -n 's/.*bytes=\([0-9]*\).*/\1/p')
+        m_bytes=$(printf '%s' "$m_line" | sed -n 's/.*bytes=\([0-9]*\).*/\1/p')
+        ctl_sends=$(printf '%s' "$ctl_line" | sed -n 's/.*sends=\([0-9]*\).*/\1/p')
+        m_sends=$(printf '%s' "$m_line" | sed -n 's/.*sends=\([0-9]*\).*/\1/p')
+        if [ -n "$ctl_bytes" ] && [ "$m_sends" = "$ctl_sends" ] && [ "$m_bytes" = "$((ctl_bytes + 20))" ]; then
+            echo "PASS  $tree: a MEASURE HEARTBEAT is answered with the measurement block appended (+20 bytes)"
+        else
+            echo "FAIL  $tree: a MEASURE HEARTBEAT answer ($m_line) is not the control's ($ctl_line) plus 20 bytes"
+            failed=1
+        fi
+    else
+        same "reader built without the measurement ignores HEARTBEAT bit 3" R-ctl R-measure
+    fi
     same "reader ignores bit 2 with a gap open" R-gap-ctl R-gap-bit2
     differ "control: FINAL set draws no answer" R-ctl R-final
     same "writer ignores ACKNACK reserved 0xBEEF" W-ctl W-reserved
     same "writer ignores ACKNACK reserved 0xFFFF" W-ctl W-reserved-ff
     same "writer ignores reserved on a pure acknowledgement" W-ack-ctl W-ack-reserved
+    same "writer that does not measure ignores a measurement block" W-ctl W-measure
+    same "... and on a pure acknowledgement" W-ack-ctl W-ack-measure
     differ "control: another bitmap draws other repairs" W-ctl W-other
 done
 exit "$failed"

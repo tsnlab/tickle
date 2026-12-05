@@ -1060,7 +1060,7 @@ static void resolve_link_miss_threshold(struct tt_InitOptions* opts, bool any_wi
 // concrete mode, as pacing_rate is the concrete rate. A FIXED asked for and left without a rate stays FIXED, for
 // validate_link_pacing() to refuse.
 static void resolve_link_rate_control(struct tt_LinkOptions* link, bool t1s) {
-    if (link->rate_control == tt_RATE_CONTROL_ADAPTIVE) {
+    if (link->rate_control == tt_RATE_CONTROL_ADAPTIVE || link->rate_control == tt_RATE_CONTROL_ADAPTIVE_MEASURE) {
         if (link->pacing_rate == 0) {
             link->pacing_rate = link->link_rate; // the cap
         }
@@ -1252,10 +1252,11 @@ static bool valid_slot_bytes(uint32_t slot_bytes);
 // A link's pacing (validate_link_profile()): a rate the link can carry and a burst that holds a full frame, on a paced
 // link only. Checked on the resolved options: a pacing_rate of 0 is the profile's by now.
 static tt_ret_t validate_link_pacing(const struct tt_LinkOptions* link) {
-    if (link->rate_control > tt_RATE_CONTROL_ADAPTIVE) {
+    if (link->rate_control > tt_RATE_CONTROL_ADAPTIVE_MEASURE) {
         return reject_option("net.links[].rate_control", "is not a tt_RATE_CONTROL_* value");
     }
-    bool adaptive = link->rate_control == tt_RATE_CONTROL_ADAPTIVE;
+    bool adaptive =
+        link->rate_control == tt_RATE_CONTROL_ADAPTIVE || link->rate_control == tt_RATE_CONTROL_ADAPTIVE_MEASURE;
     if (!adaptive && link->rate_min_rate != 0) {
         return reject_option("net.links[].rate_min_rate", "is set on a link whose rate_control is not ADAPTIVE");
     }
@@ -2020,10 +2021,11 @@ static void link_pacer_configure(struct tt_Pacer* pacer, const struct tt_LinkOpt
 static void link_rate_configure(struct tt_RateControl* rate, struct tt_Pacer* pacer,
                                 const struct tt_LinkOptions* link) {
     memset(rate, 0, sizeof(*rate));
-    if (link->rate_control != tt_RATE_CONTROL_ADAPTIVE) {
+    if (link->rate_control != tt_RATE_CONTROL_ADAPTIVE && link->rate_control != tt_RATE_CONTROL_ADAPTIVE_MEASURE) {
         return;
     }
     rate->adaptive = true;
+    rate->measure = link->rate_control == tt_RATE_CONTROL_ADAPTIVE_MEASURE;
     rate->unit_wire = (uint32_t)link->mtu + LINK_FRAME_OVERHEAD;
     ap_init(&rate->ap, link->rate_min_rate, link->pacing_rate, link->rate_queue_ns, 0, rate->unit_wire);
     rate->applied_bps = rate->ap.rate_bps;
@@ -6664,6 +6666,8 @@ static struct tt_PeerAck* claim_peer_ack(struct tt_Publisher* pub, uint8_t node_
             pub->peer_acks[i].train_misses = 0;
             pub->peer_acks[i].train_retrain = false;
             pub->peer_acks[i].train_capable = false;
+            pub->peer_acks[i].measure_capable = false;
+            pub->peer_acks[i].measure_misses = 0;
             pub->peer_acks[i].retrain_capable = false;
             pub->peer_acks[i].train_k = 0;              // nor its first ACKNACK a train's answer
             pub->peer_acks[i].rate_units_valid = false; // its first ACKNACK is the rate estimate's baseline
@@ -12214,6 +12218,14 @@ _Static_assert(sizeof(struct tt_FragFirstLHeader) == 18 && sizeof(struct tt_Frag
 // The longest framing a large fragment has: tt_Header, the submessage header, and FRAG_FIRST_L's header.
 #define LARGE_FRAMING_MAX \
     (sizeof(struct tt_Header) + sizeof(struct tt_SubmessageHeader) + sizeof(struct tt_FragFirstLHeader))
+// ... and a stamped one's (FRAG_FIRST_LT, tt_RATE_CONTROL_ADAPTIVE_MEASURE): four bytes more, which the single form it
+// only goes in gives back, so its datagram is no longer than an unstamped one's classic form.
+#define LARGE_FRAMING_MAX_STAMPED \
+    (sizeof(struct tt_Header) + sizeof(struct tt_SubmessageHeader) + sizeof(struct tt_FragFirstLTHeader))
+_Static_assert(sizeof(struct tt_FragFirstLTHeader) == sizeof(struct tt_FragFirstLHeader) + sizeof(uint32_t) &&
+                   sizeof(struct tt_FragContLTHeader) == sizeof(struct tt_FragContLHeader) + sizeof(uint32_t) &&
+                   sizeof(struct tt_SubmessageHeader) == sizeof(uint32_t),
+               "a stamped fragment's single form is exactly as long as an unstamped one's classic form");
 // Datagrams per send call: one sendmmsg() of up to this many, each its framing and a slice of the buffer.
 #define LARGE_BATCH 64U
 
@@ -12238,10 +12250,11 @@ static uint32_t large_length(uint32_t index, uint32_t cdr_len) {
 
 // Builds fragment `index`'s framing at out - tt_Header, submessage header, fragment header - and returns its length.
 // *skip is where the datagram starts: 4 bytes in when it goes in the single-submessage form (addressed to everyone),
-// 0 when it is addressed to one node (a retransmission).
+// 0 when it is addressed to one node (a retransmission). stamp (tt_RATE_CONTROL_ADAPTIVE_MEASURE): addressed to
+// everyone, it goes as FRAG_FIRST_LT / FRAG_CONT_LT with the send time - out then holds LARGE_FRAMING_MAX_STAMPED.
 static uint32_t large_write_framing(const struct tt_Context* node, uint8_t* out, const struct tt_DataHeader* data,
                                     uint32_t index, uint32_t count, uint32_t payload_length, uint8_t receiver,
-                                    uint32_t* skip) {
+                                    bool stamp, uint32_t* skip) {
     struct tt_Header* header = (struct tt_Header*)out;
     header->magic_value = NATIVE_MAGIC_VALUE;
     header->version = tt_VERSION;
@@ -12249,12 +12262,19 @@ static uint32_t large_write_framing(const struct tt_Context* node, uint8_t* out,
     struct tt_SubmessageHeader* submessage_header = (struct tt_SubmessageHeader*)(out + sizeof(struct tt_Header));
     submessage_header->receiver = receiver;
     uint32_t header_length;
+    stamp = stamp && receiver == tt_SUBMESSAGE_ID_ALL;
+    uint32_t tx_us = stamp ? (uint32_t)(tt_get_ns() / tt_MICROSECOND) : 0U;
     if (index == 0) {
         struct tt_FragFirstLHeader* first = (struct tt_FragFirstLHeader*)(submessage_header + 1);
         _tt_memcpy(&first->data, data, sizeof(struct tt_DataHeader));
         first->frag_count = (uint16_t)count;
         submessage_header->type = tt_SUBMESSAGE_TYPE_FRAG_FIRST_L;
         header_length = (uint32_t)(sizeof(struct tt_SubmessageHeader) + sizeof(struct tt_FragFirstLHeader));
+        if (stamp) {
+            ((struct tt_FragFirstLTHeader*)first)->tx_us = tx_us;
+            submessage_header->type = tt_SUBMESSAGE_TYPE_FRAG_FIRST_LT;
+            header_length += (uint32_t)sizeof(uint32_t);
+        }
     } else {
         struct tt_FragContLHeader* cont = (struct tt_FragContLHeader*)(submessage_header + 1);
         cont->entity_id = data->entity_id;
@@ -12263,6 +12283,11 @@ static uint32_t large_write_framing(const struct tt_Context* node, uint8_t* out,
         cont->frag_count = (uint16_t)count;
         submessage_header->type = tt_SUBMESSAGE_TYPE_FRAG_CONT_L;
         header_length = (uint32_t)(sizeof(struct tt_SubmessageHeader) + sizeof(struct tt_FragContLHeader));
+        if (stamp) {
+            ((struct tt_FragContLTHeader*)cont)->tx_us = tx_us;
+            submessage_header->type = tt_SUBMESSAGE_TYPE_FRAG_CONT_LT;
+            header_length += (uint32_t)sizeof(uint32_t);
+        }
     }
     submessage_header->length = (uint16_t)(header_length + payload_length);
     uint32_t framing_length = (uint32_t)sizeof(struct tt_Header) + header_length;
@@ -13285,8 +13310,8 @@ static uint32_t large_build_runs(const struct tt_Context* node, const struct tt_
     if (next == last) {
         uint32_t length = large_length(last, record->cdr_len);
         uint32_t skip = 0;
-        uint32_t framing_length =
-            large_write_framing(node, framings[0], data, last, record->count, length, tt_SUBMESSAGE_ID_ALL, &skip);
+        uint32_t framing_length = large_write_framing(node, framings[0], data, last, record->count, length,
+                                                      tt_SUBMESSAGE_ID_ALL, false, &skip);
         batch[0] = (struct tt_OutDatagram) {
             framings[0] + skip, framing_length - skip, cdr + large_offset(last), length, dest->ip, dest->port};
         units[0] = 1;
@@ -13298,8 +13323,8 @@ static uint32_t large_build_runs(const struct tt_Context* node, const struct tt_
         if (next >= run_until) { // a re-probe's units after its one run: each its MTU fragment
             uint32_t length = large_length(next, record->cdr_len);
             uint32_t skip = 0;
-            uint32_t framing_length =
-                large_write_framing(node, framings[k], data, next, record->count, length, tt_SUBMESSAGE_ID_ALL, &skip);
+            uint32_t framing_length = large_write_framing(node, framings[k], data, next, record->count, length,
+                                                          tt_SUBMESSAGE_ID_ALL, false, &skip);
             batch[k] = (struct tt_OutDatagram) {
                 framings[k] + skip, framing_length - skip, cdr + large_offset(next), length, dest->ip, dest->port};
             units[k] = 1;
@@ -13695,6 +13720,27 @@ static void large_burst_sent(struct tt_Context* node, struct tt_LargeCursor* cur
 // large_send_some() for a destination this sample goes to in MTU units: true when all of it has gone to the cursor's
 // destination. A record its publish is still encoding is encoded through the last fragment a send call carries just
 // before that call (large_encode_through()); if that fails, *failed is set and true returned.
+// Whether originals to dest go stamped (tt_RATE_CONTROL_ADAPTIVE_MEASURE): its link measures, and every reliable reader
+// there has sent a struct tt_AckNackMeasure - so none is a reader that would not know FRAG_FIRST_LT / FRAG_CONT_LT.
+static bool measure_dest_ok(struct tt_Context* node, const struct tt_Publisher* pub, const struct tt_Peer* dest) {
+    if (!node->pacing || !node->rate[pace_link(node, dest->ip)].measure) {
+        return false;
+    }
+    bool any = false;
+    for (int i = 0; i < tt_MAX_ACK_ENTRIES; i++) {
+        const struct tt_PeerAck* ack = &pub->peer_acks[i];
+        if (ack->context_id == tt_CONTEXT_ID_INVALID || !ack->reliable_reader ||
+            (dest->context_id != tt_CONTEXT_ID_INVALID && ack->context_id != dest->context_id)) {
+            continue;
+        }
+        if (!ack->measure_capable) {
+            return false;
+        }
+        any = true;
+    }
+    return any;
+}
+
 static bool large_send_mtu(struct tt_Context* node, struct tt_Publisher* pub, struct tt_LargeRecord* record,
                            bool* progress, bool* failed, uint32_t stop) {
     struct tt_LargeCursor* cursor = &pub->large_cursor;
@@ -13723,19 +13769,23 @@ static bool large_send_mtu(struct tt_Context* node, struct tt_Publisher* pub, st
             *failed = true;
             return true;
         }
-        uint8_t framings[LARGE_BATCH][LARGE_FRAMING_MAX];
+        uint8_t framings[LARGE_BATCH][LARGE_FRAMING_MAX_STAMPED];
         struct tt_OutDatagram batch[LARGE_BATCH];
+        const bool stamp = measure_dest_ok(node, pub, dest); // the readers there all take the measurement
         for (uint32_t k = 0; k < batch_count; k++) {
             uint32_t index = cursor->next_index + k;
             uint32_t length = large_length(index, record->cdr_len);
             uint32_t skip = 0;
-            uint32_t framing_length =
-                large_write_framing(node, framings[k], data, index, record->count, length, tt_SUBMESSAGE_ID_ALL, &skip);
+            uint32_t framing_length = large_write_framing(node, framings[k], data, index, record->count, length,
+                                                          tt_SUBMESSAGE_ID_ALL, stamp, &skip);
             batch[k] = (struct tt_OutDatagram) {
                 framings[k] + skip, framing_length - skip, cdr + large_offset(index), length, dest->ip, dest->port};
             train_note_len(cursor, index, &batch[k]);
         }
         int32_t sent = large_send_batch(node, batch, batch_count, dest);
+        if (stamp && sent > 0) {
+            node->rate[pace_link(node, dest->ip)].measure_stamped += (uint64_t)sent;
+        }
         large_burst_sent(node, cursor, dest, burst_until, sent);
         if (sent < 0) {
             // Not a full buffer: an error the socket will repeat. These datagrams are lost as the network loses
@@ -14205,7 +14255,7 @@ static enum large_resend_result large_resend(struct tt_Context* node, struct tt_
     uint32_t skip = 0;
     uint32_t framing_length =
         large_write_framing(node, framing, (const struct tt_DataHeader*)(record->buffer + tt_LARGE_HEADER_OFFSET),
-                            index, record->count, length, target->context_id, &skip);
+                            index, record->count, length, target->context_id, false, &skip);
     struct tx_datagram dgram = {framing + skip, framing_length - skip,
                                 record->buffer + tt_LARGE_CDR_OFFSET + large_offset(index), length};
     if (__builtin_expect(node->pacing, 0) && !pace_repair_allowed(node, target, framing_length - skip + length)) {
@@ -14247,8 +14297,8 @@ static void large_send_backlog_before(struct tt_Context* node, struct tt_Publish
             uint32_t length = large_length(index, record->cdr_len);
             uint8_t framing[LARGE_FRAMING_MAX];
             uint32_t skip = 0;
-            uint32_t framing_length =
-                large_write_framing(node, framing, data, index, record->count, length, tt_SUBMESSAGE_ID_ALL, &skip);
+            uint32_t framing_length = large_write_framing(node, framing, data, index, record->count, length,
+                                                          tt_SUBMESSAGE_ID_ALL, false, &skip);
             struct tx_datagram dgram = {framing + skip, framing_length - skip,
                                         record->buffer + tt_LARGE_CDR_OFFSET + large_offset(index), length};
             if (!send_datagram(node, &dgram, target, 1)) {
@@ -15199,6 +15249,24 @@ static void idle_heartbeat_note_sent(struct tt_Publisher* pub, uint32_t last_seq
     pub->last_heartbeat_ns = tt_get_ns();
 }
 
+// tt_HEARTBEAT_FLAG_MEASURE on a reliable writer's HEARTBEATs when a link of this context measures
+// (tt_RATE_CONTROL_ADAPTIVE_MEASURE); 0 otherwise, and on a liveliness assertion.
+static uint8_t heartbeat_measure_flag(const struct tt_Context* node, uint8_t flags) {
+#if tt_LARGE_SAMPLES
+    if (node->pacing && (flags & tt_HEARTBEAT_FLAG_LIVELINESS) == 0) {
+        for (uint32_t link = 0; link < tt_MAX_LINK_COUNT; link++) {
+            if (node->rate[link].measure) {
+                return (uint8_t)tt_HEARTBEAT_FLAG_MEASURE;
+            }
+        }
+    }
+#else
+    UNUSED(node);
+    UNUSED(flags);
+#endif
+    return 0;
+}
+
 static void encode_heartbeat_range(struct tt_Context* node, struct tt_Publisher* pub, uint32_t first_seq_no,
                                    uint32_t last_seq_no, bool is_flush, const struct tt_Peer* peers, uint8_t peer_count,
                                    uint8_t flags) {
@@ -15220,7 +15288,7 @@ static void encode_heartbeat_range(struct tt_Context* node, struct tt_Publisher*
     heartbeat_header->first_available_seq_no = first_seq_no;
     heartbeat_header->last_seq_no = last_seq_no;
     heartbeat_header->entity_id = endpoint->entity_id; // Milestone 47 - this Publisher's own identity
-    heartbeat_header->flags = flags;
+    heartbeat_header->flags = (uint8_t)(flags | heartbeat_measure_flag(node, flags));
     heartbeat_header->summary_interval[0] = 0; // a discovery summary's only (tickle.h)
     heartbeat_header->summary_interval[1] = 0;
     heartbeat_header->summary_miss_threshold = 0;
@@ -17454,6 +17522,110 @@ static void train_rx_close(struct tt_Context* node, uint8_t source, uint32_t ent
     slot->pending_ns = tt_get_ns();
 }
 
+// ---- The receiver-side measurement (tt_HEARTBEAT_FLAG_MEASURE; research, WIRE_EXT_DESIGN_2026-12-04.md Revision 1).
+// Per writer, in its train slot: every data datagram's arrival, and of a stamped one (FRAG_FIRST_LT / _CONT_LT) the
+// one-way delay against its least over 10 s - the queue. The next ACKNACK to the writer carries the interval's least
+// queue, its datagrams, bytes and span, and the newest stamp with how long it was held (send_acknack_skipping()).
+#define MEASURE_BUCKET_NS (1250ULL * tt_MILLISECOND)
+#define MEASURE_BUCKETS 8U
+#define MEASURE_UNIT_NS 8000U // struct tt_AckNackMeasure's 8 us units
+
+static void measure_rx_interval_reset(struct tt_TrainRx* slot) {
+    slot->m_q_ns = UINT32_MAX;
+    slot->m_bytes = 0;
+    slot->m_units = 0;
+    slot->m_first_ns = 0;
+    slot->m_last_ns = 0;
+}
+
+static void measure_rx_start(struct tt_TrainRx* slot) {
+    if (slot->measure) {
+        return;
+    }
+    slot->measure = true;
+    slot->m_raw = 0;
+    slot->m_owd = 0;
+    for (uint32_t i = 0; i < MEASURE_BUCKETS; i++) {
+        slot->m_min[i] = INT64_MAX;
+    }
+    slot->m_bucket_ns = 0;
+    slot->m_head = 0;
+    slot->m_echo_tx = 0;
+    slot->m_echo_ns = 0;
+    measure_rx_interval_reset(slot);
+}
+
+static void measure_rx_note(struct tt_Context* node, uint8_t source, uint32_t entity_id, bool stamped, uint32_t tx_us,
+                            uint32_t bytes) {
+    struct tt_TrainRx* slot = train_rx_find(node, source, entity_id, false);
+    if (slot == NULL || !slot->measure) {
+        return;
+    }
+    uint64_t now = tt_get_ns();
+    if (slot->m_units == 0) {
+        slot->m_first_ns = now;
+    }
+    slot->m_last_ns = now;
+    slot->m_units = slot->m_units < UINT16_MAX ? (uint16_t)(slot->m_units + 1U) : (uint16_t)UINT16_MAX;
+    slot->m_bytes = slot->m_bytes <= UINT32_MAX - bytes ? slot->m_bytes + bytes : UINT32_MAX;
+    if (!stamped) {
+        return;
+    }
+    uint32_t raw = (uint32_t)(now / tt_MICROSECOND) - tx_us; // the clocks' offset and the delay, modulo 2^32
+    bool first = slot->m_bucket_ns == 0;
+    slot->m_owd = first ? (int64_t)raw : slot->m_owd + (int32_t)(raw - slot->m_raw);
+    slot->m_raw = raw;
+    if (first) {
+        slot->m_bucket_ns = now;
+    } else if (now - slot->m_bucket_ns >= MEASURE_BUCKET_NS) {
+        uint64_t steps = (now - slot->m_bucket_ns) / MEASURE_BUCKET_NS;
+        for (uint64_t i = 0; i < steps && i < MEASURE_BUCKETS; i++) {
+            slot->m_head = (uint8_t)((slot->m_head + 1U) % MEASURE_BUCKETS);
+            slot->m_min[slot->m_head] = INT64_MAX;
+        }
+        slot->m_bucket_ns += steps * MEASURE_BUCKET_NS;
+    }
+    if (slot->m_owd < slot->m_min[slot->m_head]) {
+        slot->m_min[slot->m_head] = slot->m_owd;
+    }
+    int64_t least = INT64_MAX;
+    for (uint32_t i = 0; i < MEASURE_BUCKETS; i++) {
+        least = slot->m_min[i] < least ? slot->m_min[i] : least;
+    }
+    uint64_t q_us = (uint64_t)(slot->m_owd - least);
+    uint64_t q_ns = q_us * tt_MICROSECOND;
+    uint32_t q = q_ns < UINT32_MAX ? (uint32_t)q_ns : UINT32_MAX - 1U;
+    slot->m_q_ns = q < slot->m_q_ns ? q : slot->m_q_ns;
+    slot->m_echo_tx = tx_us;
+    slot->m_echo_ns = now;
+}
+
+// The writer's measurement slot, when this ACKNACK carries a block (the writer announced tt_HEARTBEAT_FLAG_MEASURE).
+static struct tt_TrainRx* measure_rx_slot(struct tt_Context* node, const struct tt_WriterProxy* proxy) {
+    struct tt_TrainRx* slot = train_rx_find(node, proxy->context_id, proxy->entity_id, false);
+    return slot != NULL && slot->measure ? slot : NULL;
+}
+
+// Fills the block from the slot's interval, and starts the next.
+static void measure_rx_fill(struct tt_TrainRx* slot, struct tt_AckNackMeasure* block) {
+    uint64_t now = tt_get_ns();
+    block->kind = (uint8_t)tt_ACKNACK_MEASURE_KIND;
+    block->length = (uint8_t)sizeof(struct tt_AckNackMeasure);
+    uint32_t q_8us = slot->m_q_ns == UINT32_MAX ? (uint32_t)tt_ACKNACK_MEASURE_NONE : slot->m_q_ns / MEASURE_UNIT_NS;
+    block->q_floor_8us = (uint16_t)(q_8us < tt_ACKNACK_MEASURE_NONE ? q_8us : tt_ACKNACK_MEASURE_NONE - 1U);
+    if (slot->m_q_ns == UINT32_MAX) {
+        block->q_floor_8us = (uint16_t)tt_ACKNACK_MEASURE_NONE;
+    }
+    block->echo_tx_us = slot->m_echo_tx;
+    uint64_t hold8 = slot->m_echo_ns != 0 && now > slot->m_echo_ns ? (now - slot->m_echo_ns) / MEASURE_UNIT_NS : 0U;
+    block->echo_hold_8us = (uint16_t)(hold8 < UINT16_MAX ? hold8 : UINT16_MAX);
+    block->rx_units = slot->m_units;
+    block->rx_bytes = slot->m_bytes;
+    uint64_t span_us = slot->m_units > 1U ? (slot->m_last_ns - slot->m_first_ns) / tt_MICROSECOND : 0U;
+    block->rx_span_us = (uint32_t)(span_us < UINT32_MAX ? span_us : UINT32_MAX);
+    measure_rx_interval_reset(slot);
+}
+
 // The span the ACKNACK about to go to this writer carries (once), 0 when none is waiting.
 static uint16_t train_rx_take(struct tt_Context* node, uint8_t source, uint32_t entity_id) {
     struct tt_TrainRx* slot = train_rx_find(node, source, entity_id, false);
@@ -17497,12 +17669,25 @@ static void send_acknack_skipping(struct tt_Context* node, struct tt_WriterProxy
     if (wire_words > words) {
         wire_words = words;
     }
+#if tt_LARGE_SAMPLES
+    struct tt_TrainRx* measure_slot = measure_rx_slot(node, proxy);
+    size_t measure_length = measure_slot != NULL ? sizeof(struct tt_AckNackMeasure) : 0U;
+#else
+    size_t measure_length = 0U;
+#endif
     struct tt_AckNackHeader* acknack_header =
-        encode(node, sizeof(struct tt_AckNackHeader) + ((size_t)wire_words * sizeof(uint64_t)));
+        encode(node, sizeof(struct tt_AckNackHeader) + ((size_t)wire_words * sizeof(uint64_t)) + measure_length);
     if (acknack_header == NULL) {
         rollback(node, old_tx_tail);
         return;
     }
+#if tt_LARGE_SAMPLES
+    if (measure_slot != NULL) {
+        uint8_t* block_at =
+            (uint8_t*)acknack_header + sizeof(struct tt_AckNackHeader) + ((size_t)wire_words * sizeof(uint64_t));
+        measure_rx_fill(measure_slot, (struct tt_AckNackMeasure*)block_at);
+    }
+#endif
 
     acknack_header->endpoint_id = endpoint->id;
     acknack_header->sender_entity_id = endpoint->entity_id; // Phase 2 - which Subscriber is acking
@@ -23854,6 +24039,55 @@ static void answer_discovery_request(struct tt_Context* node, uint8_t source, ui
     send_unicast_update_unless_full(node, &requester); // left unsent, it is asked for again (discovery_request_retry())
 }
 
+#if tt_LARGE_SAMPLES
+// What a reader's block tells the link's estimator (ap_note_measure()): its receiver queue, what it received in what
+// span (in the link's wire bits, as the estimator counts), and the round trip its echo gives - the time from the
+// stamped datagram's send to now, less the time the reader held it.
+static void rate_measure_apply(struct tt_Context* node, uint8_t link, struct tt_RateControl* rate,
+                               struct tt_Header* header, const struct tt_AckNackMeasure* block) {
+    uint64_t now = tt_get_ns();
+    rate->measure_blocks++;
+    uint16_t q_8us = rd16(header, block->q_floor_8us);
+    uint64_t q_ns = q_8us == tt_ACKNACK_MEASURE_NONE ? UINT64_MAX : (uint64_t)q_8us * MEASURE_UNIT_NS;
+    uint32_t units = rd16(header, block->rx_units);
+    uint64_t span_ns = (uint64_t)rd32(header, block->rx_span_us) * tt_MICROSECOND;
+    uint64_t bits = (uint64_t)units * rate->unit_wire * BITS_IN_1BYTE;
+    uint32_t echo = rd32(header, block->echo_tx_us);
+    uint64_t rtt_ns = 0;
+    if (echo != 0) {
+        uint32_t since_us = (uint32_t)(now / tt_MICROSECOND) - echo;
+        uint64_t hold_us = (uint64_t)rd16(header, block->echo_hold_8us) * (MEASURE_UNIT_NS / tt_MICROSECOND);
+        rtt_ns = since_us > hold_us ? (since_us - hold_us) * tt_MICROSECOND : 0U;
+    }
+    ap_note_measure(&rate->ap, now, q_ns, bits, units, span_ns, rtt_ns);
+    rate_sync(node, link);
+}
+
+// ACKNACKs in a row without a block after which a reader that sent one is taken not to any more (research).
+#define MEASURE_MISS_LIMIT 3U
+
+// One ACKNACK of a reader to a writer whose link measures (tt_RATE_CONTROL_ADAPTIVE_MEASURE): with a block, the reader
+// takes part - its originals may be stamped - and the block goes to the estimator; without, after MEASURE_MISS_LIMIT
+// in a row, it is dropped back to the unstamped types and the writer-side signals.
+static void rate_measure(struct tt_Context* node, uint32_t ip, struct tt_Header* header, struct tt_PeerAck* ack,
+                         const struct tt_AckNackMeasure* block) {
+    struct tt_RateControl* rate = &node->rate[pace_link(node, ip)];
+    if (!rate->measure) {
+        return;
+    }
+    if (block == NULL) {
+        if (ack->measure_capable && ++ack->measure_misses >= MEASURE_MISS_LIMIT) {
+            ack->measure_capable = false;
+            ack->measure_misses = 0;
+        }
+        return;
+    }
+    ack->measure_capable = true;
+    ack->measure_misses = 0;
+    rate_measure_apply(node, pace_link(node, ip), rate, header, block);
+}
+#endif
+
 static bool process_acknack(struct tt_Context* node, struct tt_Header* header, uint8_t* buffer, uint32_t head,
                             uint32_t tail, uint32_t sender_ip, uint16_t sender_port) {
     struct tt_AckNackHeader* acknack_header = decode(node, buffer, &head, tail, sizeof(struct tt_AckNackHeader));
@@ -23888,6 +24122,17 @@ static bool process_acknack(struct tt_Context* node, struct tt_Header* header, u
     for (uint16_t word = 0; word < bitmap_words; word++) {
         bitmap[word] = rd64(header, acknack_header->bitmap[word]);
     }
+#if tt_LARGE_SAMPLES
+    // The receiver-side measurement block, when the reader appended one (struct tt_AckNackMeasure).
+    const struct tt_AckNackMeasure* measure = NULL;
+    if (tail - head >= sizeof(struct tt_AckNackMeasure)) {
+        const struct tt_AckNackMeasure* block = decode(node, buffer, &head, tail, sizeof(struct tt_AckNackMeasure));
+        if (block != NULL && block->kind == tt_ACKNACK_MEASURE_KIND &&
+            block->length == sizeof(struct tt_AckNackMeasure)) {
+            measure = block;
+        }
+    }
+#endif
 
     TT_LOG_DEBUG("AckNack");
     TT_LOG_DEBUG("  endpoint_id: %08x", endpoint_id);
@@ -23943,6 +24188,7 @@ static bool process_acknack(struct tt_Context* node, struct tt_Header* header, u
         if (rate_ack != NULL) {
             rate_acknack(node, sender_ip, header->source, rate_ack, rate_units_held(seq_no, bitmap, bitmap_words),
                          seq_no, rd16(header, acknack_header->reserved));
+            rate_measure(node, sender_ip, header, rate_ack, measure);
         }
     }
 #endif
@@ -24281,6 +24527,9 @@ static bool process_heartbeat(struct tt_Context* node, struct tt_Header* header,
 #if tt_LARGE_SAMPLES
     if ((flags & tt_HEARTBEAT_FLAG_TRAIN) != 0) {
         train_rx_close(node, header->source, entity_id, last_seq_no); // before the ACKNACK this HEARTBEAT draws
+    }
+    if ((flags & tt_HEARTBEAT_FLAG_MEASURE) != 0) {
+        measure_rx_start(train_rx_find(node, header->source, entity_id, true));
     }
 #endif
     struct heartbeat_ctx ctx = {header, sender_ip, sender_port, entity_id, first_available_seq_no, last_seq_no, flags};
@@ -26247,11 +26496,19 @@ static bool process_frag_large(struct tt_Context* node, struct tt_Header* header
                                uint32_t tail, uint8_t type, uint32_t sender_ip, uint16_t sender_port) {
 #if tt_LARGE_SAMPLES
     struct large_fragment fragment = {header, NULL, NULL, 0, 0, 0, 0, 0, sender_ip, sender_port, false};
-    if (type == tt_SUBMESSAGE_TYPE_FRAG_FIRST_L) {
-        struct tt_FragFirstLHeader* first = decode(node, buffer, &head, tail, sizeof(struct tt_FragFirstLHeader));
+    const uint32_t start = head;
+    const bool stamped = type == tt_SUBMESSAGE_TYPE_FRAG_FIRST_LT || type == tt_SUBMESSAGE_TYPE_FRAG_CONT_LT;
+    uint32_t tx_us = 0;
+    if (type == tt_SUBMESSAGE_TYPE_FRAG_FIRST_L || type == tt_SUBMESSAGE_TYPE_FRAG_FIRST_LT) {
+        struct tt_FragFirstLHeader* first =
+            decode(node, buffer, &head, tail,
+                   stamped ? sizeof(struct tt_FragFirstLTHeader) : sizeof(struct tt_FragFirstLHeader));
         if (first == NULL) {
             TT_LOG_ERROR("Illegal FragFirstLHeader");
             return false;
+        }
+        if (stamped) {
+            tx_us = rd32(header, ((struct tt_FragFirstLTHeader*)first)->tx_us);
         }
         fragment.data_header = &first->data;
         fragment.entity_id = rd32(header, first->data.entity_id);
@@ -26259,10 +26516,15 @@ static bool process_frag_large(struct tt_Context* node, struct tt_Header* header
         fragment.index = 0;
         fragment.count = rd16(header, first->frag_count);
     } else {
-        struct tt_FragContLHeader* cont = decode(node, buffer, &head, tail, sizeof(struct tt_FragContLHeader));
+        struct tt_FragContLHeader* cont =
+            decode(node, buffer, &head, tail,
+                   stamped ? sizeof(struct tt_FragContLTHeader) : sizeof(struct tt_FragContLHeader));
         if (cont == NULL) {
             TT_LOG_ERROR("Illegal FragContLHeader");
             return false;
+        }
+        if (stamped) {
+            tx_us = rd32(header, ((struct tt_FragContLTHeader*)cont)->tx_us);
         }
         fragment.entity_id = rd32(header, cont->entity_id);
         fragment.seq_no = rd32(header, cont->seq_no);
@@ -26280,6 +26542,8 @@ static bool process_frag_large(struct tt_Context* node, struct tt_Header* header
     fragment.payload = buffer + head;
     fragment.length = tail - head;
     train_rx_note(node, header->source, fragment.entity_id, fragment.seq_no, fragment.index);
+    measure_rx_note(node, header->source, fragment.entity_id, stamped, tx_us,
+                    (tail - start) + (uint32_t)(sizeof(struct tt_Header) + sizeof(struct tt_SubmessageHeader)));
 #if tt_HYBRID_TRANSPORT
     if (hybrid_rx_capable(node) && fragment.index < fragment.count) {
         hybrid_rx_note(node, header->source, fragment.entity_id, fragment.seq_no - fragment.index, fragment.index,
@@ -26689,6 +26953,8 @@ static bool process_submessage(struct tt_Context* node, struct tt_Header* header
         return true;
     case tt_SUBMESSAGE_TYPE_FRAG_FIRST_L:
     case tt_SUBMESSAGE_TYPE_FRAG_CONT_L:
+    case tt_SUBMESSAGE_TYPE_FRAG_FIRST_LT:
+    case tt_SUBMESSAGE_TYPE_FRAG_CONT_LT:
         if (!self_sent) {
             process_frag_large(node, header, buffer, head, body_tail, submessage_header->type, sender_ip, sender_port);
         }

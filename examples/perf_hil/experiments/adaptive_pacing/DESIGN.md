@@ -1386,3 +1386,53 @@ counted). `test_adaptive_pacing` passes unchanged; against aa394c1e: S1-like 1 %
 7,408, the rise after the step 1,022 -> 2,398 ms (two readers) and 606 ms (three, unchanged). algosim (10 seeds, every
 cell at 128 KiB and 1 MiB): p50, p99 and max identical to aa394c1e in every cell, no undelivered sample - the model gives
 START no round trip, so neither part acts there.
+
+### 30. The receiver-side measurement, prototype (research; branch `ab/wire-ext`)
+
+This is a prototype of WIRE_EXT_DESIGN_2026-12-04.md Revision 1, after stage 0 (WIRE_STAGE0_2026-12-05.md). It is opt-in through `rate_control = tt_RATE_CONTROL_ADAPTIVE_MEASURE` (bench tools: `TT_RATE_CONTROL=adaptive-measure`). Every other setting, plain ADAPTIVE included, puts the same bytes on the wire as before. `tt_VERSION` stays 14.
+
+**Negotiation.**
+- A writer on such a link sets `tt_HEARTBEAT_FLAG_MEASURE` (bit 3) on its HEARTBEATs.
+- A reader that sees it appends `struct tt_AckNackMeasure` (20 bytes) after the bitmap of its ACKNACKs to that writer. The block carries:
+  - the least receiver queue of the interval;
+  - the newest send stamp, and how long the reader held it;
+  - the datagrams, bytes and arrival span received.
+- A writer stamps the originals to a destination only once every reliable reader there has sent a block:
+  - FRAG_FIRST_LT (16) and FRAG_CONT_LT (17): the large-fragment headers plus `tx_us`, the low 32 bits of its µs clock at hand-off to the socket;
+  - single form only, which leaves exactly those 4 bytes, so a stamped datagram is as long as an unstamped classic one and carries the same payload;
+  - repairs (classic form, already at 1,472 bytes) are not stamped. 18, a stamped run, is reserved.
+- After 3 ACKNACKs in a row without a block, the reader is dropped back to the unstamped types.
+
+**Compatibility.** `tests/compat_train.sh` passes against v2.1.0, a0dd559a, 519fd93f, 7fb539cc and this tree:
+- every older reader answers a MEASURE HEARTBEAT exactly as without the bit;
+- every writer that does not measure treats an ACKNACK with a block exactly as without it;
+- this tree's reader answers with exactly the block added.
+
+**Reader side.** Per writer, in its train slot:
+- the one-way delay of stamped datagrams, unwrapped, less its least over 10 s (8 buckets of 1.25 s), is the queue;
+- the interval's least queue goes in the block;
+- every data datagram counts toward units, bytes and span;
+- the block holds the newest stamp and its hold time.
+
+**Writer side** (`ap_note_measure()`; only while a block arrived in the last 1 s, else as before):
+- **Queue guard.** Trips on the receiver queue over max(5 ms, RTprop / 4), 2 blocks in a row. It drains and cuts BtlBw to the receiver-timed rate. The writer-side round trips no longer feed the guard.
+- **BtlBw.** The round's sample is the receiver-timed rate when the round's blocks hold at least 16 datagrams over at least 20 ms.
+- **Rule A.** The drop guard's loss cut goes no lower than the newest receiver-timed reading taken while the writer sent at least 95% of it. It applies only while the receiver shows no queue.
+- **Rule B.** 4 rounds in a row that delivered at least 90% of the rate, with no receiver queue, start a probe at once.
+- **RTprop.** The echo (now − stamp − hold) goes to its minimum filter.
+
+A receiver-timed reading accumulates blocks until it holds 16 datagrams over 20 ms: one ACKNACK interval of a 1–4 Mbit/s link holds fewer, and a per-block minimum switched the rules off exactly there.
+
+**Tests** (`test_train`):
+- negotiation, fallback, and plain ADAPTIVE untouched;
+- the reader's block, across the 32-bit wrap;
+- the writer reading a real ACKNACK with a block;
+- the guard on S2's collapse pattern (450 ms writer-side round trips, receiver queue 0: no trip; a real 60 ms queue: a trip, BtlBw to the receiver-timed 4 Mbit/s);
+- BtlBw against S1's over-read;
+- rule A, including a reading straddling a 30 → 10 step being replaced before the queue clears;
+- rule B on a held-low 1 Mbit/s;
+- the fallback after 1 s without blocks.
+
+With rule A, rule B or the guard hand-over switched off, the matching test fails.
+
+**Counters (RESULT):** `measure_blocks`, `measure_stamped`, `measure_trips`, `measure_floor_holds`, `measure_probes`.

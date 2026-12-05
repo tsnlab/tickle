@@ -43,7 +43,9 @@
 #define ENDPOINT_ID 0xaabbccdd
 #define SENDER_IP 0x0a000001
 #define SENDER_PORT 12345
-#define TRAIN_BIT (1U << 2) // the new HEARTBEAT flag
+#define TRAIN_BIT (1U << 2)     // the new HEARTBEAT flag
+#define MEASURE_BIT (1U << 3)   // the receiver-side measurement's (research): a reader that has it appends a block
+#define MEASURE_BLOCK_BYTES 20U // struct tt_AckNackMeasure, written byte by byte so every tree builds it
 
 static int32_t stub_encode_size(struct tt_Data* data) {
     (void)data;
@@ -245,8 +247,25 @@ static void scenario_train(const char* name, uint32_t stamped, uint8_t flags, ui
 }
 #endif
 
-// W: a reliable Publisher that has sent sequence numbers 1-3 to one matched peer is handed one ACKNACK.
+// A measurement block after the bitmap the last write_acknack() wrote (kind 1, length 20, a queue of 40 us, the rest
+// plausible values), as a reader of a measuring writer sends it; returns the new tail.
+static uint32_t append_measure_block(struct tt_Context* node, uint32_t tail) {
+    uint8_t block[MEASURE_BLOCK_BYTES] = {1, MEASURE_BLOCK_BYTES, 5, 0, 0x10, 0x20, 0x30, 0x40, 2, 0, 20, 0};
+    uint32_t rx_bytes = 20U * 1468U;
+    uint32_t rx_span_us = 30000U;
+    memcpy(block + 12, &rx_bytes, sizeof(rx_bytes));
+    memcpy(block + 16, &rx_span_us, sizeof(rx_span_us));
+    memcpy(node->rx_buffer + tail, block, sizeof(block));
+    return tail + (uint32_t)sizeof(block);
+}
+
+// W: a reliable Publisher that has sent sequence numbers 1-3 to one matched peer is handed one ACKNACK; with_block
+// appends a measurement block to it.
+static void scenario_w_block(const char* name, uint32_t seq_no, uint64_t bitmap, uint16_t reserved, bool with_block);
 static void scenario_w(const char* name, uint32_t seq_no, uint64_t bitmap, uint16_t reserved) {
+    scenario_w_block(name, seq_no, bitmap, reserved, false);
+}
+static void scenario_w_block(const char* name, uint32_t seq_no, uint64_t bitmap, uint16_t reserved, bool with_block) {
     test_mock_reset();
     struct tt_Context node;
     struct tt_TypeSupport topic;
@@ -277,6 +296,9 @@ static void scenario_w(const char* name, uint32_t seq_no, uint64_t bitmap, uint1
     test_mock_send_hook = capture;
     capture_reset();
     uint32_t tail = write_acknack(&node, seq_no, bitmap, reserved);
+    if (with_block) {
+        tail = append_measure_block(&node, tail);
+    }
     bool ok = process_acknack(&node, &header, node.rx_buffer, 0, tail, SENDER_IP, SENDER_PORT);
     test_mock_send_hook = NULL;
     const struct tt_PeerAck* ack = find_peer_ack(&pub, REMOTE_NODE_ID, REMOTE_SUB_ENTITY_ID);
@@ -290,7 +312,13 @@ int main(void) {
     // final = FINAL set (asks for none: proves the driver sees a reply); the gap variants repeat it with a gap open.
     scenario_r("R-ctl", false, 0);
     scenario_r("R-bit2", false, TRAIN_BIT);
-    scenario_r("R-bit2-hi", false, (uint8_t)0xFC); // every bit above LIVELINESS and FINAL set (bit 1 clear)
+    scenario_r("R-bit2-hi", false, (uint8_t)0xF4); // every bit unknown to every build set (2 and 4-7)
+    scenario_r("R-measure", false, MEASURE_BIT);   // bit 3: a build with the measurement answers with a block appended
+#ifdef tt_HEARTBEAT_FLAG_MEASURE
+    printf("%-14s yes\n", "R-measure-conv");
+#else
+    printf("%-14s no\n", "R-measure-conv");
+#endif
     scenario_r("R-final", false, tt_HEARTBEAT_FLAG_FINAL);
     scenario_r("R-gap-ctl", true, 0);
     scenario_r("R-gap-bit2", true, TRAIN_BIT);
@@ -302,6 +330,9 @@ int main(void) {
     scenario_w("W-other", 2, 0x3, 0);
     scenario_w("W-ack-ctl", 4, 0x0, 0);
     scenario_w("W-ack-reserved", 4, 0x0, 0x1234);
+    // A measurement block after the bitmap (research): every writer that does not measure treats it as absent.
+    scenario_w_block("W-measure", 2, 0x1, 0, true);
+    scenario_w_block("W-ack-measure", 4, 0x0, 0, true);
     // The reserved field of a reader's answers. A build without the packet train writes 0 in every ACKNACK; one with it
     // writes the train's span in the answer to a TRAIN HEARTBEAT and 0 in the answer to any other.
     scenario_r("R-plain", false, 0);
