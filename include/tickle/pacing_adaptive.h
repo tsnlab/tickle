@@ -275,6 +275,8 @@ struct ap_pacer {
     uint64_t m_trips;
     uint64_t m_floor_holds;
     uint64_t m_probes;
+    uint64_t m_hb_until_ns;   // a sample's unpaced head is still the receiver queue's until then (ap_note_head_burst())
+    uint64_t m_hb_skips;      // blocks over the target inside that window: no step toward a queue trip (counter)
     uint64_t drain_floor_bps; // a drain's lowest BtlBw: AP_DRAIN_FLOOR_DIV under where it began (2.3.0)
     uint64_t drop_trips;
     uint64_t stall_restarts;
@@ -1415,6 +1417,22 @@ static inline void ap_measure_trip(struct ap_pacer* ctl) {
     ctl->rounds_since_probe = 0;
 }
 
+// A sample's head went out unpaced at `now`, `bits` of it - the burst budget, the packet train first (research). The
+// queue it builds at the bottleneck is the head's own, gone once the link has carried it, as the writer-side guard
+// takes a train's units for (ap_note_held_units()): the receiver guard tripped on it in nearly every sample of the
+// rig's P6 1 MiB, its drains ~50 ms into the sample (wtc_ab_fp_20261206: 31 of 38 samples, 7fb539cc 1-3; link
+// utilisation 0.974 against 0.999, +8 ms a sample; WIRE_AB_2026-12-05.md section 6). So a block over the target is
+// no step toward a trip until the link has carried the head (bits / BtlBw, or / the rate before there is one) and a
+// round trip more has brought the blocks that saw it. A queue still there after that is a standing one and trips.
+static inline void ap_note_head_burst(struct ap_pacer* ctl, uint64_t now, uint64_t bits) {
+    uint64_t bandwidth = ap_btlbw_bps(ctl);
+    bandwidth = bandwidth != 0 ? bandwidth : ctl->rate_bps;
+    if (bandwidth == 0 || bits == 0) {
+        return;
+    }
+    ctl->m_hb_until_ns = now + ((bits * AP_NS_PER_SECOND) / bandwidth) + ap_rtprop_ns(ctl);
+}
+
 // One reader's block (struct tt_AckNackMeasure, research), at `now`: q_ns its least receiver queue over the interval
 // (UINT64_MAX: none stamped), `bits` the data it received in span_ns (units of them), rtt_ns the echoed round trip
 // (0: none). Drives the queue guard, the round's sample, rule A's floor and RTprop.
@@ -1454,6 +1472,10 @@ static inline void ap_note_measure(struct ap_pacer* ctl, uint64_t now, uint64_t 
         if (q_ns < target / 2U) {
             ctl->draining = false; // the queue is back under half its target
         }
+        return;
+    }
+    if (now < ctl->m_hb_until_ns) {
+        ctl->m_hb_skips++; // the sample's head is still draining (ap_note_head_burst())
         return;
     }
     if (++ctl->m_over >= AP_QUEUE_TRIPS) {

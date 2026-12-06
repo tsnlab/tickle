@@ -1436,3 +1436,12 @@ A receiver-timed reading accumulates blocks until it holds 16 datagrams over 20 
 With rule A, rule B or the guard hand-over switched off, the matching test fails.
 
 **Counters (RESULT):** `measure_blocks`, `measure_stamped`, `measure_trips`, `measure_floor_holds`, `measure_probes`.
+
+#### 30.1 Karn: tried and removed
+
+Karn's rule in this path (0a7003f8: RTprop and the repair timeout from echoes only, ff0e0c53's rule on the fallback guard) was A/B'd on and off (wtc_ab_fp_20261206): p50 alike, tails much worse with it - p99 N4 1 MiB AUTO 2,040 vs 999 ms, N4 128 KiB AUTO 1,223 vs 342, M2 1 MiB fmtu 1,712 vs 583. By the user's rule (removed if it costs performance) it is gone: ADAPTIVE_MEASURE runs without it, and the ADAPTIVE_MEASURE_NOKARN value went with the toggle.
+
+#### 30.2 The receiver-timed rate's fencepost, and the head burst
+
+- **Fencepost** (2eb4a73c): a block's span is first to last arrival, `rx_units - 1` intervals; the writer counts that many units over it, and a block of one unit gives no rate. Counted as `rx_units`, BtlBw read ~7 % high (1.055 x the link on P6).
+- **Head burst** (`ap_note_head_burst()`): a sample's head goes out unpaced (the burst budget, up to 64 datagrams: ~26 ms of queue at 30 Mbit/s). The receiver guard tripped on that queue in nearly every sample, ~50 ms in (P6 fp: 31 of 38 samples; 7fb539cc 1-3), and its drains left the link at 0.974 utilisation (+8 ms a sample). A block over the target is now no step toward a trip until the link has carried the head (its bits / BtlBw) and one RTprop more. A queue still there after that window trips as before (test_measure_head_burst_queue_does_not_trip). The writer-side guard has done the same for a train's units since 2.3.0. Counter: `measure_hb_skips`.

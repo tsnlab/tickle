@@ -1638,6 +1638,61 @@ static void test_the_least_arrived_round_trip_is_fed_by_arrivals_only(void) {
     destroy_adaptive();
 }
 
+// The head-burst exclusion (ap_note_head_burst()): S2's 4 Mbit/s, 41 ms path, a 64-datagram unpaced head at `t0`, then
+// blocks every 20 ms reading a receiver queue of q_ms (the target there is 41 / 4 ms) until `until_ms`. Returns the
+// queue trips; *first_trip_ms the time of the first after t0 (0: none).
+static uint64_t head_burst_replay(struct ap_pacer* ap, uint64_t t0, bool head, uint64_t q_ms, uint64_t until_ms,
+                                  uint64_t* first_trip_ms) {
+    measure_cruise(ap, t0, 4000000ULL, 4000000ULL);
+    measure_block(ap, t0, 0, 3990000ULL, 25); // blocks are coming: the receiver guard drives
+    if (head) {
+        ap_note_head_burst(ap, t0, 64ULL * 1538ULL * 8ULL);
+    }
+    *first_trip_ms = 0;
+    for (uint64_t ms = 20; ms <= until_ms; ms += 20) {
+        uint64_t trips = ap->queue_trips;
+        measure_block(ap, t0 + (ms * MS_NS), q_ms, 3990000ULL, 20);
+        if (ap->queue_trips != trips && *first_trip_ms == 0) {
+            *first_trip_ms = ms;
+        }
+    }
+    return ap->queue_trips;
+}
+
+static void test_measure_head_burst_queue_does_not_trip(void) {
+    // P6's pattern on S2's link: the head's own queue (26 ms, over the 10 ms target) for as long as the link takes to
+    // carry it (787 kbit / 4 Mbit/s = 197 ms) - no trip, no drain; without the head noted it trips at the second block.
+    struct ap_pacer ap;
+    uint64_t first = 0;
+    const uint64_t window_ms = (64ULL * 1538ULL * 8ULL * 1000ULL / 4000000ULL) + 41U; // 196 + RTprop
+    EXPECT_EQ_U64(0, head_burst_replay(&ap, 20U * tt_SECOND, true, 26U, window_ms - 20U, &first));
+    EXPECT_TRUE(!ap.draining);
+    EXPECT_TRUE(ap.m_hb_skips >= 5U);
+    EXPECT_TRUE(head_burst_replay(&ap, 20U * tt_SECOND, false, 26U, window_ms - 20U, &first) >= 1U);
+    EXPECT_EQ_U64(40, first);
+    // A real queue that outlasts the window still trips: AP_QUEUE_TRIPS blocks over the target after it ends.
+    EXPECT_TRUE(head_burst_replay(&ap, 20U * tt_SECOND, true, 26U, window_ms + 200U, &first) >= 1U);
+    EXPECT_TRUE(first > window_ms && first <= window_ms + (20ULL * (AP_QUEUE_TRIPS + 1U)));
+    EXPECT_TRUE(ap.draining);
+    // A queue under the target inside the window is no queue, as before: nothing counted
+    EXPECT_EQ_U64(0, head_burst_replay(&ap, 20U * tt_SECOND, true, 2U, window_ms + 200U, &first));
+    EXPECT_EQ_U64(0, ap.m_hb_skips);
+}
+
+static void test_measure_the_head_is_noted_when_it_goes(void) {
+    // The writer notes the unpaced head when a sample's train goes (train_head()): the window opens at the send.
+    create_adaptive(tt_RATE_CONTROL_ADAPTIVE_MEASURE);
+    uint64_t before = test_mock_now;
+    publish_and_send();
+    if (node.rate[0].trains_sent != 0) {
+        EXPECT_TRUE(node.rate[0].ap.m_hb_until_ns > before);
+    } else {
+        EXPECT_EQ_U64(0, node.rate[0].ap.m_hb_until_ns);
+    }
+    EXPECT_TRUE(node.rate[0].trains_sent != 0); // the link's first sample goes with a train
+    destroy_adaptive();
+}
+
 int main(void) {
     tt_current_log_level = TT_LOG_NONE;
     test_first_sample_sets_the_rate();
@@ -1699,6 +1754,8 @@ int main(void) {
     test_a_refused_repair_off_an_adaptive_link_is_left_to_the_reader();
     test_the_loss_timer_runs_on_the_least_repair_round_trip();
     test_the_least_arrived_round_trip_is_fed_by_arrivals_only();
+    test_measure_head_burst_queue_does_not_trip();
+    test_measure_the_head_is_noted_when_it_goes();
     if (test_failures != 0) {
         printf("test_train: %d check(s) failed\n", test_failures);
         return 1;
