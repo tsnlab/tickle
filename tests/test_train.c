@@ -1284,6 +1284,7 @@ static void measure_block(struct ap_pacer* ap, uint64_t now, uint64_t q_ms, uint
     ap_note_measure(ap, now, q_ms == UINT64_MAX ? UINT64_MAX : q_ms * MS_NS, bits, units, span_ms * MS_NS, 0);
 }
 
+#if AP_MEASURE_GUARD != 0
 static void test_measure_guard_reads_the_receiver_queue(void) {
     // S2 1 MiB AUTO collapse replay (WIRE_STAGE0_2026-12-05.md): the writer-side round trips were 450 ms waits behind
     // holes being repaired while the receiver's queue was 0; with the readers' blocks the guard does not trip on them.
@@ -1313,6 +1314,7 @@ static void test_measure_guard_reads_the_receiver_queue(void) {
     EXPECT_TRUE(ap_btlbw_bps(&ap) <= 4000000ULL);
     EXPECT_TRUE(ap.rate_bps <= 3000000ULL); // the drain, 75 % of it
 }
+#endif
 
 static void test_measure_btlbw_is_receiver_timed(void) {
     // S1 replay: the writer's count read 7.7 Mbit/s on the 4 Mbit/s link (units whose repairs were on their way); the
@@ -1638,6 +1640,7 @@ static void test_the_least_arrived_round_trip_is_fed_by_arrivals_only(void) {
     destroy_adaptive();
 }
 
+#if AP_MEASURE_GUARD == 1
 // The head-burst exclusion (ap_note_head_burst()): S2's 4 Mbit/s, 41 ms path, a 64-datagram unpaced head at `t0`, then
 // blocks every 20 ms reading a receiver queue of q_ms (the target there is 41 / 4 ms) until `until_ms`. Returns the
 // queue trips; *first_trip_ms the time of the first after t0 (0: none).
@@ -1646,7 +1649,7 @@ static uint64_t head_burst_replay(struct ap_pacer* ap, uint64_t t0, bool head, u
     measure_cruise(ap, t0, 4000000ULL, 4000000ULL);
     measure_block(ap, t0, 0, 3990000ULL, 25); // blocks are coming: the receiver guard drives
     if (head) {
-        ap_note_head_burst(ap, t0, 64ULL * 1538ULL * 8ULL);
+        ap_note_head_burst(ap, t0, 64ULL * 1538ULL * 8ULL, 64ULL * 1538ULL * 8ULL);
     }
     *first_trip_ms = 0;
     for (uint64_t ms = 20; ms <= until_ms; ms += 20) {
@@ -1678,6 +1681,7 @@ static void test_measure_head_burst_queue_does_not_trip(void) {
     EXPECT_EQ_U64(0, head_burst_replay(&ap, 20U * tt_SECOND, true, 2U, window_ms + 200U, &first));
     EXPECT_EQ_U64(0, ap.m_hb_skips);
 }
+#endif
 
 static void test_measure_the_head_is_noted_when_it_goes(void) {
     // The writer notes the unpaced head when a sample's train goes (train_head()): the window opens at the send.
@@ -1692,6 +1696,53 @@ static void test_measure_the_head_is_noted_when_it_goes(void) {
     EXPECT_TRUE(node.rate[0].trains_sent != 0); // the link's first sample goes with a train
     destroy_adaptive();
 }
+
+#if AP_MEASURE_GUARD == 2
+static void test_measure_guard_allows_the_head_queue_for_the_sample(void) {
+    // AP_MEASURE_GUARD 2 on P6's pattern scaled to S2: a 64-datagram head (197 ms of the 4 Mbit/s link) in a 1 MiB
+    // sample (2.2 s). The head's queue (26 ms, the target 10 ms) held for 600 ms trips nothing; a queue above head +
+    // target trips at the second block; after the sample's window the plain target applies again.
+    struct ap_pacer ap;
+    uint64_t t0 = 20U * tt_SECOND;
+    measure_cruise(&ap, t0, 4000000ULL, 4000000ULL);
+    measure_block(&ap, t0, 0, 3990000ULL, 25);
+    ap_note_head_burst(&ap, t0, 64ULL * 1538ULL * 8ULL, 682ULL * 1538ULL * 8ULL);
+    for (uint64_t ms = 20; ms <= 600; ms += 20) {
+        measure_block(&ap, t0 + (ms * MS_NS), 26U, 3990000ULL, 20);
+    }
+    EXPECT_EQ_U64(0, ap.queue_trips);
+    measure_block(&ap, t0 + (620U * MS_NS), 260U, 3990000ULL, 20);
+    measure_block(&ap, t0 + (640U * MS_NS), 260U, 3990000ULL, 20);
+    EXPECT_EQ_U64(1, ap.queue_trips);
+    measure_cruise(&ap, t0, 4000000ULL, 4000000ULL);
+    measure_block(&ap, t0, 0, 3990000ULL, 25);
+    ap_note_head_burst(&ap, t0, 64ULL * 1538ULL * 8ULL, 682ULL * 1538ULL * 8ULL);
+    uint64_t after = ap.m_hb_until_ns - t0 + MS_NS;
+    measure_block(&ap, t0 + after, 26U, 3990000ULL, 20);
+    measure_block(&ap, t0 + after + (20U * MS_NS), 26U, 3990000ULL, 20);
+    EXPECT_EQ_U64(1, ap.queue_trips);
+}
+#endif
+
+#if AP_MEASURE_GUARD == 0
+static void test_measure_guard_off(void) {
+    // AP_MEASURE_GUARD 0: blocks over the target trip nothing, and the writer-side guard takes its samples again.
+    struct ap_pacer ap;
+    uint64_t t0 = 20U * tt_SECOND;
+    measure_cruise(&ap, t0, 4000000ULL, 4000000ULL);
+    measure_block(&ap, t0, 0, 3990000ULL, 25);
+    for (uint64_t ms = 20; ms <= 200; ms += 20) {
+        measure_block(&ap, t0 + (ms * MS_NS), 60U, 3990000ULL, 20);
+    }
+    EXPECT_EQ_U64(0, ap.queue_trips);
+    uint32_t taken = ap.recent_n;
+    uint64_t now = t0 + (210U * MS_NS);
+    ap.stamp_ns[ap.units_sent % AP_STAMPS] = now - (60U * MS_NS);
+    ap.units_sent++;
+    ap_note_held_units(&ap, now, ap.units_sent, 1U);
+    EXPECT_EQ_U32(taken + 1U, ap.recent_n);
+}
+#endif
 
 int main(void) {
     tt_current_log_level = TT_LOG_NONE;
@@ -1743,7 +1794,9 @@ int main(void) {
     test_measure_off_on_plain_adaptive();
     test_measure_block_read_from_an_acknack();
     test_measure_reader_block();
+#if AP_MEASURE_GUARD != 0
     test_measure_guard_reads_the_receiver_queue();
+#endif
     test_measure_btlbw_is_receiver_timed();
     test_measure_rule_a_floor();
     test_measure_rule_b_probes_a_held_low_rate();
@@ -1754,7 +1807,13 @@ int main(void) {
     test_a_refused_repair_off_an_adaptive_link_is_left_to_the_reader();
     test_the_loss_timer_runs_on_the_least_repair_round_trip();
     test_the_least_arrived_round_trip_is_fed_by_arrivals_only();
+#if AP_MEASURE_GUARD == 1
     test_measure_head_burst_queue_does_not_trip();
+#elif AP_MEASURE_GUARD == 2
+    test_measure_guard_allows_the_head_queue_for_the_sample();
+#else
+    test_measure_guard_off();
+#endif
     test_measure_the_head_is_noted_when_it_goes();
     if (test_failures != 0) {
         printf("test_train: %d check(s) failed\n", test_failures);

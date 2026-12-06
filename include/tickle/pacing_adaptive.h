@@ -82,6 +82,16 @@
     95U // rule A: a reading taken while the writer sent at least this share of it sets the floor
 #define AP_MEASURE_KEEP_PCT 90U // rule B: a round that delivered at least this share of the rate kept up
 #define AP_MEASURE_B_ROUNDS 4U  // rule B: so many rounds kept up with no queue start a probe at once
+// Diagnostic (research, for the rig; compile-time, -DAP_MEASURE_GUARD=N): the receiver queue guard. 1 (the default): it
+// drives the queue guard, a sample's unpaced head excluded for the head's own drain time and a round trip. 0: off - no
+// block steps toward a trip and the writer-side guard takes its round trip samples as without the measurement. 2: the
+// head's queue allowed over the target for the whole sample (ap_note_head_burst()).
+#ifndef AP_MEASURE_GUARD
+#define AP_MEASURE_GUARD 1
+#endif
+#if AP_MEASURE_GUARD < 0 || AP_MEASURE_GUARD > 2
+#error "AP_MEASURE_GUARD is 0, 1 or 2"
+#endif
 #define AP_START_HOLD_PCT \
     125U // when START finds the link's rate it holds this share of the best round, not another doubling
 #define AP_DRAIN_MAX_ROUNDS \
@@ -275,6 +285,7 @@ struct ap_pacer {
     uint64_t m_trips;
     uint64_t m_floor_holds;
     uint64_t m_probes;
+    uint64_t m_hb_q_ns;       // AP_MEASURE_GUARD 2: the head's own queue, allowed over the target until m_hb_until_ns
     uint64_t m_hb_until_ns;   // a sample's unpaced head is still the receiver queue's until then (ap_note_head_burst())
     uint64_t m_hb_skips;      // blocks over the target inside that window: no step toward a queue trip (counter)
     uint64_t drain_floor_bps; // a drain's lowest BtlBw: AP_DRAIN_FLOOR_DIV under where it began (2.3.0)
@@ -1367,7 +1378,7 @@ static inline void ap_note_held_units(struct ap_pacer* ctl, uint64_t now, uint64
     if (idx >= ctl->train_unit_lo && idx < ctl->train_unit_hi) {
         return; // a unit of a packet train: it waited behind the train's own burst, which is no standing queue
     }
-    if (ap_measure_active(ctl, now)) {
+    if (AP_MEASURE_GUARD != 0 && ap_measure_active(ctl, now)) {
         return; // the readers' blocks drive the queue guard (ap_note_measure()): a writer-side round trip carries the
                 // waits behind holes still being repaired as if they were queue (S2's false drains)
     }
@@ -1424,13 +1435,25 @@ static inline void ap_measure_trip(struct ap_pacer* ctl) {
 // utilisation 0.974 against 0.999, +8 ms a sample; WIRE_AB_2026-12-05.md section 6). So a block over the target is
 // no step toward a trip until the link has carried the head (bits / BtlBw, or / the rate before there is one) and a
 // round trip more has brought the blocks that saw it. A queue still there after that is a standing one and trips.
-static inline void ap_note_head_burst(struct ap_pacer* ctl, uint64_t now, uint64_t bits) {
+// sample_bits: the whole sample's, for AP_MEASURE_GUARD 2.
+static inline void ap_note_head_burst(struct ap_pacer* ctl, uint64_t now, uint64_t bits, uint64_t sample_bits) {
     uint64_t bandwidth = ap_btlbw_bps(ctl);
     bandwidth = bandwidth != 0 ? bandwidth : ctl->rate_bps;
     if (bandwidth == 0 || bits == 0) {
         return;
     }
-    ctl->m_hb_until_ns = now + ((bits * AP_NS_PER_SECOND) / bandwidth) + ap_rtprop_ns(ctl);
+    uint64_t head_ns = (bits * AP_NS_PER_SECOND) / bandwidth;
+#if AP_MEASURE_GUARD == 2
+    // The head's queue does not drain while the rest of the sample is paced at the link's rate (the rig's P6 30 Mbit/s:
+    // ~17 ms at the reader's NIC from 10 to 50 ms into every sample, the 37 ms window of AP_MEASURE_GUARD 1 ending
+    // inside it and the guard tripping at 47-83 ms; WIRE_AB_2026-12-05.md section 8): allowed over the target for as
+    // long as the sample takes to go and a round trip more. A queue above it is the link's and trips as before.
+    ctl->m_hb_q_ns = head_ns;
+    ctl->m_hb_until_ns = now + ((ap_max_u64(sample_bits, bits) * AP_NS_PER_SECOND) / bandwidth) + ap_rtprop_ns(ctl);
+#else
+    (void)sample_bits;
+    ctl->m_hb_until_ns = now + head_ns + ap_rtprop_ns(ctl);
+#endif
 }
 
 // One reader's block (struct tt_AckNackMeasure, research), at `now`: q_ns its least receiver queue over the interval
@@ -1466,6 +1489,11 @@ static inline void ap_note_measure(struct ap_pacer* ctl, uint64_t now, uint64_t 
     }
     ctl->m_q_ns = q_ns;
     uint64_t target = ap_measure_target_ns(ctl);
+#if AP_MEASURE_GUARD == 2
+    if (now < ctl->m_hb_until_ns) {
+        target += ctl->m_hb_q_ns; // the sample's own head queue (ap_note_head_burst())
+    }
+#endif
     ctl->m_queue = q_ns > target;
     if (!ctl->m_queue) {
         ctl->m_over = 0;
@@ -1474,10 +1502,15 @@ static inline void ap_note_measure(struct ap_pacer* ctl, uint64_t now, uint64_t 
         }
         return;
     }
+#if AP_MEASURE_GUARD == 0
+    ctl->m_hb_skips++; // the receiver guard off (diagnostic): no block steps toward a trip
+    return;
+#elif AP_MEASURE_GUARD == 1
     if (now < ctl->m_hb_until_ns) {
         ctl->m_hb_skips++; // the sample's head is still draining (ap_note_head_burst())
         return;
     }
+#endif
     if (++ctl->m_over >= AP_QUEUE_TRIPS) {
         ap_measure_trip(ctl);
     }

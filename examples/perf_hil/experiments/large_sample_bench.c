@@ -324,7 +324,7 @@ static void print_discovery(const struct tt_Context* node) {
         "rate_drop_trips=%llu rate_stall_restarts=%llu rate_rtt_samples=%llu rate_units_sent=%llu rate_held_units=%llu "
         "rate_mark_units=%llu rate_jump_units=%llu rate_jump_events=%llu rate_delivered_bytes=%llu "
         "measure_blocks=%llu measure_stamped=%llu measure_trips=%llu measure_floor_holds=%llu measure_probes=%llu "
-        "measure_hb_skips=%llu",
+        "measure_hb_skips=%llu measure_guard=%u",
         (unsigned)node->opts.net.links[0].rate_control, (unsigned long long)rate->ap.rate_bps,
         (unsigned long long)ap_btlbw_bps(&rate->ap), (unsigned long long)ap_rtprop_ns(&rate->ap),
         (unsigned long long)rate->ap.samples, (unsigned long long)rate->ap.queue_trips,
@@ -335,7 +335,7 @@ static void print_discovery(const struct tt_Context* node) {
         (unsigned long long)rate->ap.delivered, (unsigned long long)rate->measure_blocks,
         (unsigned long long)rate->measure_stamped, (unsigned long long)rate->ap.m_trips,
         (unsigned long long)rate->ap.m_floor_holds, (unsigned long long)rate->ap.m_probes,
-        (unsigned long long)rate->ap.m_hb_skips);
+        (unsigned long long)rate->ap.m_hb_skips, (unsigned)AP_MEASURE_GUARD);
 }
 
 static void print_large(const struct tt_Context* node) {
