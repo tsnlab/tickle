@@ -82,11 +82,6 @@
     95U // rule A: a reading taken while the writer sent at least this share of it sets the floor
 #define AP_MEASURE_KEEP_PCT 90U // rule B: a round that delivered at least this share of the rate kept up
 #define AP_MEASURE_B_ROUNDS 4U  // rule B: so many rounds kept up with no queue start a probe at once
-// Karn's rule for the writer-side queue guard (ab/algo-2.3-karn2 ff0e0c53, DESIGN.md 29.18-19), in the measurement's
-// fallback (no blocks): a unit sent before the last repair gives the guard no sample once it has AP_KARN_AFTER_SAMPLES,
-// unless it has had none for AP_KARN_STARVE_RTTS round trips.
-#define AP_KARN_STARVE_RTTS 32U
-#define AP_KARN_AFTER_SAMPLES (AP_RECENT_RTTS + AP_QUEUE_TRIPS - 1U)
 #define AP_START_HOLD_PCT \
     125U // when START finds the link's rate it holds this share of the best round, not another doubling
 #define AP_DRAIN_MAX_ROUNDS \
@@ -280,15 +275,7 @@ struct ap_pacer {
     uint64_t m_trips;
     uint64_t m_floor_holds;
     uint64_t m_probes;
-    // Karn (research, tt_RateControl.karn): while blocks come RTprop takes the readers' echoes only; without them the
-    // writer-side guard applies Karn once it has the samples it needs to trip.
-    bool m_karn;
-    uint64_t guard_sample_ns;   // when the queue guard last took a round trip sample
-    uint64_t last_round_bps;    // the last full round's delivery rate (not app-limited, not idle)
-    uint64_t karn_skips;        // writer-side samples kept from the guard: their unit went before a repair
-    uint64_t karn_fallbacks;    // ... taken all the same: none for AP_KARN_STARVE_RTTS round trips
-    uint64_t karn_rtprop_skips; // writer-side samples kept from RTprop while the readers' echoes time it
-    uint64_t drain_floor_bps;   // a drain's lowest BtlBw: AP_DRAIN_FLOOR_DIV under where it began (2.3.0)
+    uint64_t drain_floor_bps; // a drain's lowest BtlBw: AP_DRAIN_FLOOR_DIV under where it began (2.3.0)
     uint64_t drop_trips;
     uint64_t stall_restarts;
     uint64_t jump_events; // reports that moved the watermark past what was sent
@@ -1287,9 +1274,6 @@ static inline void ap_end_round(struct ap_pacer* ctl, uint64_t now) {
     // publish, and BtlBw, at 0, took it.
     bool from_nothing = bandwidth == 0 && round.app_limited;
     bool distrusted = ap_start_distrusts(ctl, &round, now);
-    if (!round.idle && !round.app_limited) {
-        ctl->last_round_bps = round.sample_bps; // Karn's rule for the fallback guard reads it (ap_note_held_units())
-    }
     if (distrusted && !round.idle && !round.app_limited && bandwidth == 0 && ap_reads_own_queue(ctl)) {
         // A distrusted reading still gives START an estimate when it has none, at most half its rate (DESIGN.md 29.15):
         // without one START held 8 Mbit/s for 1.7 s on S2's 4 Mbit/s link while every round was distrusted - a stale
@@ -1370,10 +1354,6 @@ static inline void ap_note_held_units(struct ap_pacer* ctl, uint64_t now, uint64
         return; // a unit repaired or held in a queue: Pi quick test 4 took a 2.1 s sample and moved rtprop from 42 to
                 // 209 ms
     }
-    if (ctl->m_karn && ap_measure_active(ctl, now)) {
-        ctl->karn_rtprop_skips++; // Karn: the readers' echoes time RTprop, each naming its transmission; a watermark
-        return;                   // sample may be a unit that waited behind a hole or went twice
-    }
     ap_filter_put(&ctl->rtt, rtt_ns, now);
     ctl->rtt_samples++;
     if (advance > ap_max_u64(AP_RTT_MIN_ADVANCE_UNITS, 2U * dgram_units) && ctl->last_repair_ns != 0 &&
@@ -1388,22 +1368,6 @@ static inline void ap_note_held_units(struct ap_pacer* ctl, uint64_t now, uint64
     if (ap_measure_active(ctl, now)) {
         return; // the readers' blocks drive the queue guard (ap_note_measure()): a writer-side round trip carries the
                 // waits behind holes still being repaired as if they were queue (S2's false drains)
-    }
-    // Karn in the fallback (ff0e0c53's rule): a unit sent before the last repair may have waited behind the hole it
-    // filled. Only while the link delivers what is sent, and only once the guard has the samples it needs to trip.
-    bool keeping_up =
-        ctl->last_round_bps != 0 && ctl->last_round_bps * AP_PERCENT >= ctl->rate_bps * AP_APP_LIMITED_PCT;
-    if (ctl->m_karn && sent_ns < ctl->last_repair_ns && keeping_up && ctl->recent_n >= AP_KARN_AFTER_SAMPLES) {
-        if (ctl->guard_sample_ns == 0) {
-            ctl->guard_sample_ns = now;
-        }
-        if (now - ctl->guard_sample_ns < AP_KARN_STARVE_RTTS * ap_max_u64(ap_rtprop_ns(ctl), AP_MIN_ROUND_NS)) {
-            ctl->karn_skips++;
-            return;
-        }
-        ctl->karn_fallbacks++; // starved: every sample goes to the guard until one Karn allows comes again
-    } else {
-        ctl->guard_sample_ns = now;
     }
     ctl->recent_rtt[ctl->recent_n % AP_RECENT_RTTS] = rtt_ns;
     ctl->recent_n++;
