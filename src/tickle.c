@@ -1060,8 +1060,7 @@ static void resolve_link_miss_threshold(struct tt_InitOptions* opts, bool any_wi
 // concrete mode, as pacing_rate is the concrete rate. A FIXED asked for and left without a rate stays FIXED, for
 // validate_link_pacing() to refuse.
 static void resolve_link_rate_control(struct tt_LinkOptions* link, bool t1s) {
-    if (link->rate_control == tt_RATE_CONTROL_ADAPTIVE || link->rate_control == tt_RATE_CONTROL_ADAPTIVE_MEASURE ||
-        link->rate_control == tt_RATE_CONTROL_ADAPTIVE_MEASURE_NOKARN) {
+    if (link->rate_control == tt_RATE_CONTROL_ADAPTIVE || link->rate_control == tt_RATE_CONTROL_ADAPTIVE_MEASURE) {
         if (link->pacing_rate == 0) {
             link->pacing_rate = link->link_rate; // the cap
         }
@@ -1253,12 +1252,11 @@ static bool valid_slot_bytes(uint32_t slot_bytes);
 // A link's pacing (validate_link_profile()): a rate the link can carry and a burst that holds a full frame, on a paced
 // link only. Checked on the resolved options: a pacing_rate of 0 is the profile's by now.
 static tt_ret_t validate_link_pacing(const struct tt_LinkOptions* link) {
-    if (link->rate_control > tt_RATE_CONTROL_ADAPTIVE_MEASURE_NOKARN) {
+    if (link->rate_control > tt_RATE_CONTROL_ADAPTIVE_MEASURE) {
         return reject_option("net.links[].rate_control", "is not a tt_RATE_CONTROL_* value");
     }
-    bool adaptive = link->rate_control == tt_RATE_CONTROL_ADAPTIVE ||
-                    link->rate_control == tt_RATE_CONTROL_ADAPTIVE_MEASURE ||
-                    link->rate_control == tt_RATE_CONTROL_ADAPTIVE_MEASURE_NOKARN;
+    bool adaptive =
+        link->rate_control == tt_RATE_CONTROL_ADAPTIVE || link->rate_control == tt_RATE_CONTROL_ADAPTIVE_MEASURE;
     if (!adaptive && link->rate_min_rate != 0) {
         return reject_option("net.links[].rate_min_rate", "is set on a link whose rate_control is not ADAPTIVE");
     }
@@ -2023,16 +2021,13 @@ static void link_pacer_configure(struct tt_Pacer* pacer, const struct tt_LinkOpt
 static void link_rate_configure(struct tt_RateControl* rate, struct tt_Pacer* pacer,
                                 const struct tt_LinkOptions* link) {
     memset(rate, 0, sizeof(*rate));
-    if (link->rate_control != tt_RATE_CONTROL_ADAPTIVE && link->rate_control != tt_RATE_CONTROL_ADAPTIVE_MEASURE &&
-        link->rate_control != tt_RATE_CONTROL_ADAPTIVE_MEASURE_NOKARN) {
+    if (link->rate_control != tt_RATE_CONTROL_ADAPTIVE && link->rate_control != tt_RATE_CONTROL_ADAPTIVE_MEASURE) {
         return;
     }
     rate->adaptive = true;
-    rate->measure = link->rate_control != tt_RATE_CONTROL_ADAPTIVE;
-    rate->karn = link->rate_control == tt_RATE_CONTROL_ADAPTIVE_MEASURE && tt_MEASURE_KARN != 0;
+    rate->measure = link->rate_control == tt_RATE_CONTROL_ADAPTIVE_MEASURE;
     rate->unit_wire = (uint32_t)link->mtu + LINK_FRAME_OVERHEAD;
     ap_init(&rate->ap, link->rate_min_rate, link->pacing_rate, link->rate_queue_ns, 0, rate->unit_wire);
-    rate->ap.m_karn = rate->karn;
     rate->applied_bps = rate->ap.rate_bps;
     pace_apply_rate(pacer, rate->applied_bps);
 }
@@ -6674,7 +6669,6 @@ static struct tt_PeerAck* claim_peer_ack(struct tt_Publisher* pub, uint8_t node_
             pub->peer_acks[i].train_capable = false;
             pub->peer_acks[i].measure_capable = false;
             pub->peer_acks[i].measure_misses = 0;
-            pub->peer_acks[i].repair_echo = false;
             pub->peer_acks[i].retrain_capable = false;
             pub->peer_acks[i].train_k = 0;              // nor its first ACKNACK a train's answer
             pub->peer_acks[i].rate_units_valid = false; // its first ACKNACK is the rate estimate's baseline
@@ -12421,19 +12415,13 @@ static void large_order_rack_sample(struct tt_PeerAck* ack, const struct tt_Larg
     }
 }
 
-// Whether this reader's repair timeout is timed from its echoes (Karn, tt_RateControl.karn; research): a resend and
-// the original it repairs are two transmissions of one unit, and the ACKNACK that shows it arrived does not say which.
-static bool large_repair_timed_by_echo(const struct tt_PeerAck* ack) {
-    return ack->repair_echo;
-}
-
 // A unit whose resend is pending arrived - the watermark passed it: its resend is a send the reader has shown
 // received, and its slot is done with. If it went once (Karn) and no ACKNACK left it out before (untimed), the time
 // from its resend to here is a sample of the repair timeout's srtt, and of RACK's round trip.
 static void large_order_arrived(struct tt_Context* node, struct tt_PeerAck* ack, struct tt_LargeRepair* slot,
                                 uint32_t now, struct large_order* order) {
     large_order_show(order, slot->serial);
-    if (slot->resends == 1 && slot->untimed == 0 && ack != NULL && !large_repair_timed_by_echo(ack)) {
+    if (slot->resends == 1 && slot->untimed == 0 && ack != NULL) {
         uint64_t sample = (uint64_t)(now - slot->resent_at) << LARGE_REPAIR_SHIFT;
         rtt_estimate_fold(&ack->repair_srtt_ns, &ack->repair_rttvar_ns, sample);
         large_order_rack_sample(ack, slot, sample);
@@ -12459,7 +12447,7 @@ static void large_order_arrived(struct tt_Context* node, struct tt_PeerAck* ack,
 static void large_order_left_out(struct tt_PeerAck* ack, struct tt_LargeRepair* slot, uint32_t now,
                                  struct large_order* order) {
     large_order_show(order, slot->serial);
-    if (slot->resends == 1 && slot->untimed == 0 && ack != NULL && !large_repair_timed_by_echo(ack)) {
+    if (slot->resends == 1 && slot->untimed == 0 && ack != NULL) {
         large_order_rack_sample(ack, slot, (uint64_t)(now - slot->resent_at) << LARGE_REPAIR_SHIFT);
     }
     slot->left_out = 1;
@@ -24176,41 +24164,6 @@ static void answer_discovery_request(struct tt_Context* node, uint8_t source, ui
 }
 
 #if tt_LARGE_SAMPLES
-// A block's echo at `now` (research): the path's round trip - from the stamped original's send to now, less the time
-// the reader held it - and in *since_ns the whole time from that send to this ACKNACK. 0 (both): no echo.
-static uint64_t measure_echo_rtt(struct tt_Header* header, const struct tt_AckNackMeasure* block, uint64_t now,
-                                 uint64_t* since_ns) {
-    *since_ns = 0;
-    uint32_t echo = rd32(header, block->echo_tx_us);
-    if (echo == 0) {
-        return 0;
-    }
-    uint32_t since_us = (uint32_t)(now / tt_MICROSECOND) - echo;
-    uint64_t hold_us = (uint64_t)rd16(header, block->echo_hold_8us) * (MEASURE_UNIT_NS / tt_MICROSECOND);
-    *since_ns = (uint64_t)since_us * tt_MICROSECOND;
-    return since_us > hold_us ? (since_us - hold_us) * tt_MICROSECOND : 0U;
-}
-
-// Karn (tt_RateControl.karn, research): a block's echo times this reader's repair timeout - srtt, RACK's round trip
-// and its least - as a resend's arrival did: from the send to the ACKNACK that showed it, the reader's ACKNACK delay
-// included. The echo names one transmission of an original, so the sample is never a repaired unit's.
-static void measure_repair_sample(struct tt_RateControl* rate, struct tt_PeerAck* ack, struct tt_Header* header,
-                                  const struct tt_AckNackMeasure* block) {
-    uint64_t since_ns = 0;
-    measure_echo_rtt(header, block, tt_get_ns(), &since_ns);
-    if (since_ns == 0 || since_ns > AP_RTT_MAX_NS) {
-        return;
-    }
-    ack->repair_echo = true;
-    rtt_estimate_fold(&ack->repair_srtt_ns, &ack->repair_rttvar_ns, since_ns);
-    uint32_t rtt = since_ns < UINT32_MAX ? (uint32_t)since_ns : UINT32_MAX;
-    ack->repair_rack_rtt_ns = rtt; // the newest echo is the most recently sent transmission shown arrived
-    if (ack->repair_min_rtt_ns == 0 || rtt < ack->repair_min_rtt_ns) {
-        ack->repair_min_rtt_ns = rtt;
-    }
-    rate->karn_echo_samples++;
-}
-
 // What a reader's block tells the link's estimator (ap_note_measure()): its receiver queue, what it received in what
 // span (in the link's wire bits, as the estimator counts), and the round trip its echo gives - the time from the
 // stamped datagram's send to now, less the time the reader held it.
@@ -24229,9 +24182,13 @@ static void rate_measure_apply(struct tt_Context* node, uint8_t link, struct tt_
     uint32_t units = rx_units >= 2U ? rx_units - 1U : 0U;
     uint64_t span_ns = units != 0 ? (uint64_t)rd32(header, block->rx_span_us) * tt_MICROSECOND : 0U;
     uint64_t bits = (uint64_t)units * rate->unit_wire * BITS_IN_1BYTE;
-    uint64_t since_ns = 0;
-    uint64_t rtt_ns = measure_echo_rtt(header, block, now, &since_ns);
-    UNUSED(since_ns);
+    uint32_t echo = rd32(header, block->echo_tx_us);
+    uint64_t rtt_ns = 0;
+    if (echo != 0) {
+        uint32_t since_us = (uint32_t)(now / tt_MICROSECOND) - echo;
+        uint64_t hold_us = (uint64_t)rd16(header, block->echo_hold_8us) * (MEASURE_UNIT_NS / tt_MICROSECOND);
+        rtt_ns = since_us > hold_us ? (since_us - hold_us) * tt_MICROSECOND : 0U;
+    }
     ap_note_measure(&rate->ap, now, q_ns, bits, units, span_ns, rtt_ns);
     rate_sync(node, link);
 }
@@ -24252,15 +24209,11 @@ static void rate_measure(struct tt_Context* node, uint32_t ip, struct tt_Header*
         if (ack->measure_capable && ++ack->measure_misses >= MEASURE_MISS_LIMIT) {
             ack->measure_capable = false;
             ack->measure_misses = 0;
-            ack->repair_echo = false; // its resends time the repair timeout again
         }
         return;
     }
     ack->measure_capable = true;
     ack->measure_misses = 0;
-    if (rate->karn) {
-        measure_repair_sample(rate, ack, header, block);
-    }
     rate_measure_apply(node, pace_link(node, ip), rate, header, block);
 }
 #endif
