@@ -275,8 +275,13 @@ struct ap_pacer {
     uint64_t m_trips;
     uint64_t m_floor_holds;
     uint64_t m_probes;
-    uint64_t m_hb_until_ns;   // a sample's unpaced head is still the receiver queue's until then (ap_note_head_burst())
-    uint64_t m_hb_skips;      // blocks over the target inside that window: no step toward a queue trip (counter)
+#if defined(tt_LARGE_SAMPLES) && tt_LARGE_SAMPLES
+    // Only a large-sample build measures; the field is kept out of the others so their objects stay as they were.
+    uint64_t m_hb_q_ns; // the queue a sample's unpaced head builds (ap_note_head_burst()) ...
+#endif
+    uint64_t m_hb_until_ns;   // ... allowed over the receiver queue target until then: the sample has gone and a round
+                              // trip more
+    uint64_t m_hb_skips;      // blocks over the target that the head's allowance kept under it (counter)
     uint64_t drain_floor_bps; // a drain's lowest BtlBw: AP_DRAIN_FLOOR_DIV under where it began (2.3.0)
     uint64_t drop_trips;
     uint64_t stall_restarts;
@@ -1417,20 +1422,44 @@ static inline void ap_measure_trip(struct ap_pacer* ctl) {
     ctl->rounds_since_probe = 0;
 }
 
-// A sample's head went out unpaced at `now`, `bits` of it - the burst budget, the packet train first (research). The
-// queue it builds at the bottleneck is the head's own, gone once the link has carried it, as the writer-side guard
-// takes a train's units for (ap_note_held_units()): the receiver guard tripped on it in nearly every sample of the
-// rig's P6 1 MiB, its drains ~50 ms into the sample (wtc_ab_fp_20261206: 31 of 38 samples, 7fb539cc 1-3; link
-// utilisation 0.974 against 0.999, +8 ms a sample; WIRE_AB_2026-12-05.md section 6). So a block over the target is
-// no step toward a trip until the link has carried the head (bits / BtlBw, or / the rate before there is one) and a
-// round trip more has brought the blocks that saw it. A queue still there after that is a standing one and trips.
-static inline void ap_note_head_burst(struct ap_pacer* ctl, uint64_t now, uint64_t bits) {
+// The head queue allowed over the receiver queue target (ap_note_head_burst()); 0 in a build without large samples,
+// which never measures.
+static inline uint64_t ap_hb_q_ns(const struct ap_pacer* ctl) {
+#if defined(tt_LARGE_SAMPLES) && tt_LARGE_SAMPLES
+    return ctl->m_hb_q_ns;
+#else
+    (void)ctl;
+    return 0U;
+#endif
+}
+
+static inline void ap_set_hb_q_ns(struct ap_pacer* ctl, uint64_t q_ns) {
+#if defined(tt_LARGE_SAMPLES) && tt_LARGE_SAMPLES
+    ctl->m_hb_q_ns = q_ns;
+#else
+    (void)ctl;
+    (void)q_ns;
+#endif
+}
+
+// A sample's head went out unpaced at `now`, `bits` of it - the burst budget, the packet train first - in a sample of
+// `sample_bits` (research). The head builds a queue at the bottleneck of its own drain time (bits / BtlBw, or / the
+// rate before there is one), and that queue does not drain while the rest of the sample goes at the link's rate: on the
+// rig's P6 1 MiB at 30 Mbit/s the reader's NIC saw ~17 ms of it from 10 to 50 ms into every sample, gone only by
+// ~100 ms (WIRE_AB_2026-12-05.md section 8). It is the sample's own and costs nothing - the link stays busy - so it is
+// allowed over the receiver queue target until the sample has gone (sample_bits / BtlBw) and a round trip more. A queue
+// above head + target is the link's and trips as before. Excluding the head for its drain time alone (25a46752) ended
+// the window inside that queue: the guard drained at 47-83 ms into the sample, link utilisation 0.978 against 0.999,
+// +6-20 ms a sample; with the allowance, utilisation 1.000 and the phase p50s of 7fb539cc (wtc_ab_diag_20261207,
+// section 9). The writer-side guard has left a train's units out since 2.3.0.
+static inline void ap_note_head_burst(struct ap_pacer* ctl, uint64_t now, uint64_t bits, uint64_t sample_bits) {
     uint64_t bandwidth = ap_btlbw_bps(ctl);
     bandwidth = bandwidth != 0 ? bandwidth : ctl->rate_bps;
     if (bandwidth == 0 || bits == 0) {
         return;
     }
-    ctl->m_hb_until_ns = now + ((bits * AP_NS_PER_SECOND) / bandwidth) + ap_rtprop_ns(ctl);
+    ap_set_hb_q_ns(ctl, (bits * AP_NS_PER_SECOND) / bandwidth);
+    ctl->m_hb_until_ns = now + ((ap_max_u64(sample_bits, bits) * AP_NS_PER_SECOND) / bandwidth) + ap_rtprop_ns(ctl);
 }
 
 // One reader's block (struct tt_AckNackMeasure, research), at `now`: q_ns its least receiver queue over the interval
@@ -1466,16 +1495,17 @@ static inline void ap_note_measure(struct ap_pacer* ctl, uint64_t now, uint64_t 
     }
     ctl->m_q_ns = q_ns;
     uint64_t target = ap_measure_target_ns(ctl);
+    bool head = now < ctl->m_hb_until_ns;
+    if (head && q_ns > target && q_ns <= target + ap_hb_q_ns(ctl)) {
+        ctl->m_hb_skips++; // over the target by no more than the sample's own head queue (ap_note_head_burst())
+    }
+    target += head ? ap_hb_q_ns(ctl) : 0U;
     ctl->m_queue = q_ns > target;
     if (!ctl->m_queue) {
         ctl->m_over = 0;
         if (q_ns < target / 2U) {
             ctl->draining = false; // the queue is back under half its target
         }
-        return;
-    }
-    if (now < ctl->m_hb_until_ns) {
-        ctl->m_hb_skips++; // the sample's head is still draining (ap_note_head_burst())
         return;
     }
     if (++ctl->m_over >= AP_QUEUE_TRIPS) {

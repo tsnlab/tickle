@@ -1638,44 +1638,51 @@ static void test_the_least_arrived_round_trip_is_fed_by_arrivals_only(void) {
     destroy_adaptive();
 }
 
-// The head-burst exclusion (ap_note_head_burst()): S2's 4 Mbit/s, 41 ms path, a 64-datagram unpaced head at `t0`, then
-// blocks every 20 ms reading a receiver queue of q_ms (the target there is 41 / 4 ms) until `until_ms`. Returns the
-// queue trips; *first_trip_ms the time of the first after t0 (0: none).
-static uint64_t head_burst_replay(struct ap_pacer* ap, uint64_t t0, bool head, uint64_t q_ms, uint64_t until_ms,
-                                  uint64_t* first_trip_ms) {
+// The head's queue allowed for the sample (ap_note_head_burst()): S2's 4 Mbit/s, 41 ms path (target 41 / 4 ms), a
+// 64-datagram unpaced head (787 kbit: 197 ms of the link) in a 1 MiB sample (682 units: 2.1 s) at `t0` when `head`,
+// then blocks every 20 ms reading q_ms from `from_ms` to `until_ms`. Returns the queue trips; *first_ms the first one's
+// time.
+static uint64_t head_queue_replay(struct ap_pacer* ap, uint64_t t0, bool head, uint64_t q_ms, uint64_t from_ms,
+                                  uint64_t until_ms, uint64_t* first_ms) {
     measure_cruise(ap, t0, 4000000ULL, 4000000ULL);
     measure_block(ap, t0, 0, 3990000ULL, 25); // blocks are coming: the receiver guard drives
     if (head) {
-        ap_note_head_burst(ap, t0, 64ULL * 1538ULL * 8ULL);
+        ap_note_head_burst(ap, t0, 64ULL * 1538ULL * 8ULL, 682ULL * 1538ULL * 8ULL);
     }
-    *first_trip_ms = 0;
-    for (uint64_t ms = 20; ms <= until_ms; ms += 20) {
+    *first_ms = 0;
+    for (uint64_t ms = from_ms; ms <= until_ms; ms += 20) {
         uint64_t trips = ap->queue_trips;
         measure_block(ap, t0 + (ms * MS_NS), q_ms, 3990000ULL, 20);
-        if (ap->queue_trips != trips && *first_trip_ms == 0) {
-            *first_trip_ms = ms;
+        if (ap->queue_trips != trips && *first_ms == 0) {
+            *first_ms = ms;
         }
     }
     return ap->queue_trips;
 }
 
-static void test_measure_head_burst_queue_does_not_trip(void) {
-    // P6's pattern on S2's link: the head's own queue (26 ms, over the 10 ms target) for as long as the link takes to
-    // carry it (787 kbit / 4 Mbit/s = 197 ms) - no trip, no drain; without the head noted it trips at the second block.
+static void test_measure_head_queue_raises_the_target_for_the_sample(void) {
+    // P6's pattern on S2's link: the head's own queue (26 ms against the 10 ms target) held while the rest of the
+    // sample is paced at the link's rate - 600 ms here - trips nothing, and the blocks it kept under are counted;
+    // without the head noted it trips at the second block.
     struct ap_pacer ap;
     uint64_t first = 0;
-    const uint64_t window_ms = (64ULL * 1538ULL * 8ULL * 1000ULL / 4000000ULL) + 41U; // 196 + RTprop
-    EXPECT_EQ_U64(0, head_burst_replay(&ap, 20U * tt_SECOND, true, 26U, window_ms - 20U, &first));
+    const uint64_t t0 = 20U * tt_SECOND;
+    EXPECT_EQ_U64(0, head_queue_replay(&ap, t0, true, 26U, 20U, 600U, &first));
     EXPECT_TRUE(!ap.draining);
-    EXPECT_TRUE(ap.m_hb_skips >= 5U);
-    EXPECT_TRUE(head_burst_replay(&ap, 20U * tt_SECOND, false, 26U, window_ms - 20U, &first) >= 1U);
+    EXPECT_TRUE(ap.m_hb_skips >= 25U);
+    EXPECT_EQ_U64(196U * MS_NS, ap_hb_q_ns(&ap) / MS_NS * MS_NS); // 787 kbit / 4 Mbit/s: 196.9 ms
+    EXPECT_TRUE(head_queue_replay(&ap, t0, false, 26U, 20U, 600U, &first) >= 1U);
     EXPECT_EQ_U64(40, first);
-    // A real queue that outlasts the window still trips: AP_QUEUE_TRIPS blocks over the target after it ends.
-    EXPECT_TRUE(head_burst_replay(&ap, 20U * tt_SECOND, true, 26U, window_ms + 200U, &first) >= 1U);
-    EXPECT_TRUE(first > window_ms && first <= window_ms + (20ULL * (AP_QUEUE_TRIPS + 1U)));
+    // A queue above head + target is the link's: it trips at the second block, inside the sample.
+    EXPECT_TRUE(head_queue_replay(&ap, t0, true, 260U, 100U, 140U, &first) >= 1U);
+    EXPECT_EQ_U64(120, first);
     EXPECT_TRUE(ap.draining);
-    // A queue under the target inside the window is no queue, as before: nothing counted
-    EXPECT_EQ_U64(0, head_burst_replay(&ap, 20U * tt_SECOND, true, 2U, window_ms + 200U, &first));
+    // After the sample's window (2.1 s + RTprop) the plain target applies again.
+    uint64_t after_ms = (682ULL * 1538ULL * 8ULL * 1000ULL / 4000000ULL) + 41U + 1U;
+    EXPECT_TRUE(head_queue_replay(&ap, t0, true, 26U, after_ms, after_ms + 20U, &first) >= 1U);
+    EXPECT_EQ_U64(after_ms + 20U, first);
+    // A queue under the target is no queue, as before: nothing counted.
+    EXPECT_EQ_U64(0, head_queue_replay(&ap, t0, true, 2U, 20U, 600U, &first));
     EXPECT_EQ_U64(0, ap.m_hb_skips);
 }
 
@@ -1754,7 +1761,7 @@ int main(void) {
     test_a_refused_repair_off_an_adaptive_link_is_left_to_the_reader();
     test_the_loss_timer_runs_on_the_least_repair_round_trip();
     test_the_least_arrived_round_trip_is_fed_by_arrivals_only();
-    test_measure_head_burst_queue_does_not_trip();
+    test_measure_head_queue_raises_the_target_for_the_sample();
     test_measure_the_head_is_noted_when_it_goes();
     if (test_failures != 0) {
         printf("test_train: %d check(s) failed\n", test_failures);

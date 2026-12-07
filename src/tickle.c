@@ -13581,7 +13581,8 @@ static uint32_t train_head(struct tt_RateControl* rate, const struct tt_LargeRec
     rate->cur_seq = record->seq_no;
     rate->cur_count = record->count;
     rate->cur_burst = (uint16_t)burst;
-    ap_note_head_burst(&rate->ap, tt_get_ns(), (uint64_t)burst * rate->unit_wire * BITS_IN_1BYTE); // sent unpaced
+    ap_note_head_burst(&rate->ap, tt_get_ns(), (uint64_t)burst * rate->unit_wire * BITS_IN_1BYTE,
+                       (uint64_t)record->count * rate->unit_wire * BITS_IN_1BYTE); // sent unpaced
     rate->cur_k = (uint16_t)k;
     rate->head_lost = 0;
     rate->paced_lost = 0;
