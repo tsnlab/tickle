@@ -1396,6 +1396,198 @@ static void test_measure_rule_b_probes_a_held_low_rate(void) {
     EXPECT_TRUE(ap.phase != AP_PH_PROBE);
 }
 
+// The climb after a cut (ap_measure_up()) on the 41 ms path: every 50 ms the writer sends `send_pct` of what its rate
+// allows, and the reader times what a link of `link_bps` carried of what went a block before - unstamped (repairs), so
+// no queue reading, unless `queue` (the newest stamped block showed one). `send_pct` over 100 is that share sent in
+// bursts that the reader times at the full rate (an application-limited writer). Returns the climb's steps.
+static uint64_t climb_blocks(struct ap_pacer* ap, uint64_t* now, uint64_t link_bps, uint32_t send_pct, bool queue,
+                             uint32_t blocks) {
+    uint64_t prev = ap->rate_bps;
+    for (uint32_t i = 0; i < blocks; i++) {
+        uint64_t rate = ap->rate_bps;
+        uint32_t share = send_pct > 100U ? send_pct - 100U : send_pct;
+        ap_note_send(ap, *now, (rate * share / 100U) / 8U / 20U, true); // 50 ms of the rate, repairs
+        *now += 50U * MS_NS;
+        if (queue) {
+            ap->m_queue = true;
+            ap->m_q_at_ns = *now;
+        }
+        measure_block(ap, *now, UINT64_MAX, ap_min_u64(send_pct > 100U ? prev : prev * send_pct / 100U, link_bps), 50);
+        EXPECT_TRUE(ap->rate_bps <= 200U * MBIT); // never past where the cut began
+        prev = rate;
+    }
+    return ap->m_up_steps;
+}
+
+// After a cut from 200 Mbit/s to 4 a link back at 200 is climbed to in a few readings: 1.25 x after two that kept up,
+// then 2 x on each that timed the last step; never past the BtlBw the cut began at, and the cut is then forgotten.
+// Mutant: no climb (the rate stays at 4 Mbit/s); no cap (past 200).
+static void test_measure_climbs_back_after_a_cut(void) {
+    struct ap_pacer ap;
+    uint64_t now = 20U * tt_SECOND;
+    measure_cruise(&ap, now, 4U * MBIT, 4U * MBIT);
+    ap_note_cut(&ap, 200U * MBIT, true);
+    uint32_t blocks = 0;
+    while (blocks < 20U && ap.rate_bps < 200U * MBIT) {
+        climb_blocks(&ap, &now, 200U * MBIT, 100U, false, 1);
+        blocks++;
+    }
+    EXPECT_EQ_U64(200U * MBIT, ap.rate_bps);
+    EXPECT_TRUE(blocks <= 16U); // 0.8 s, 20 round trips of the path
+    EXPECT_TRUE(ap.m_up_steps >= 6U);
+    climb_blocks(&ap, &now, 400U * MBIT, 100U, false, 4);
+    EXPECT_EQ_U64(0, ap.m_cut_from_bps);
+    EXPECT_EQ_U64(200U * MBIT, ap.rate_bps);
+}
+
+// A real drop: the link carries 4 Mbit/s, the rate is 4 after the cut. The climb takes one step (1.25 x) and stops at
+// the first reading under it - one step's queue, no more. Mutant: the step not judged by the reading (it climbs on).
+static void test_measure_climb_stops_on_a_real_drop(void) {
+    struct ap_pacer ap;
+    uint64_t now = 20U * tt_SECOND;
+    measure_cruise(&ap, now, 4U * MBIT, 4U * MBIT);
+    ap_note_cut(&ap, 200U * MBIT, true);
+    EXPECT_TRUE(climb_blocks(&ap, &now, 4U * MBIT, 100U, false, 20) <= 1U);
+    EXPECT_TRUE(ap.rate_bps <= 5U * MBIT);
+}
+
+// No climb: while the writer is application-limited (half its allowance), while the newest stamped block shows a
+// receiver queue, without a cut, or when a receiver queue trips the guard. Mutants: the pacing-limited test gone; the
+// queue test gone; the climb without a cut; ap_measure_trip() not ending it.
+static void test_measure_climb_needs_room_and_a_cut(void) {
+    struct ap_pacer ap;
+    uint64_t now = 20U * tt_SECOND;
+    measure_cruise(&ap, now, 4U * MBIT, 4U * MBIT);
+    ap_note_cut(&ap, 200U * MBIT, true);
+    EXPECT_EQ_U64(0, climb_blocks(&ap, &now, 200U * MBIT, 150U, false, 20)); // half, in bursts timed at the rate
+    EXPECT_EQ_U64(0, climb_blocks(&ap, &now, 200U * MBIT, 100U, true, 20));
+    EXPECT_EQ_U64(4U * MBIT, ap.rate_bps);
+    measure_cruise(&ap, now, 4U * MBIT, 4U * MBIT); // no cut
+    EXPECT_EQ_U64(0, climb_blocks(&ap, &now, 200U * MBIT, 100U, false, 20));
+    EXPECT_EQ_U64(4U * MBIT, ap.rate_bps);
+    // A receiver queue's trip records the cut and ends a climb under way.
+    measure_cruise(&ap, now, 200U * MBIT, 200U * MBIT);
+    measure_block(&ap, now + (10U * MS_NS), 60, 5U * MBIT, 50);
+    measure_block(&ap, now + (20U * MS_NS), 60, 5U * MBIT, 50);
+    EXPECT_EQ_U64(200U * MBIT, ap.m_cut_from_bps);
+    EXPECT_TRUE(ap.rate_bps < 200U * MBIT);
+    // and a trip that cuts nothing (the receiver timed more than BtlBw) still ends a climb
+    measure_cruise(&ap, now, 50U * MBIT, 50U * MBIT);
+    ap.m_up_bps = 50U * MBIT;
+    measure_block(&ap, now + (30U * MS_NS), 60, 80U * MBIT, 50);
+    measure_block(&ap, now + (40U * MS_NS), 60, 80U * MBIT, 50);
+    EXPECT_EQ_U64(0, ap.m_up_bps);
+}
+
+// N2 1 MiB sample 33 (fix ba1c9f97 r2; WIRE_AB_2026-12-05.md section 11) as a model: a 17 ms path whose link
+// carries 5.2 Mbit/s and 200 from `recover_ms` on (netem: queue 500 datagrams, one way 8 ms); the writer has `backlog`
+// repairs to send (what the blockage's queue dropped), after a receiver-queue cut from 204 Mbit/s that left BtlBw 5.2
+// and the rate at 3.9 (draining); the reader answers every 10 ms with what arrived (repairs are unstamped: no queue
+// reading); the writer's rounds end every 100 ms. Gives the ms from the start the last repair arrived at, the ms after
+// `recover_ms` the rate first reached 100 Mbit/s (UINT64_MAX: never), and the most the link queued.
+struct n2_model {
+    uint64_t done_ms;
+    uint64_t up_ms;
+    uint32_t max_queue;
+};
+static struct n2_model n2_blockage_model(uint32_t recover_ms, uint32_t backlog) {
+    enum { WIRE = 1538, ONE_WAY_MS = 8, QUEUE = 500, FLIGHT = 4096 };
+    struct ap_pacer ap;
+    uint64_t t0 = 20U * tt_SECOND;
+    measure_cruise(&ap, t0, 5200ULL * 1000U, 3900ULL * 1000U);
+    ap_filter_reset(&ap.rtt, 17U * MS_NS, t0);
+    ap.draining = true;
+    ap_note_cut(&ap, 204U * MBIT, true);
+    uint64_t arrive[FLIGHT]; // reader arrival time of each repair, by send order
+    uint32_t sent = 0;
+    uint32_t served = 0; // datagrams the link has carried
+    uint32_t arrived = 0;
+    uint64_t next_send = t0;
+    uint64_t link_free = t0; // when the link finishes what it holds
+    uint64_t depart[FLIGHT]; // when each left the link
+    uint64_t blk_bits = 0;
+    uint32_t blk_units = 0;
+    uint64_t blk_first = 0;
+    uint64_t blk_last = 0;
+    uint64_t pending_at[64];
+    uint64_t pending_bits[64];
+    uint32_t pending_units[64];
+    uint64_t pending_span[64];
+    uint32_t pending_n = 0;
+    struct n2_model out = {0, UINT64_MAX, 0};
+    for (uint64_t now = t0; now < t0 + (5U * tt_SECOND) && arrived < backlog; now += 100ULL * 1000U) { // 0.1 ms steps
+        uint64_t link_bps = now - t0 < (uint64_t)recover_ms * MS_NS ? 5200ULL * 1000U : 200U * MBIT;
+        while (sent < backlog && sent < FLIGHT && now >= next_send) {
+            uint32_t queued = sent - served;
+            ap_note_send(&ap, now, WIRE, true);
+            if (queued < QUEUE) {
+                uint64_t start = link_free > now ? link_free : now;
+                link_free = start + ((uint64_t)WIRE * 8U * tt_SECOND / link_bps);
+                depart[sent] = link_free;
+                arrive[sent] = link_free + (ONE_WAY_MS * MS_NS);
+                sent++;
+            } // a full queue drops it: sent again at once (not reached at these rates)
+            out.max_queue = queued + 1U > out.max_queue ? queued + 1U : out.max_queue;
+            next_send += (uint64_t)WIRE * 8U * tt_SECOND / ap.rate_bps;
+            if (next_send < now) {
+                next_send = now;
+            }
+        }
+        while (served < sent && depart[served] <= now) {
+            served++;
+        }
+        while (arrived < served && arrive[arrived] <= now) {
+            blk_first = blk_units == 0 ? arrive[arrived] : blk_first;
+            blk_last = arrive[arrived];
+            blk_bits += (uint64_t)WIRE * 8U;
+            blk_units++;
+            arrived++;
+            out.done_ms = (now - t0) / MS_NS;
+        }
+        if ((now - t0) % (10U * MS_NS) == 0 && blk_units != 0 && pending_n < 64U) {
+            pending_at[pending_n] = now + (ONE_WAY_MS * MS_NS);
+            pending_bits[pending_n] = blk_bits;
+            pending_units[pending_n] = blk_units;
+            pending_span[pending_n] = blk_last > blk_first ? blk_last - blk_first : 0;
+            pending_n++;
+            blk_bits = 0;
+            blk_units = 0;
+        }
+        while (pending_n != 0 && pending_at[0] <= now) {
+            ap_note_measure(&ap, now, UINT64_MAX, pending_bits[0], pending_units[0], pending_span[0], 0);
+            memmove(&pending_at[0], &pending_at[1], (pending_n - 1U) * sizeof(pending_at[0]));
+            memmove(&pending_bits[0], &pending_bits[1], (pending_n - 1U) * sizeof(pending_bits[0]));
+            memmove(&pending_units[0], &pending_units[1], (pending_n - 1U) * sizeof(pending_units[0]));
+            memmove(&pending_span[0], &pending_span[1], (pending_n - 1U) * sizeof(pending_span[0]));
+            pending_n--;
+        }
+        if ((now - t0) % (100U * MS_NS) == 0 && now != t0) {
+            ap_end_round(&ap, now);
+        }
+        if (out.up_ms == UINT64_MAX && now - t0 >= (uint64_t)recover_ms * MS_NS && ap.rate_bps >= 100U * MBIT) {
+            out.up_ms = (now - t0) / MS_NS - recover_ms;
+        }
+    }
+    return out;
+}
+
+// The model of N2 sample 33: the rate is back over 100 Mbit/s within 20 round trips (340 ms) of the link's return and
+// the repairs are through 300 ms after it, where at the cut rate they took 600 ms more (the trace: 3.9 Mbit/s for 598
+// ms); during the blockage the climb queues at most one step's worth. Mutant: no climb (the rate never comes back).
+static void test_measure_climb_n2_blockage_model(void) {
+    struct n2_model m = n2_blockage_model(200U, 260U);
+    printf("n2 model: 260 repairs through at %llu ms (link back at 200), queue max %u\n", (unsigned long long)m.done_ms,
+           m.max_queue);
+    EXPECT_TRUE(m.done_ms <= 500U);
+    EXPECT_TRUE(m.max_queue <= 60U);
+    m = n2_blockage_model(200U, 3000U); // a backlog that outlasts the climb
+    printf("n2 model: 3000 repairs, rate >= 100 Mbit/s %llu ms after the link came back, through at %llu ms, queue max "
+           "%u\n",
+           (unsigned long long)m.up_ms, (unsigned long long)m.done_ms, m.max_queue);
+    EXPECT_TRUE(m.up_ms <= 340U);
+    EXPECT_TRUE(m.max_queue <= 60U);
+}
+
 static void test_measure_falls_back_without_blocks(void) {
     // No block for AP_MEASURE_STALE_NS: the writer-side round trips drive the guard again.
     struct ap_pacer ap;
@@ -1966,6 +2158,10 @@ int main(void) {
     test_measure_btlbw_is_receiver_timed();
     test_measure_rule_a_floor();
     test_measure_rule_b_probes_a_held_low_rate();
+    test_measure_climbs_back_after_a_cut();
+    test_measure_climb_stops_on_a_real_drop();
+    test_measure_climb_needs_room_and_a_cut();
+    test_measure_climb_n2_blockage_model();
     test_measure_falls_back_without_blocks();
     test_measure_rate_counts_the_intervals_of_a_block();
     test_measure_heartbeats_carry_their_send_time();

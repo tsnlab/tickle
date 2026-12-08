@@ -157,6 +157,8 @@
 #define AP_BURST_MAX 64U      // nor more than this: past it the burst overflows a 100-packet queue (DESIGN.md 29.7)
 #define AP_LOSS_MIN_UNITS 20U // a sample's paced part shorter than this says nothing of the loss
 #define AP_SHARE_LOSS_MAX_PPM 50000U // the loss-aware share reads at most this much loss (100 / 0.95 = 105 %)
+#define AP_UP_KEEP_READINGS 2U       // the climb (ap_measure_up()): readings that kept up before its first step
+#define AP_UP_HOLD_RTPROPS 2U        // a step holds against the round's rate this many RTprop and two readings' spans
 #define AP_RTT_OUTLIER_X \
     16U // and so is one above this many times the estimate, once there are three (a queue of a few times the path
         // is the signal the queue guard reads and stays)
@@ -278,6 +280,20 @@ struct ap_pacer {
 #if defined(tt_LARGE_SAMPLES) && tt_LARGE_SAMPLES
     // Only a large-sample build measures; the field is kept out of the others so their objects stay as they were.
     uint64_t m_hb_q_ns; // the queue a sample's unpaced head builds (ap_note_head_burst()) ...
+    // The climb after a cut (ap_measure_up(), research): the BtlBw the latest cut started from (0: none, or regained),
+    // the rate the climb has stepped to and until when it holds, readings in a row that kept
+    // up, the bytes sent and the rate and time at the latest reading, when the newest stamped block came, and steps.
+    uint64_t m_cut_from_bps;
+    uint64_t m_up_bps;
+    uint64_t m_up_until_ns;
+    uint32_t m_up_kept;
+    uint64_t m_sent_bytes;
+    uint64_t m_up_sent0;
+    uint64_t m_up_rate0;
+    uint64_t m_up_step_ns;
+    uint64_t m_up_at_ns;
+    uint64_t m_q_at_ns;
+    uint64_t m_up_steps;
 #endif
     uint64_t m_hb_until_ns;   // ... allowed over the receiver queue target until then: the sample has gone and a round
                               // trip more
@@ -555,6 +571,18 @@ static inline void ap_check_stall(struct ap_pacer* ctl, uint64_t now) {
     ap_restart_search(ctl, now);
 }
 
+#if defined(tt_LARGE_SAMPLES) && tt_LARGE_SAMPLES
+// A guard is about to cut BtlBw from `from_bps`: the climb (ap_measure_up()) may take the rate back up to it. A queue
+// guard's cut also ends a climb under way - the queue is the link's answer to it.
+static inline void ap_note_cut(struct ap_pacer* ctl, uint64_t from_bps, bool queue) {
+    ctl->m_cut_from_bps = ap_max_u64(ctl->m_cut_from_bps, from_bps);
+    if (queue) {
+        ctl->m_up_bps = 0;
+        ctl->m_up_kept = 0;
+    }
+}
+#endif
+
 static inline void ap_note_send(struct ap_pacer* ctl, uint64_t now, uint64_t bytes, bool repair) {
     if (ctl->last_active_ns != 0 && now - ctl->last_active_ns > AP_IDLE_RESTART_NS) {
         ap_restart_after_idle(ctl, now);
@@ -568,6 +596,9 @@ static inline void ap_note_send(struct ap_pacer* ctl, uint64_t now, uint64_t byt
     }
     ctl->last_active_ns = now;
     ctl->round_sent += bytes;
+#if defined(tt_LARGE_SAMPLES) && tt_LARGE_SAMPLES
+    ctl->m_sent_bytes += bytes;
+#endif
     if (repair) {
         ctl->round_repair += bytes;
         ctl->last_repair_ns = now;
@@ -683,6 +714,11 @@ static inline uint64_t ap_drop_guard(struct ap_pacer* ctl, const struct ap_round
             ctl->m_floor_holds++;
         }
     }
+#if defined(tt_LARGE_SAMPLES) && tt_LARGE_SAMPLES
+    if (lowered < bandwidth) {
+        ap_note_cut(ctl, bandwidth, false);
+    }
+#endif
     if (start_cut) {
         // START's overshoot cut ends the search; it does not take the rate under a quarter of the start rate (DESIGN.md
         // 29.11): a round read in a loss storm with repairs on their way (150 kbit/s on S2's 4 Mbit/s link) is no
@@ -701,6 +737,10 @@ static inline uint64_t ap_drop_guard(struct ap_pacer* ctl, const struct ap_round
 static inline void ap_restart_search(struct ap_pacer* ctl, uint64_t now) {
     ctl->stall_restarts++;
     ctl->stall_start_ns = 0;
+#if defined(tt_LARGE_SAMPLES) && tt_LARGE_SAMPLES
+    ctl->m_cut_from_bps = 0; // nothing is known of the link: no climb back to what it was
+    ctl->m_up_bps = 0;
+#endif
     if (ctl->state == AP_ANCHOR) {
         // Silence on a believed prior: the path was down. Back to the floor of the prior and up again as the queue
         // allows.
@@ -835,6 +875,18 @@ static inline bool ap_measured_room(struct ap_pacer* ctl, bool due) {
     return room;
 }
 
+// The rate a round sets, or the climb's step while it holds - until its readings have come (ap_measure_up()).
+static inline uint64_t ap_up_hold(const struct ap_pacer* ctl, uint64_t rate) {
+#if defined(tt_LARGE_SAMPLES) && tt_LARGE_SAMPLES
+    if (ctl->m_up_bps != 0 && ctl->round_end_ns < ctl->m_up_until_ns) {
+        return ap_max_u64(rate, ctl->m_up_bps);
+    }
+#else
+    (void)ctl;
+#endif
+    return rate;
+}
+
 // CRUISE: BtlBw, a probe round now and then, and a drain round after a probe that found nothing.
 static inline void ap_cruise_round(struct ap_pacer* ctl, const struct ap_round* round, uint64_t bandwidth) {
     if (ctl->draining && ++ctl->drain_rounds >= AP_DRAIN_MAX_ROUNDS) {
@@ -891,7 +943,7 @@ static inline void ap_cruise_round(struct ap_pacer* ctl, const struct ap_round* 
     } else if (ctl->phase == AP_PH_PROBE) {
         rate = bandwidth * ctl->probe_gain_pct / AP_PERCENT;
     }
-    ctl->rate_bps = ap_clamp_rate(ctl, rate);
+    ctl->rate_bps = ap_clamp_rate(ctl, ap_up_hold(ctl, rate));
 }
 
 // What the round delivered, in bits per second, over `elapsed` ns.
@@ -955,6 +1007,9 @@ static inline void ap_queue_guard(struct ap_pacer* ctl, uint64_t now) {
         // sat at 0.6-0.8 Mbit/s of 4 for 10 s on 175 ms round trips.
         uint64_t target = ap_max_u64(sample, bandwidth / AP_BW_RESET_FRACTION);
         target = again ? ap_max_u64(target, ap_min_u64(ctl->drain_floor_bps, bandwidth)) : target;
+#if defined(tt_LARGE_SAMPLES) && tt_LARGE_SAMPLES
+        ap_note_cut(ctl, bandwidth, true);
+#endif
         ap_filter_reset(&ctl->bw, target, ctl->rounds);
         bandwidth = ap_btlbw_bps(ctl);
     }
@@ -1415,9 +1470,15 @@ static inline void ap_measure_trip(struct ap_pacer* ctl) {
     if (rx_bps != 0 && rx_bps < bandwidth) {
         uint64_t target = ap_max_u64(rx_bps, bandwidth / AP_BW_RESET_FRACTION);
         target = again ? ap_max_u64(target, ap_min_u64(ctl->drain_floor_bps, bandwidth)) : target;
+#if defined(tt_LARGE_SAMPLES) && tt_LARGE_SAMPLES
+        ap_note_cut(ctl, bandwidth, true);
+#endif
         ap_filter_reset(&ctl->bw, target, ctl->rounds);
         bandwidth = ap_btlbw_bps(ctl);
     }
+#if defined(tt_LARGE_SAMPLES) && tt_LARGE_SAMPLES
+    ap_note_cut(ctl, 0, true); // a receiver queue ends a climb, a cut or not
+#endif
     ctl->rate_bps = ap_clamp_rate(ctl, (bandwidth != 0 ? bandwidth : ctl->rate_bps) * AP_DRAIN_GAIN_PCT / AP_PERCENT);
     ctl->rounds_since_probe = 0;
 }
@@ -1462,6 +1523,73 @@ static inline void ap_note_head_burst(struct ap_pacer* ctl, uint64_t now, uint64
     ctl->m_hb_until_ns = now + ((ap_max_u64(sample_bits, bits) * AP_NS_PER_SECOND) / bandwidth) + ap_rtprop_ns(ctl);
 }
 
+#if defined(tt_LARGE_SAMPLES) && tt_LARGE_SAMPLES
+// The climb after a cut (research, DESIGN.md 30.5), at each receiver-timed reading `rx_bps`. A guard that cut BtlBw
+// (ap_note_cut()) left the rate where the link was then; when the link comes back the rounds that would show it may
+// not come: N2 1 MiB, fix ba1c9f97 sample 33 (WIRE_AB_2026-12-05.md section 11) - a blockage at 5.2 Mbit/s cut the
+// rate from 204 Mbit/s, the link was back at 200 Mbit/s 719 ms into the sample, and the ~210 units the blockage's queue
+// dropped were repaired at 3.9 Mbit/s for 600 ms more, in one 598 ms round with no probe. So while the writer is
+// pacing-limited (it sent at least AP_APP_LIMITED_PCT of what the rate allowed since the last reading), with no
+// receiver queue known, and the receiver timed at least AP_MEASURE_KEEP_PCT of that rate, the rate steps up: by
+// AP_PROBE_GAIN_PCT after AP_UP_KEEP_READINGS such readings, by AP_PROBE_RUN_GAIN_PCT on the first reading that shows
+// the last step carried, never past the BtlBw the cut started from. A reading within RTprop and a reading's span of a
+// step judges nothing (it times what went before it too); the first after that under the step ends the climb and
+// forgets the cut (the link is there), and a receiver queue trips as before and ends it too (ap_measure_trip()), so a
+// real drop (N4 / M2) costs at most one step's queue. ProbeBW's steps, not START again: START doubles every round until
+// three rounds do not grow, which on N4's 200-packet queue is three rounds of a doubled rate, and a round here can last
+// 600 ms.
+static inline void ap_measure_up(struct ap_pacer* ctl, uint64_t now, uint64_t rx_bps) {
+    uint64_t span = now - ctl->m_up_at_ns;
+    uint64_t sent = ctl->m_sent_bytes - ctl->m_up_sent0;
+    uint64_t rate0 = ctl->m_up_rate0; // the rate since the last reading
+    bool first = ctl->m_up_at_ns == 0;
+    ctl->m_up_at_ns = now;
+    ctl->m_up_sent0 = ctl->m_sent_bytes;
+    ctl->m_up_rate0 = ctl->rate_bps;
+    if (ctl->m_cut_from_bps != 0 && ctl->rate_bps >= ctl->m_cut_from_bps) {
+        ctl->m_cut_from_bps = 0; // regained
+    }
+    if (first || ctl->state != AP_CRUISE || ctl->m_cut_from_bps == 0 || rate0 == 0) {
+        ctl->m_up_kept = 0;
+        return;
+    }
+    uint64_t rtprop = ap_rtprop_ns(ctl);
+    if (ctl->m_up_bps != 0 && now - ctl->m_up_step_ns < rtprop + AP_MEASURE_MIN_SPAN_NS) {
+        return; // the reading times what went before the step and after it: it judges neither
+    }
+    uint64_t allowance = (rate0 / AP_BITS_PER_BYTE) * span / AP_NS_PER_SECOND;
+    bool limited = sent * AP_PERCENT >= allowance * AP_APP_LIMITED_PCT;
+    bool queue_known =
+        ctl->m_q_at_ns != 0 && now - ctl->m_q_at_ns < (AP_UP_HOLD_RTPROPS * rtprop) + AP_MEASURE_MIN_SPAN_NS;
+    bool kept = limited && !(queue_known && ctl->m_queue) && rx_bps * AP_PERCENT >= rate0 * AP_MEASURE_KEEP_PCT;
+    if (!kept) {
+        if (ctl->m_up_bps != 0 && limited) {
+            ctl->m_cut_from_bps = 0; // a step the link did not carry: the link is there, the climb is over
+        }
+        ctl->m_up_bps = 0;
+        ctl->m_up_kept = 0;
+        return;
+    }
+    bool rising = ctl->m_up_bps != 0; // the last step was carried: the next may double
+    if (++ctl->m_up_kept < AP_UP_KEEP_READINGS && !rising) {
+        return;
+    }
+    uint64_t gain = rising ? AP_PROBE_RUN_GAIN_PCT : AP_PROBE_GAIN_PCT;
+    uint64_t step = ap_min_u64(ctl->rate_bps * gain / AP_PERCENT, ctl->m_cut_from_bps);
+    if (step <= ctl->rate_bps) {
+        return;
+    }
+    ctl->rate_bps = ap_clamp_rate(ctl, step);
+    ctl->m_up_rate0 = ctl->rate_bps;
+    ctl->m_up_bps = ctl->rate_bps;
+    ctl->m_up_step_ns = now;
+    ctl->m_up_until_ns = now + (AP_UP_HOLD_RTPROPS * rtprop) + (2U * AP_MEASURE_MIN_SPAN_NS);
+    ctl->m_up_kept = 0;
+    ctl->m_up_steps++;
+    ctl->draining = false; // the receiver shows no queue to drain
+}
+#endif
+
 // One reader's block (struct tt_AckNackMeasure, research), at `now`: q_ns its least receiver queue over the interval
 // (UINT64_MAX: none stamped), `bits` the data it received in span_ns (units of them), rtt_ns the echoed round trip
 // (0: none). Drives the queue guard, the round's sample, rule A's floor and RTprop.
@@ -1489,10 +1617,16 @@ static inline void ap_note_measure(struct ap_pacer* ctl, uint64_t now, uint64_t 
         ctl->m_acc_bits = 0;
         ctl->m_acc_span_ns = 0;
         ctl->m_acc_units = 0;
+#if defined(tt_LARGE_SAMPLES) && tt_LARGE_SAMPLES
+        ap_measure_up(ctl, now, rx_bps);
+#endif
     }
     if (q_ns == UINT64_MAX) {
         return;
     }
+#if defined(tt_LARGE_SAMPLES) && tt_LARGE_SAMPLES
+    ctl->m_q_at_ns = now;
+#endif
     ctl->m_q_ns = q_ns;
     uint64_t target = ap_measure_target_ns(ctl);
     bool head = now < ctl->m_hb_until_ns;

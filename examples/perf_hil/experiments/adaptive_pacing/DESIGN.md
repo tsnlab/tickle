@@ -1477,3 +1477,55 @@ Karn's rule in this path (0a7003f8: RTprop and the repair timeout from echoes on
 - end to end through `process_acknack()`, the repair sent.
 
 The test fails when the rule is removed, when the window is dropped, when `echo_last_us` is ignored, or when the call in `process_acknack()` is removed.
+
+#### 30.5 The climb after a cut (research; WIRE_AB_2026-12-05.md section 11)
+
+**Why.** N2 1 MiB's two long samples, #33 (1,852-1,878 ms in all six PDIAG runs) and #42 (1,233-1,281 ms), each run about 1.1 s past the time the played schedule needs to carry 1 MiB. Traced on fix r2 #33 (pcaps and RATETRACE):
+1. The sample went 264 ms into a 5.2 Mbit/s blockage at the rate before it (204 Mbit/s): all 723 units within 170 ms.
+2. netem queued 500 and dropped the rest. It drained the 500 at 5.2 Mbit/s for 1.2 s. netem fixes a datagram's departure when it is queued, so the link's return to 200 Mbit/s at 719 ms did not speed them up: the rig's own, alike for every stack.
+3. The ~210 units the queue dropped were repaired at 3.9 Mbit/s, 32 per 100 ms, for 600 ms more, on a link back at 200.
+
+The rate stayed where the cut left it because nothing could raise it:
+- the repairs were one 598 ms round, so no probe came due;
+- the repairs are unstamped, so the receiver's queue reading stayed the one from the originals' wait.
+
+The climb below takes on step 3 only, ~0.6 s of the 1.1 s.
+
+**What.** `ap_measure_up()` acts at each receiver-timed reading (`ap_note_measure()`), and only on a link that measures (`tt_RATE_CONTROL_ADAPTIVE_MEASURE`). A guard that cuts BtlBw records where it cut from (`ap_note_cut()`: the drop guard, the writer's queue guard, the receiver queue trip). While all of these hold, the rate steps up:
+- the writer is pacing-limited: it sent at least 80 % of what the rate allowed since the last reading;
+- no receiver queue is known: none in the newest stamped block within 2 RTprop and a reading's span;
+- the receiver timed at least 90 % of the rate.
+
+The steps:
+- by 1.25 x after two such readings;
+- by 2 x on the first reading that shows the last step carried;
+- never past where the cut began.
+
+A reading within RTprop and a reading's span of a step judges nothing, because it also times what went before the step. The first reading after that which falls under the step ends the climb and forgets the cut: the link is there. A receiver-queue trip ends it too. Until its readings come, a step holds against the rate the round would set (`ap_cruise_round()`).
+
+**Why ProbeBW's steps and not START again.** START doubles every round until three rounds in a row do not grow. On N4's 200-datagram queue and M2's drops after a real rate fall, that is three rounds at up to twice the link: a full queue and the losses it brings. A round in a repair phase can also last 600 ms, so START would also be slow. The climb is judged per reading (every ACKNACK interval with 16 units and 20 ms of arrivals), not per round, so a real drop costs at most one step's queue. In the unit test of a 4 Mbit/s link cut from 200, that is one step of 1.25 x, then it stops.
+
+**Default and other settings.** Everything is under `tt_LARGE_SAMPLES`, and the climb acts only on a measuring link. Plain ADAPTIVE and every other setting run as before; the ETHERNET object is byte for byte the same.
+
+**Counter (RESULT):** `measure_up_steps` (`ap_pacer.m_up_steps`).
+
+**Tests (`test_train`).**
+- `test_measure_climbs_back_after_a_cut`: 4 -> 200 Mbit/s in at most 16 blocks of 50 ms on a 41 ms path, never past 200, and the cut is then forgotten.
+- `test_measure_climb_stops_on_a_real_drop`: at most one step.
+- `test_measure_climb_needs_room_and_a_cut`: no climb when application-limited in bursts, with a known receiver queue, or without a cut. A trip records the cut and ends a climb, also one that cuts nothing.
+- `test_measure_climb_n2_blockage_model`, a model of #33 (17 ms path; 5.2 then 200 Mbit/s; queue 500; repairs unstamped; rounds every 100 ms):
+  - 260 repairs are through 148 ms after the link's return, against 385 without the climb;
+  - with 3,000 repairs the rate passes 100 Mbit/s 258 ms (15 RTTs) after the return; without the climb it never does;
+  - the link queue stays at 4 datagrams or fewer.
+
+Each test fails on one of its mutants:
+- the climb gone;
+- no cap;
+- the pacing-limited test gone;
+- the queue test gone;
+- no cut needed;
+- the trip not ending it;
+- the trip not recording the cut;
+- the step not held at the round's end;
+- no straddle skip;
+- the step not judged by the reading.
