@@ -12323,7 +12323,24 @@ static struct tt_LargeRecord* large_find(struct tt_Publisher* pub, uint32_t seq_
 // how long it took to ask for the unit after the unit went.
 
 #define LARGE_REPAIR_SHIFT 10U // tt_LargeRepair.resent_at and hold, tt_LargeRecord.first_sent_at: ns >> 10 (~us)
-#define LARGE_STALL_MAX 6U     // tt_LargeRepair.stalls: the repair timeout backs off at most x64 (2^6) in a stall
+#ifdef TT_LRO_TRACE
+// Diagnostic build only (-DTT_LRO_TRACE, never a default; WIRE_AB_2026-12-05.md section 12): one stderr line per large
+// resend decision and per ACKNACK the resend order reads, to find what held N4 / M2 128 KiB's tail units 600-1,000 ms.
+// Times are us on the writer's clock; "age" is now minus that time. Nothing else changes.
+#include <stdio.h>
+#define LRO_US(shifted) ((unsigned long long)(((uint64_t)(shifted) << LARGE_REPAIR_SHIFT) / 1000U))
+#define LRO_TRACE(...)                                                            \
+    do {                                                                          \
+        fprintf(stderr, "t_us=%llu ", (unsigned long long)(tt_get_ns() / 1000U)); \
+        fprintf(stderr, __VA_ARGS__);                                             \
+    } while (0)
+static const char* g_lro_reason = "";
+#define LRO_REASON(r) (g_lro_reason = (r))
+#else
+#define LRO_TRACE(...) ((void)0)
+#define LRO_REASON(r) ((void)0)
+#endif
+#define LARGE_STALL_MAX 6U // tt_LargeRepair.stalls: the repair timeout backs off at most x64 (2^6) in a stall
 
 // The next number in the context's order of large sends: every resend and every large sample's first send. Never 0,
 // which stands for "none".
@@ -12642,14 +12659,17 @@ static bool large_resend_due(struct tt_Context* node, const struct tt_Publisher*
     const struct tt_LargeRepair* slot = large_repair_slot(node, seq_no);
     if (order == NULL || !order->active || !large_repair_is(slot, pub, seq_no, target->context_id) ||
         slot->left_out != 0) {
+        LRO_REASON(order == NULL || !order->active ? "first_or_inactive" : "first");
         return true; // never resent to it, or an ACKNACK has since left it out (large_order_left_out())
     }
     if (order->shown && large_serial_after(order->shown_serial, slot->serial)) {
         RSTAT_LRO_RELEASED(seq_no, false, false, 0, 0);
+        LRO_REASON("shown");
         return true; // something sent after its resend arrived: on a path that keeps order, the resend was lost
     }
     if (order->echo && (int32_t)(order->echo_at - slot->resent_at) > (int32_t)order->echo_reo) {
         RSTAT_LRO_RELEASED(seq_no, false, false, 0, 0);
+        LRO_REASON("echo");
         node->large.measure_echo_releases++;
         return true; // the reader echoed a send a reorder window after the resend (large_order_echo()): lost
     }
@@ -12663,6 +12683,7 @@ static bool large_resend_due(struct tt_Context* node, const struct tt_Publisher*
     }
     if (rack != 0 && slot->resends == 1 && now - slot->resent_at >= rack) {
         RSTAT_LRO_RACK(seq_no);
+        LRO_REASON("rack");
         return true; // still named past the round trip the path takes now: lost, though nothing later shows it
     }
     // The timeout runs from the resend, or from the reader's last progress if that came later: while each ACKNACK still
@@ -12694,10 +12715,17 @@ static bool large_resend_due(struct tt_Context* node, const struct tt_Publisher*
         RSTAT_LRO_RELEASED(seq_no, true, node->large.repair_serial == slot->serial,
                            (uint64_t)(now - slot->resent_at) << LARGE_REPAIR_SHIFT,
                            (uint64_t)wait << LARGE_REPAIR_SHIFT);
+        LRO_REASON("timeout");
         return true; // nothing shown for a repair timeout: lost where nothing later shows it, as a tail is
     }
     RSTAT_LRO_HELD(seq_no);
     node->large.resend_held++;
+    LRO_TRACE("LROTRACE ev=held seq=%u resends=%u stalls=%u resent_age_us=%llu echo=%d echo_minus_resent_us=%lld "
+              "echo_reo_us=%llu shown=%d rack_us=%llu wait_us=%llu since_age_us=%llu progressed=%d\n",
+              seq_no, (unsigned)slot->resends, (unsigned)slot->stalls, LRO_US(now - slot->resent_at), (int)order->echo,
+              order->echo ? (long long)(((int64_t)(int32_t)(order->echo_at - slot->resent_at) * 1024) / 1000) : 0LL,
+              LRO_US(order->echo_reo), (int)order->shown, LRO_US(rack), LRO_US(wait), LRO_US(now - since),
+              (int)progressed);
     return false;
 }
 
@@ -14353,6 +14381,7 @@ static enum large_resend_result large_resend(struct tt_Context* node, struct tt_
     }
     if (!record->retained ||
         (pub->lifespan_duration_ns != 0 && tt_get_ns() - record->sent_ns >= pub->lifespan_duration_ns)) {
+        LRO_TRACE("LROTRACE ev=gone seq=%u\n", seq_no);
         return LARGE_RESEND_GONE;
     }
     uint32_t index = seq_no - record->seq_no;
@@ -14381,6 +14410,7 @@ static enum large_resend_result large_resend(struct tt_Context* node, struct tt_
         record->ref_resent = node->large_ref.acknack_serial - 1U; // not taken after all: its datagrams go below
     }
 #endif
+    LRO_REASON("");
     if (!large_resend_due(node, pub, seq_no, target, node->large.acknack_order)) {
         return LARGE_RESEND_SENT; // its last resend is not yet shown lost: on its way, or the reader asks again
     }
@@ -14394,14 +14424,17 @@ static enum large_resend_result large_resend(struct tt_Context* node, struct tt_
                                 record->buffer + tt_LARGE_CDR_OFFSET + large_offset(index), length};
     if (__builtin_expect(node->pacing, 0) && !pace_repair_allowed(node, target, framing_length - skip + length)) {
         large_defer_repair(node, pub, seq_no, target, framing_length - skip + length); // ADAPTIVE: waits for room
+        LRO_TRACE("LROTRACE ev=deferred seq=%u reason=%s\n", seq_no, g_lro_reason);
         return LARGE_RESEND_SENT; // not gone: sent when the bucket has room, or left to the reader's next request
     }
     node->tx_seq_span = 1;
     if (!send_datagram(node, &dgram, target, 1)) {
         TT_LOG_WARNING("Cannot retransmit large sample seq_no %u now", seq_no);
         RSTAT_INC(retransmit_tx_fail);
+        LRO_TRACE("LROTRACE ev=tx_fail seq=%u\n", seq_no);
         return LARGE_RESEND_SENT;
     }
+    LRO_TRACE("LROTRACE ev=sent seq=%u reason=%s\n", seq_no, g_lro_reason);
     large_note_resent(node, pub, record, seq_no, target);
     if (__builtin_expect(node->pacing, 0)) {
         rate_note_resent(node, target, record, index);
@@ -24468,6 +24501,20 @@ static bool process_acknack(struct tt_Context* node, struct tt_Header* header, u
             large_order_begin(node, pub, &target, sender_entity_id, prev_ack, seq_no, bitmap, bitmap_words,
                               &large_order);
             large_order_echo(node, &target, header, measure, &large_order);
+#ifdef TT_LRO_TRACE
+            {
+                uint32_t named = 0;
+                for (uint16_t word = 0; word < bitmap_words; word++) {
+                    named += (uint32_t)__builtin_popcountll(bitmap[word]);
+                }
+                uint32_t now_sh = (uint32_t)(tt_get_ns() >> LARGE_REPAIR_SHIFT);
+                LRO_TRACE("LROTRACE ev=acknack seq=%u named=%u block_len=%u active=%d echo=%d echo_age_us=%llu "
+                          "shown=%d rack_us=%llu timeout_us=%llu\n",
+                          seq_no, named, measure != NULL ? (unsigned)measure->length : 0U, (int)large_order.active,
+                          (int)large_order.echo, large_order.echo ? LRO_US(now_sh - large_order.echo_at) : 0ULL,
+                          (int)large_order.shown, LRO_US(large_order.rack), LRO_US(large_order.timeout));
+            }
+#endif
             node->large.acknack_order = &large_order;
         }
 #endif
