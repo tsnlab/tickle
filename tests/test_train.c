@@ -2102,6 +2102,57 @@ static void test_an_echo_sent_after_a_resend_shows_it_lost(void) {
     destroy_adaptive();
 }
 
+// An ACKNACK of `unit` as its base naming nothing (a HEARTBEAT's answer that left it out as on its way), with the
+// 24-byte block echoing a send `echo_off` after `resent`, read by process_acknack(). Returns the fragments it resent.
+static uint32_t base_acknack(uint32_t unit, uint64_t resent, int64_t echo_off) {
+    uint8_t datagram[sizeof(struct tt_AckNackHeader) + sizeof(struct tt_AckNackMeasureEcho)];
+    memset(datagram, 0, sizeof(datagram));
+    struct tt_AckNackHeader* acknack = (struct tt_AckNackHeader*)datagram;
+    acknack->endpoint_id = pub.endpoint.id;
+    acknack->entity_id = pub.endpoint.entity_id;
+    acknack->sender_entity_id = PEER_ENTITY;
+    acknack->seq_no = unit;
+    acknack->bitmap_words = 0;
+    struct tt_AckNackMeasureEcho* block = (struct tt_AckNackMeasureEcho*)(datagram + sizeof(struct tt_AckNackHeader));
+    block->measure.kind = tt_ACKNACK_MEASURE_KIND;
+    block->measure.length = sizeof(struct tt_AckNackMeasureEcho);
+    block->measure.q_floor_8us = tt_ACKNACK_MEASURE_NONE;
+    block->measure.echo_tx_us = (uint32_t)((resent - (10U * MS_NS)) / tt_MICROSECOND);
+    block->echo_last_us = (uint32_t)((uint64_t)((int64_t)resent + echo_off) / tt_MICROSECOND);
+    struct tt_Header header = {.magic_value = NATIVE_MAGIC_VALUE, .version = tt_VERSION, .source = PEER_ID};
+    uint32_t mark = sent_n;
+    EXPECT_TRUE(process_acknack(&node, &header, datagram, 0, (uint32_t)sizeof(datagram), PEER_IP, 8282));
+    return count_fragments_from(mark);
+}
+
+// F1, the base rule (large_base_lost()): the unit at an ACKNACK's base, resent and lost, is resent when the ACKNACK
+// leaves it out but echoes a send a reorder window (22 ms here) after the resend - N4 r3 AUTO sample 32: a HEARTBEAT's
+// answer at 281 ms had base 3003 and named nothing, and 3003 went again only at 458 ms on the reader's timer. An echo
+// inside the window, or of a unit not at the base, holds it. Mutants: the rule gone (nothing resent); the window not
+// kept.
+static void test_a_lost_resend_at_the_acknack_base_goes_again(void) {
+    create_adaptive(tt_RATE_CONTROL_ADAPTIVE_MEASURE);
+    uint32_t first_seq = pub.seq_no + 1U;
+    publish_and_send();
+    node.pacers[0].until_ns = test_mock_now;
+    struct tt_PeerAck* ack = find_peer_ack(&pub, PEER_ID, PEER_ENTITY);
+    EXPECT_TRUE(ack != NULL);
+    ack->repair_srtt_ns = 500U * (uint32_t)MS_NS; // the repair timeout: 1 s; no RACK yet
+    ack->repair_rack_rtt_ns = 0;
+    ack->repair_min_arrived_ns = 0;
+    uint32_t unit = first_seq + 30U;
+    answer_request_for(unit); // its one resend
+    uint64_t resent = test_mock_now;
+    test_mock_now += 80U * MS_NS;
+    node.pacers[0].until_ns = test_mock_now;
+    EXPECT_EQ_U32(0, base_acknack(unit, resent, (int64_t)(MS_NS / 2U))); // inside the window: on its way
+    EXPECT_EQ_U64(0, node.large.measure_base_releases);
+    EXPECT_EQ_U32(0, base_acknack(unit - 1U, resent, 40 * (int64_t)MS_NS)); // base below it: it may have arrived
+    EXPECT_EQ_U32(1, base_acknack(unit, resent, 40 * (int64_t)MS_NS));      // 40 ms after the resend: lost
+    EXPECT_EQ_U64(1, node.large.measure_base_releases);
+    destroy_adaptive();
+}
+
 // The head's queue allowed for the sample (ap_note_head_burst()): S2's 4 Mbit/s, 41 ms path (target 41 / 4 ms), a
 // 64-datagram unpaced head (787 kbit: 197 ms of the link) in a 1 MiB sample (682 units: 2.1 s) at `t0` when `head`,
 // then blocks every 20 ms reading q_ms from `from_ms` to `until_ms`. Returns the queue trips; *first_ms the first one's
@@ -2236,6 +2287,7 @@ int main(void) {
     test_measure_head_queue_raises_the_target_for_the_sample();
     test_measure_the_head_is_noted_when_it_goes();
     test_an_echo_sent_after_a_resend_shows_it_lost();
+    test_a_lost_resend_at_the_acknack_base_goes_again();
     if (test_failures != 0) {
         printf("test_train: %d check(s) failed\n", test_failures);
         return 1;

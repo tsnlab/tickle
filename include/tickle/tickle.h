@@ -685,6 +685,8 @@ struct tt_LargeState {
     // arrived (large_resend_due()).
     uint64_t measure_hb_stamped;
     uint64_t measure_echo_releases;
+    // ... and of those, the ones an ACKNACK's base showed lost without naming them (large_base_lost()).
+    uint64_t measure_base_releases;
 };
 #endif
 

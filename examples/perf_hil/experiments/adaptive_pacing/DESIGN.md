@@ -1478,6 +1478,17 @@ Karn's rule in this path (0a7003f8: RTprop and the repair timeout from echoes on
 
 The test fails when the rule is removed, when the window is dropped, when `echo_last_us` is ignored, or when the call in `process_acknack()` is removed.
 
+#### 30.6 Tail repairs (research; WIRE_AB_2026-12-05.md section 14)
+
+**Why.** The N4 / M2 128 KiB tails of 300-1,100 ms (wtc_taildiag_20261209: per-unit LROTRACE and whole-frame pcaps, 48 runs) are repairs of a sample's last unit lost, one to four in a row, each costing 100-400 ms:
+- the reader names the unit again a few ms after the resend, and the writer holds it: in all 1,524 held decisions the echo was older than the resend plus the reorder window, since the writer's HEARTBEATs at a tail are sparse;
+- the reader then leaves the unit out of its HEARTBEAT answers as a repair on its way (`answer_ack_request()`), base = the unit, nothing named;
+- it names it again only on its retry timer, which doubles per retry (`retry_interval_for()`, `karn_stall`): named at 361, 464, 670 and 1,082 ms in r7 fmtu sample 36.
+
+**F1, the base rule** (`large_base_lost()`). The unit at an ACKNACK's base is missing at the reader for certain. When it has a resend outstanding and the echo shows a send a reorder window after that resend, the resend was lost: the base counts as named and the echo rule resends it. Only the base: a unit left out above it may have arrived. Counter `measure_base_releases`.
+
+Test: `test_a_lost_resend_at_the_acknack_base_goes_again` (resent at an echo 40 ms after the resend, the reorder window being 22 ms; held at one inside the window, and when the base is below the unit). Mutants: the rule gone; the window not kept.
+
 #### 30.5 The climb after a cut (research; WIRE_AB_2026-12-05.md section 11)
 
 **Why.** N2 1 MiB's two long samples, #33 (1,852-1,878 ms in all six PDIAG runs) and #42 (1,233-1,281 ms), each run about 1.1 s past the time the played schedule needs to carry 1 MiB. Traced on fix r2 #33 (pcaps and RATETRACE):

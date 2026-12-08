@@ -12628,6 +12628,33 @@ static void large_order_echo(struct tt_Context* node, const struct tt_Peer* targ
     order->echo_reo = (uint32_t)(reo >> LARGE_REPAIR_SHIFT) + 1U;
 }
 
+// The unit at an ACKNACK's base (seq_no) is missing at the reader for certain: its watermark stops there. The reader
+// leaves out of a HEARTBEAT's answer a unit it asked for within its repair transit time (answer_ack_request()), and
+// names it again only on its retry timer, which doubles per retry (retry_interval_for(), karn_stall): 103, 206 and 412
+// ms on N4 128 KiB (wtc_taildiag_20261209, r7 fmtu sample 36, 1,099 ms; WIRE_AB_2026-12-05.md section 14). So when
+// the base unit has a resend outstanding and the echo shows the reader received a send a reorder window after that
+// resend, the resend was lost: the base counts as named, and the echo rule (large_resend_due()) resends it now. A unit
+// left out above the base may have arrived; only the base is certain. Returns the bitmap's word count (1 when it had
+// none). ADAPTIVE_MEASURE only: order->echo comes from the reader's measurement block.
+static uint16_t large_base_lost(struct tt_Context* node, const struct tt_Publisher* pub, const struct tt_Peer* target,
+                                uint32_t seq_no, uint64_t* bitmap, uint16_t words, const struct large_order* order) {
+    if (!order->active || !order->echo || (words != 0 && (bitmap[0] & 1U) != 0)) {
+        return words;
+    }
+    const struct tt_LargeRepair* slot = large_repair_slot(node, seq_no);
+    if (!large_repair_is(slot, pub, seq_no, target->context_id) || slot->left_out != 0 ||
+        (int32_t)(order->echo_at - slot->resent_at) <= (int32_t)order->echo_reo) {
+        return words;
+    }
+    if (words == 0) {
+        bitmap[0] = 0;
+        words = 1;
+    }
+    bitmap[0] |= 1U;
+    node->large.measure_base_releases++;
+    return words;
+}
+
 // Whether the reader has shown progress (large_order_progress()) since slot's last resend.
 static bool large_progressed_since(const struct large_order* order, const struct tt_LargeRepair* slot) {
     return order->progressed && (int32_t)(order->progress_at - slot->resent_at) > 0;
@@ -24468,6 +24495,7 @@ static bool process_acknack(struct tt_Context* node, struct tt_Header* header, u
             large_order_begin(node, pub, &target, sender_entity_id, prev_ack, seq_no, bitmap, bitmap_words,
                               &large_order);
             large_order_echo(node, &target, header, measure, &large_order);
+            bitmap_words = large_base_lost(node, pub, &target, seq_no, bitmap, bitmap_words, &large_order);
             node->large.acknack_order = &large_order;
         }
 #endif
