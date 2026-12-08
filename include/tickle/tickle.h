@@ -680,6 +680,11 @@ struct tt_LargeState {
     // (tt_LargeCursor.deferred_seq), and of those, the ones sent from that wait.
     uint64_t repairs_requeued;
     uint64_t requeued_sent;
+    // The receiver-side measurement (research): HEARTBEATs sent with their send time (tt_HEARTBEAT_FLAG_MEASURE_TX),
+    // and requests answered at once because the reader's echo showed something sent after the unit's last resend
+    // arrived (large_resend_due()).
+    uint64_t measure_hb_stamped;
+    uint64_t measure_echo_releases;
 };
 #endif
 
@@ -1458,6 +1463,8 @@ struct tt_TrainRx {
     uint64_t m_last_ns;   // the last's
     uint32_t m_echo_tx;   // the newest stamped datagram's tx_us
     uint64_t m_echo_ns;   // and its arrival (0: none)
+    bool m_hb_tx;         // a HEARTBEAT of this writer carried its send time (tt_HEARTBEAT_FLAG_MEASURE_TX)
+    uint32_t m_last_tx;   // the send time of the newest datagram to arrive that carried one, HEARTBEATs too; 0: none
 };
 #endif
 
@@ -5507,6 +5514,13 @@ struct tt_AckNackMeasure {
     uint32_t rx_bytes;      // their bytes
     uint32_t rx_span_us;    // from the first of them to arrive to the last
 } __attribute__((packed));
+// The block a reader sends once the writer's HEARTBEATs carried their send time (tt_HEARTBEAT_FLAG_MEASURE_TX):
+// struct tt_AckNackMeasure with length 24 and, after it, the send time of the newest of the writer's datagrams that
+// carried one - stamped fragments and HEARTBEATs - by arrival. Only such a writer gets it, and reads both lengths.
+struct tt_AckNackMeasureEcho {
+    struct tt_AckNackMeasure measure; // its length: sizeof(struct tt_AckNackMeasureEcho)
+    uint32_t echo_last_us;            // tx_us of the newest datagram to arrive that carried one; 0: none
+} __attribute__((packed));
 
 // tt_HeartbeatHeader.flags's own tt_HEARTBEAT_FLAG_FINAL - same name and meaning as RTPS's own
 // HEARTBEAT finalFlag. Set: a Subscriber only needs to reply with an ACKNACK if it actually has a
@@ -5532,6 +5546,12 @@ struct tt_AckNackMeasure {
 // The writer takes the receiver-side measurement (tt_RATE_CONTROL_ADAPTIVE_MEASURE, research): a reader that sees it
 // appends struct tt_AckNackMeasure to its ACKNACKs to this writer. A reader built before it ignores the bit.
 #define tt_HEARTBEAT_FLAG_MEASURE (1U << 3)
+// Set with tt_HEARTBEAT_FLAG_MEASURE (research, WIRE_AB_2026-12-05.md section 10): the writer's send time, tx_us as a
+// stamped fragment carries it (the low 32 bits of its us clock), follows struct tt_HeartbeatHeader in the same
+// submessage. A reader that knows it answers with struct tt_AckNackMeasureEcho, so the writer learns that something it
+// sent after a repair arrived even at a sample's tail, where no data follows the repair. A reader built before it reads
+// struct tt_HeartbeatHeader only, and the submessage's length steps over the four bytes.
+#define tt_HEARTBEAT_FLAG_MEASURE_TX (1U << 4)
 
 // QoS roadmap #5 (RELIABILITY) follow-up - a RELIABLE Publisher's own periodic self-announce of
 // what it currently has retained, same role as RTPS's own HEARTBEAT submessage (firstSN/lastSN).

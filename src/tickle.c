@@ -15414,10 +15414,26 @@ static void encode_heartbeat_range(struct tt_Context* node, struct tt_Publisher*
     heartbeat_header->first_available_seq_no = first_seq_no;
     heartbeat_header->last_seq_no = last_seq_no;
     heartbeat_header->entity_id = endpoint->entity_id; // Milestone 47 - this Publisher's own identity
-    heartbeat_header->flags = (uint8_t)(flags | heartbeat_measure_flag(node, flags));
+    const uint8_t measure = heartbeat_measure_flag(node, flags);
+    heartbeat_header->flags = (uint8_t)(flags | measure);
     heartbeat_header->summary_interval[0] = 0; // a discovery summary's only (tickle.h)
     heartbeat_header->summary_interval[1] = 0;
     heartbeat_header->summary_miss_threshold = 0;
+#if tt_LARGE_SAMPLES
+    if (measure != 0) {
+        // Its send time after it (tt_HEARTBEAT_FLAG_MEASURE_TX): what the reader echoes shows the writer that the
+        // HEARTBEAT, sent after a repair, arrived (large_resend_due()). Only where the flag goes, so every other
+        // HEARTBEAT is as before.
+        uint32_t* tx_us = encode(node, sizeof(uint32_t));
+        if (tx_us == NULL) {
+            rollback(node, old_tx_tail);
+            return;
+        }
+        *tx_us = (uint32_t)(tt_get_ns() / tt_MICROSECOND);
+        heartbeat_header->flags = (uint8_t)(heartbeat_header->flags | tt_HEARTBEAT_FLAG_MEASURE_TX);
+        node->large.measure_hb_stamped++;
+    }
+#endif
 
     if (!end_encode(node, submessage_header, is_flush, peers, peer_count)) {
         rollback(node, old_tx_tail);
@@ -17678,7 +17694,20 @@ static void measure_rx_start(struct tt_TrainRx* slot) {
     slot->m_head = 0;
     slot->m_echo_tx = 0;
     slot->m_echo_ns = 0;
+    slot->m_hb_tx = false;
+    slot->m_last_tx = 0;
     measure_rx_interval_reset(slot);
+}
+
+// A HEARTBEAT of the writer carried its send time (tt_HEARTBEAT_FLAG_MEASURE_TX): from now on the block goes as struct
+// tt_AckNackMeasureEcho, and this is the newest send time to arrive. Not a datagram of data: the interval's units,
+// bytes, span and queue are not touched.
+static void measure_rx_heartbeat(struct tt_TrainRx* slot, uint32_t tx_us) {
+    if (slot == NULL || !slot->measure) {
+        return;
+    }
+    slot->m_hb_tx = true;
+    slot->m_last_tx = tx_us;
 }
 
 static void measure_rx_note(struct tt_Context* node, uint8_t source, uint32_t entity_id, bool stamped, uint32_t tx_us,
@@ -17724,6 +17753,7 @@ static void measure_rx_note(struct tt_Context* node, uint8_t source, uint32_t en
     slot->m_q_ns = q < slot->m_q_ns ? q : slot->m_q_ns;
     slot->m_echo_tx = tx_us;
     slot->m_echo_ns = now;
+    slot->m_last_tx = tx_us;
 }
 
 // The writer's measurement slot, when this ACKNACK carries a block (the writer announced tt_HEARTBEAT_FLAG_MEASURE).
@@ -17732,7 +17762,12 @@ static struct tt_TrainRx* measure_rx_slot(struct tt_Context* node, const struct 
     return slot != NULL && slot->measure ? slot : NULL;
 }
 
-// Fills the block from the slot's interval, and starts the next.
+// The block's length to this writer: with the newest send time once its HEARTBEATs carried theirs.
+static size_t measure_rx_length(const struct tt_TrainRx* slot) {
+    return slot->m_hb_tx ? sizeof(struct tt_AckNackMeasureEcho) : sizeof(struct tt_AckNackMeasure);
+}
+
+// Fills the block from the slot's interval, and starts the next. block has room for measure_rx_length(slot) bytes.
 static void measure_rx_fill(struct tt_TrainRx* slot, struct tt_AckNackMeasure* block) {
     uint64_t now = tt_get_ns();
     block->kind = (uint8_t)tt_ACKNACK_MEASURE_KIND;
@@ -17749,6 +17784,10 @@ static void measure_rx_fill(struct tt_TrainRx* slot, struct tt_AckNackMeasure* b
     block->rx_bytes = slot->m_bytes;
     uint64_t span_us = slot->m_units > 1U ? (slot->m_last_ns - slot->m_first_ns) / tt_MICROSECOND : 0U;
     block->rx_span_us = (uint32_t)(span_us < UINT32_MAX ? span_us : UINT32_MAX);
+    if (slot->m_hb_tx) {
+        block->length = (uint8_t)sizeof(struct tt_AckNackMeasureEcho);
+        ((struct tt_AckNackMeasureEcho*)block)->echo_last_us = slot->m_last_tx;
+    }
     measure_rx_interval_reset(slot);
 }
 
@@ -17797,7 +17836,7 @@ static void send_acknack_skipping(struct tt_Context* node, struct tt_WriterProxy
     }
 #if tt_LARGE_SAMPLES
     struct tt_TrainRx* measure_slot = measure_rx_slot(node, proxy);
-    size_t measure_length = measure_slot != NULL ? sizeof(struct tt_AckNackMeasure) : 0U;
+    size_t measure_length = measure_slot != NULL ? measure_rx_length(measure_slot) : 0U;
 #else
     size_t measure_length = 0U;
 #endif
@@ -24220,6 +24259,29 @@ static void rate_measure(struct tt_Context* node, uint32_t ip, struct tt_Header*
 }
 #endif
 
+#if tt_LARGE_SAMPLES
+// The receiver-side measurement block after an ACKNACK's bitmap, or NULL: struct tt_AckNackMeasure, or
+// struct tt_AckNackMeasureEcho - the same with the newest send time after it - when all its bytes are there.
+static const struct tt_AckNackMeasure* acknack_measure_block(struct tt_Context* node, uint8_t* buffer, uint32_t* head,
+                                                             uint32_t tail) {
+    if (tail - *head < sizeof(struct tt_AckNackMeasure)) {
+        return NULL;
+    }
+    const struct tt_AckNackMeasure* block = decode(node, buffer, head, tail, sizeof(struct tt_AckNackMeasure));
+    if (block == NULL || block->kind != tt_ACKNACK_MEASURE_KIND) {
+        return NULL;
+    }
+    if (block->length == sizeof(struct tt_AckNackMeasure)) {
+        return block;
+    }
+    if (block->length == sizeof(struct tt_AckNackMeasureEcho) &&
+        decode(node, buffer, head, tail, sizeof(uint32_t)) != NULL) {
+        return block;
+    }
+    return NULL;
+}
+#endif
+
 static bool process_acknack(struct tt_Context* node, struct tt_Header* header, uint8_t* buffer, uint32_t head,
                             uint32_t tail, uint32_t sender_ip, uint16_t sender_port) {
     struct tt_AckNackHeader* acknack_header = decode(node, buffer, &head, tail, sizeof(struct tt_AckNackHeader));
@@ -24255,15 +24317,8 @@ static bool process_acknack(struct tt_Context* node, struct tt_Header* header, u
         bitmap[word] = rd64(header, acknack_header->bitmap[word]);
     }
 #if tt_LARGE_SAMPLES
-    // The receiver-side measurement block, when the reader appended one (struct tt_AckNackMeasure).
-    const struct tt_AckNackMeasure* measure = NULL;
-    if (tail - head >= sizeof(struct tt_AckNackMeasure)) {
-        const struct tt_AckNackMeasure* block = decode(node, buffer, &head, tail, sizeof(struct tt_AckNackMeasure));
-        if (block != NULL && block->kind == tt_ACKNACK_MEASURE_KIND &&
-            block->length == sizeof(struct tt_AckNackMeasure)) {
-            measure = block;
-        }
-    }
+    // The receiver-side measurement block, when the reader appended one.
+    const struct tt_AckNackMeasure* measure = acknack_measure_block(node, buffer, &head, tail);
 #endif
 
     TT_LOG_DEBUG("AckNack");
@@ -24661,7 +24716,13 @@ static bool process_heartbeat(struct tt_Context* node, struct tt_Header* header,
         train_rx_close(node, header->source, entity_id, last_seq_no); // before the ACKNACK this HEARTBEAT draws
     }
     if ((flags & tt_HEARTBEAT_FLAG_MEASURE) != 0) {
-        measure_rx_start(train_rx_find(node, header->source, entity_id, true));
+        struct tt_TrainRx* measure_slot = train_rx_find(node, header->source, entity_id, true);
+        measure_rx_start(measure_slot);
+        const uint32_t* tx_us =
+            (flags & tt_HEARTBEAT_FLAG_MEASURE_TX) != 0 ? decode(node, buffer, &head, tail, sizeof(uint32_t)) : NULL;
+        if (tx_us != NULL) {
+            measure_rx_heartbeat(measure_slot, rd32(header, *tx_us));
+        }
     }
 #endif
     struct heartbeat_ctx ctx = {header, sender_ip, sender_port, entity_id, first_available_seq_no, last_seq_no, flags};

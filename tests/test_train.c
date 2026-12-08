@@ -744,6 +744,8 @@ struct sent {
     uint8_t flags;
     uint8_t type;    // the submessage type
     uint32_t seq_no; // a HEARTBEAT's last_seq_no
+    uint32_t len;    // the datagram's bytes
+    uint32_t hb_end; // a HEARTBEAT's: where struct tt_HeartbeatHeader ends in the datagram
 };
 static struct sent sent_log[1024];
 static uint32_t sent_n;
@@ -756,7 +758,7 @@ static void capture(const void* buf, size_t len) {
     bool single = bytes[0] == tt_SINGLE_MARKER_LE || bytes[0] == tt_SINGLE_MARKER_BE;
     uint8_t type = single ? bytes[3] : bytes[4];
     struct sent* entry = &sent_log[sent_n++];
-    *entry = (struct sent) {.at_ns = test_mock_now, .type = type};
+    *entry = (struct sent) {.at_ns = test_mock_now, .type = type, .len = (uint32_t)len};
     if (type == tt_SUBMESSAGE_TYPE_FRAG_FIRST_L || type == tt_SUBMESSAGE_TYPE_FRAG_CONT_L ||
         type == tt_SUBMESSAGE_TYPE_FRAG_FIRST_LT || type == tt_SUBMESSAGE_TYPE_FRAG_CONT_LT) {
         entry->kind = SENT_FRAGMENT;
@@ -768,6 +770,10 @@ static void capture(const void* buf, size_t len) {
         entry->kind = SENT_HEARTBEAT;
         entry->flags = beat->flags;
         entry->seq_no = beat->last_seq_no;
+        entry->hb_end = (uint32_t)(((const uint8_t*)beat - bytes) + sizeof(struct tt_HeartbeatHeader));
+        if ((beat->flags & tt_HEARTBEAT_FLAG_MEASURE_TX) != 0 && len >= entry->hb_end + sizeof(uint32_t)) {
+            memcpy(&entry->seq_no, bytes + entry->hb_end, sizeof(uint32_t)); // its send time instead
+        }
     }
 }
 
@@ -1438,6 +1444,124 @@ static void test_measure_rate_counts_the_intervals_of_a_block(void) {
 
 // --- repair timing (2026-12-05, REPAIR_TIMING_128K_2026-12-05.md) ----------------------------------------------------
 
+// tt_HEARTBEAT_FLAG_MEASURE_TX: on a measuring link every HEARTBEAT that announces the measurement carries its send
+// time after struct tt_HeartbeatHeader - four bytes, the us clock's low 32 bits; on plain ADAPTIVE none does (its bytes
+// as before: tests/wire_identity_*.sh). Mutant: the time is not appended.
+static void test_measure_heartbeats_carry_their_send_time(void) {
+    create_adaptive(tt_RATE_CONTROL_ADAPTIVE_MEASURE);
+    publish_and_send();
+    uint32_t stamped = 0;
+    for (uint32_t i = 0; i < sent_n; i++) {
+        const struct sent* beat = &sent_log[i];
+        if (beat->kind != SENT_HEARTBEAT || (beat->flags & tt_HEARTBEAT_FLAG_MEASURE) == 0) {
+            continue;
+        }
+        EXPECT_TRUE((beat->flags & tt_HEARTBEAT_FLAG_MEASURE_TX) != 0);
+        EXPECT_TRUE(beat->len >= beat->hb_end + (uint32_t)sizeof(uint32_t));
+        EXPECT_EQ_U32((uint32_t)(beat->at_ns / tt_MICROSECOND), beat->seq_no);
+        stamped++;
+    }
+    EXPECT_TRUE(stamped >= 1U);
+    EXPECT_EQ_U64(stamped, node.large.measure_hb_stamped);
+    destroy_adaptive();
+
+    create_adaptive(tt_RATE_CONTROL_ADAPTIVE);
+    publish_and_send();
+    uint32_t beats = 0;
+    for (uint32_t i = 0; i < sent_n; i++) {
+        const struct sent* beat = &sent_log[i];
+        if (beat->kind != SENT_HEARTBEAT) {
+            continue;
+        }
+        EXPECT_TRUE((beat->flags & (tt_HEARTBEAT_FLAG_MEASURE | tt_HEARTBEAT_FLAG_MEASURE_TX)) == 0);
+        beats++;
+    }
+    EXPECT_TRUE(beats >= 1U);
+    EXPECT_EQ_U64(0, node.large.measure_hb_stamped);
+    destroy_adaptive();
+}
+
+// A HEARTBEAT from writer `source` with `flags`, and after it `tx_us` when flags has tt_HEARTBEAT_FLAG_MEASURE_TX, read
+// by process_heartbeat().
+static void receive_heartbeat(uint8_t source, uint32_t entity_id, uint8_t flags, uint32_t tx_us) {
+    uint8_t datagram[sizeof(struct tt_HeartbeatHeader) + sizeof(uint32_t)];
+    memset(datagram, 0, sizeof(datagram));
+    struct tt_HeartbeatHeader* beat = (struct tt_HeartbeatHeader*)datagram;
+    beat->endpoint_id = 0x4321U; // no local reader: the measurement slot is the writer's all the same
+    beat->entity_id = entity_id;
+    beat->flags = flags;
+    uint32_t length = (uint32_t)sizeof(struct tt_HeartbeatHeader);
+    if ((flags & tt_HEARTBEAT_FLAG_MEASURE_TX) != 0) {
+        memcpy(datagram + length, &tx_us, sizeof(tx_us));
+        length += (uint32_t)sizeof(uint32_t);
+    }
+    struct tt_Header header = {.magic_value = NATIVE_MAGIC_VALUE, .version = tt_VERSION, .source = source};
+    EXPECT_TRUE(process_heartbeat(&node, &header, datagram, 0, length, PEER_IP, 8282));
+}
+
+// The reader's side of tt_HEARTBEAT_FLAG_MEASURE_TX: once a HEARTBEAT carried its send time, the block goes as struct
+// tt_AckNackMeasureEcho, its echo_last_us the newest send time to arrive - a HEARTBEAT's or a stamped fragment's -
+// while echo_tx_us, the round trip's, stays the newest stamped fragment's. A writer whose HEARTBEATs carry none gets
+// the 20-byte block as before. Mutants: the HEARTBEAT's time is not read; it replaces echo_tx_us.
+static void test_measure_reader_echoes_the_newest_send_time(void) {
+    create_adaptive(tt_RATE_CONTROL_ADAPTIVE_MEASURE);
+    receive_heartbeat(5, 0x77, (uint8_t)tt_HEARTBEAT_FLAG_MEASURE, 0);
+    struct tt_TrainRx* plain = train_rx_find(&node, 5, 0x77, false);
+    EXPECT_TRUE(plain != NULL && plain->measure && !plain->m_hb_tx);
+    EXPECT_EQ_U32(sizeof(struct tt_AckNackMeasure), (uint32_t)measure_rx_length(plain));
+
+    receive_heartbeat(6, 0x78, (uint8_t)(tt_HEARTBEAT_FLAG_MEASURE | tt_HEARTBEAT_FLAG_MEASURE_TX), 1000U);
+    struct tt_TrainRx* slot = train_rx_find(&node, 6, 0x78, false);
+    EXPECT_TRUE(slot != NULL && slot->measure && slot->m_hb_tx);
+    EXPECT_EQ_U32(sizeof(struct tt_AckNackMeasureEcho), (uint32_t)measure_rx_length(slot));
+    test_mock_now += tt_MILLISECOND;
+    measure_rx_note(&node, 6, 0x78, true, 2000U, 1468U); // a stamped fragment sent later
+    struct tt_AckNackMeasureEcho block;
+    memset(&block, 0, sizeof(block));
+    measure_rx_fill(slot, &block.measure);
+    EXPECT_EQ_U32(sizeof(struct tt_AckNackMeasureEcho), block.measure.length);
+    EXPECT_EQ_U32(2000U, block.measure.echo_tx_us);
+    EXPECT_EQ_U32(2000U, block.echo_last_us);
+    receive_heartbeat(6, 0x78, (uint8_t)(tt_HEARTBEAT_FLAG_MEASURE | tt_HEARTBEAT_FLAG_MEASURE_TX), 3000U);
+    memset(&block, 0, sizeof(block));
+    measure_rx_fill(slot, &block.measure);
+    EXPECT_EQ_U32(2000U, block.measure.echo_tx_us); // the HEARTBEAT is no round trip sample
+    EXPECT_EQ_U32(3000U, block.echo_last_us);
+    EXPECT_EQ_U32(tt_ACKNACK_MEASURE_NONE, block.measure.q_floor_8us); // nor data: no queue, no units
+    EXPECT_EQ_U32(0, block.measure.rx_units);
+    destroy_adaptive();
+}
+
+// The writer reads the 24-byte block as it reads the 20-byte one; a block that claims 24 bytes without them is not
+// read.
+static void test_measure_echo_block_read_from_an_acknack(void) {
+    create_adaptive(tt_RATE_CONTROL_ADAPTIVE_MEASURE);
+    publish_and_send();
+    uint8_t datagram[sizeof(struct tt_AckNackHeader) + sizeof(uint64_t) + sizeof(struct tt_AckNackMeasureEcho)];
+    memset(datagram, 0, sizeof(datagram));
+    struct tt_AckNackHeader* acknack = (struct tt_AckNackHeader*)datagram;
+    acknack->endpoint_id = pub.endpoint.id;
+    acknack->entity_id = pub.endpoint.entity_id;
+    acknack->sender_entity_id = PEER_ENTITY;
+    acknack->seq_no = pub.seq_no + 1U;
+    acknack->bitmap_words = 1;
+    struct tt_AckNackMeasureEcho* block =
+        (struct tt_AckNackMeasureEcho*)(datagram + sizeof(struct tt_AckNackHeader) + sizeof(uint64_t));
+    block->measure.kind = tt_ACKNACK_MEASURE_KIND;
+    block->measure.length = sizeof(struct tt_AckNackMeasureEcho);
+    block->measure.rx_units = 40;
+    block->measure.rx_span_us = 100000U;
+    block->echo_last_us = 1234U;
+    struct tt_Header header = {.magic_value = NATIVE_MAGIC_VALUE, .version = tt_VERSION, .source = PEER_ID};
+    EXPECT_TRUE(process_acknack(&node, &header, datagram, 0, (uint32_t)sizeof(datagram), PEER_IP, 8282));
+    const struct tt_PeerAck* ack = find_peer_ack(&pub, PEER_ID, PEER_ENTITY);
+    EXPECT_TRUE(ack != NULL && ack->measure_capable);
+    EXPECT_EQ_U64(1, node.rate[0].measure_blocks);
+    EXPECT_TRUE(process_acknack(&node, &header, datagram, 0, (uint32_t)sizeof(datagram) - 4U, PEER_IP, 8282));
+    EXPECT_EQ_U64(1, node.rate[0].measure_blocks);
+    destroy_adaptive();
+}
+
 static const struct tt_Peer repair_peer = {.context_id = PEER_ID, .ip = PEER_IP, .port = 8282};
 
 // Runs the scheduler's entries due up to `until` on the mock clock.
@@ -1756,6 +1880,9 @@ int main(void) {
     test_measure_rule_b_probes_a_held_low_rate();
     test_measure_falls_back_without_blocks();
     test_measure_rate_counts_the_intervals_of_a_block();
+    test_measure_heartbeats_carry_their_send_time();
+    test_measure_reader_echoes_the_newest_send_time();
+    test_measure_echo_block_read_from_an_acknack();
     test_a_refused_repair_waits_for_room_and_goes_once();
     test_a_waiting_repair_answered_meanwhile_is_not_sent_twice();
     test_a_refused_repair_off_an_adaptive_link_is_left_to_the_reader();
