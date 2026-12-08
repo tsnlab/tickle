@@ -1490,85 +1490,113 @@ struct n2_model {
     uint64_t up_ms;
     uint32_t max_queue;
 };
-static struct n2_model n2_blockage_model(uint32_t recover_ms, uint32_t backlog) {
-    enum { WIRE = 1538, ONE_WAY_MS = 8, QUEUE = 500, FLIGHT = 4096 };
+
+#define N2_WIRE 1538U
+#define N2_ONE_WAY_NS (8U * MS_NS)
+#define N2_QUEUE 500U
+#define N2_FLIGHT 4096U
+#define N2_BLOCKS 64U
+
+struct n2_sim {
     struct ap_pacer ap;
-    uint64_t t0 = 20U * tt_SECOND;
-    measure_cruise(&ap, t0, 5200ULL * 1000U, 3900ULL * 1000U);
-    ap_filter_reset(&ap.rtt, 17U * MS_NS, t0);
-    ap.draining = true;
-    ap_note_cut(&ap, 204U * MBIT, true);
-    uint64_t arrive[FLIGHT]; // reader arrival time of each repair, by send order
-    uint32_t sent = 0;
-    uint32_t served = 0; // datagrams the link has carried
-    uint32_t arrived = 0;
-    uint64_t next_send = t0;
-    uint64_t link_free = t0; // when the link finishes what it holds
-    uint64_t depart[FLIGHT]; // when each left the link
-    uint64_t blk_bits = 0;
-    uint32_t blk_units = 0;
-    uint64_t blk_first = 0;
-    uint64_t blk_last = 0;
-    uint64_t pending_at[64];
-    uint64_t pending_bits[64];
-    uint32_t pending_units[64];
-    uint64_t pending_span[64];
-    uint32_t pending_n = 0;
-    struct n2_model out = {0, UINT64_MAX, 0};
-    for (uint64_t now = t0; now < t0 + (5U * tt_SECOND) && arrived < backlog; now += 100ULL * 1000U) { // 0.1 ms steps
-        uint64_t link_bps = now - t0 < (uint64_t)recover_ms * MS_NS ? 5200ULL * 1000U : 200U * MBIT;
-        while (sent < backlog && sent < FLIGHT && now >= next_send) {
-            uint32_t queued = sent - served;
-            ap_note_send(&ap, now, WIRE, true);
-            if (queued < QUEUE) {
-                uint64_t start = link_free > now ? link_free : now;
-                link_free = start + ((uint64_t)WIRE * 8U * tt_SECOND / link_bps);
-                depart[sent] = link_free;
-                arrive[sent] = link_free + (ONE_WAY_MS * MS_NS);
-                sent++;
-            } // a full queue drops it: sent again at once (not reached at these rates)
-            out.max_queue = queued + 1U > out.max_queue ? queued + 1U : out.max_queue;
-            next_send += (uint64_t)WIRE * 8U * tt_SECOND / ap.rate_bps;
-            if (next_send < now) {
-                next_send = now;
-            }
+    uint64_t t0;
+    uint64_t recover_ns;
+    uint32_t backlog;
+    uint64_t depart[N2_FLIGHT]; // when each repair left the link, by send order
+    uint32_t sent;
+    uint32_t served;
+    uint32_t arrived;
+    uint64_t next_send;
+    uint64_t link_free;
+    uint64_t blk_bits; // the reader's block being filled
+    uint32_t blk_units;
+    uint64_t blk_first;
+    uint64_t blk_last;
+    uint64_t pend_at[N2_BLOCKS]; // blocks on their way to the writer
+    uint64_t pend_bits[N2_BLOCKS];
+    uint32_t pend_units[N2_BLOCKS];
+    uint64_t pend_span[N2_BLOCKS];
+    uint32_t pend_n;
+    struct n2_model out;
+};
+
+// The writer: each repair the pacer allows goes into the link's queue (paced at the link's rate from when it is free).
+static void n2_send(struct n2_sim* sim, uint64_t now) {
+    uint64_t link_bps = now - sim->t0 < sim->recover_ns ? 5200ULL * 1000U : 200U * MBIT;
+    while (sim->sent < sim->backlog && sim->sent < N2_FLIGHT && now >= sim->next_send) {
+        uint32_t queued = sim->sent - sim->served;
+        EXPECT_TRUE(queued < N2_QUEUE); // a full queue would drop it: not reached at these rates
+        ap_note_send(&sim->ap, now, N2_WIRE, true);
+        sim->link_free = ap_max_u64(sim->link_free, now) + ((uint64_t)N2_WIRE * 8U * tt_SECOND / link_bps);
+        sim->depart[sim->sent++] = sim->link_free;
+        sim->out.max_queue = ap_max_u64(sim->out.max_queue, queued + 1U);
+        sim->next_send = ap_max_u64(now, sim->next_send + ((uint64_t)N2_WIRE * 8U * tt_SECOND / sim->ap.rate_bps));
+    }
+}
+
+// The link and the reader: what left the link arrives one way later, into the reader's block, sent every 10 ms.
+static void n2_receive(struct n2_sim* sim, uint64_t now) {
+    while (sim->served < sim->sent && sim->depart[sim->served] <= now) {
+        sim->served++;
+    }
+    while (sim->arrived < sim->served && sim->depart[sim->arrived] + N2_ONE_WAY_NS <= now) {
+        uint64_t at = sim->depart[sim->arrived] + N2_ONE_WAY_NS;
+        sim->blk_first = sim->blk_units == 0 ? at : sim->blk_first;
+        sim->blk_last = at;
+        sim->blk_bits += (uint64_t)N2_WIRE * 8U;
+        sim->blk_units++;
+        sim->arrived++;
+        sim->out.done_ms = (now - sim->t0) / MS_NS;
+    }
+    if ((now - sim->t0) % (10U * MS_NS) != 0 || sim->blk_units == 0 || sim->pend_n == N2_BLOCKS) {
+        return;
+    }
+    uint32_t i = sim->pend_n++;
+    sim->pend_at[i] = now + N2_ONE_WAY_NS;
+    sim->pend_bits[i] = sim->blk_bits;
+    sim->pend_units[i] = sim->blk_units;
+    sim->pend_span[i] = sim->blk_last - sim->blk_first;
+    sim->blk_bits = 0;
+    sim->blk_units = 0;
+}
+
+// The writer reads the blocks that have come back.
+static void n2_feedback(struct n2_sim* sim, uint64_t now) {
+    while (sim->pend_n != 0 && sim->pend_at[0] <= now) {
+        ap_note_measure(&sim->ap, now, UINT64_MAX, sim->pend_bits[0], sim->pend_units[0], sim->pend_span[0], 0);
+        sim->pend_n--;
+        memmove(&sim->pend_at[0], &sim->pend_at[1], sim->pend_n * sizeof(sim->pend_at[0]));
+        memmove(&sim->pend_bits[0], &sim->pend_bits[1], sim->pend_n * sizeof(sim->pend_bits[0]));
+        memmove(&sim->pend_units[0], &sim->pend_units[1], sim->pend_n * sizeof(sim->pend_units[0]));
+        memmove(&sim->pend_span[0], &sim->pend_span[1], sim->pend_n * sizeof(sim->pend_span[0]));
+    }
+}
+
+static struct n2_model n2_blockage_model(uint32_t recover_ms, uint32_t backlog) {
+    static struct n2_sim sim;
+    memset(&sim, 0, sizeof(sim));
+    sim.t0 = 20U * tt_SECOND;
+    sim.recover_ns = (uint64_t)recover_ms * MS_NS;
+    sim.backlog = backlog;
+    sim.next_send = sim.t0;
+    sim.link_free = sim.t0;
+    sim.out.up_ms = UINT64_MAX;
+    measure_cruise(&sim.ap, sim.t0, 5200ULL * 1000U, 3900ULL * 1000U);
+    ap_filter_reset(&sim.ap.rtt, 17U * MS_NS, sim.t0);
+    sim.ap.draining = true;
+    ap_note_cut(&sim.ap, 204U * MBIT, true);
+    for (uint64_t now = sim.t0; now < sim.t0 + (5U * tt_SECOND) && sim.arrived < backlog; now += 100ULL * 1000U) {
+        n2_send(&sim, now); // 0.1 ms steps
+        n2_receive(&sim, now);
+        n2_feedback(&sim, now);
+        if ((now - sim.t0) % (100U * MS_NS) == 0 && now != sim.t0) {
+            ap_end_round(&sim.ap, now);
         }
-        while (served < sent && depart[served] <= now) {
-            served++;
-        }
-        while (arrived < served && arrive[arrived] <= now) {
-            blk_first = blk_units == 0 ? arrive[arrived] : blk_first;
-            blk_last = arrive[arrived];
-            blk_bits += (uint64_t)WIRE * 8U;
-            blk_units++;
-            arrived++;
-            out.done_ms = (now - t0) / MS_NS;
-        }
-        if ((now - t0) % (10U * MS_NS) == 0 && blk_units != 0 && pending_n < 64U) {
-            pending_at[pending_n] = now + (ONE_WAY_MS * MS_NS);
-            pending_bits[pending_n] = blk_bits;
-            pending_units[pending_n] = blk_units;
-            pending_span[pending_n] = blk_last > blk_first ? blk_last - blk_first : 0;
-            pending_n++;
-            blk_bits = 0;
-            blk_units = 0;
-        }
-        while (pending_n != 0 && pending_at[0] <= now) {
-            ap_note_measure(&ap, now, UINT64_MAX, pending_bits[0], pending_units[0], pending_span[0], 0);
-            memmove(&pending_at[0], &pending_at[1], (pending_n - 1U) * sizeof(pending_at[0]));
-            memmove(&pending_bits[0], &pending_bits[1], (pending_n - 1U) * sizeof(pending_bits[0]));
-            memmove(&pending_units[0], &pending_units[1], (pending_n - 1U) * sizeof(pending_units[0]));
-            memmove(&pending_span[0], &pending_span[1], (pending_n - 1U) * sizeof(pending_span[0]));
-            pending_n--;
-        }
-        if ((now - t0) % (100U * MS_NS) == 0 && now != t0) {
-            ap_end_round(&ap, now);
-        }
-        if (out.up_ms == UINT64_MAX && now - t0 >= (uint64_t)recover_ms * MS_NS && ap.rate_bps >= 100U * MBIT) {
-            out.up_ms = (now - t0) / MS_NS - recover_ms;
+        if (sim.out.up_ms == UINT64_MAX && now - sim.t0 >= sim.recover_ns && sim.ap.rate_bps >= 100U * MBIT) {
+            sim.out.up_ms = (now - sim.t0) / MS_NS - recover_ms;
         }
     }
-    return out;
+    return sim.out;
 }
 
 // The model of N2 sample 33: the rate is back over 100 Mbit/s within 20 round trips (340 ms) of the link's return and
