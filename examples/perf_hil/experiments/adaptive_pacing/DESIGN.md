@@ -1501,11 +1501,15 @@ The steps:
 - by 2 x on the first reading that shows the last step carried;
 - never past where the cut began.
 
+Only after a deep cut: BtlBw went under a quarter of where the cut began (`AP_UP_DEEP_CUT_DIV`), and the climb stays allowed while it raises the rate past that quarter. N2's blockage (204 -> 5.2 Mbit/s) is deep. A step of the link's own, P6's or P5's 30 -> 10, is not, and gets no climb (see "The first A/B" below).
+
 A reading within RTprop and a reading's span of a step judges nothing, because it also times what went before the step. The first reading after that which falls under the step ends the climb and forgets the cut: the link is there. A receiver-queue trip ends it too. Until its readings come, a step holds against the rate the round would set (`ap_cruise_round()`).
 
 **Why ProbeBW's steps and not START again.** START doubles every round until three rounds in a row do not grow. On N4's 200-datagram queue and M2's drops after a real rate fall, that is three rounds at up to twice the link: a full queue and the losses it brings. A round in a repair phase can also last 600 ms, so START would also be slow. The climb is judged per reading (every ACKNACK interval with 16 units and 20 ms of arrivals), not per round, so a real drop costs at most one step's queue. In the unit test of a 4 Mbit/s link cut from 200, that is one step of 1.25 x, then it stops.
 
 **Default and other settings.** Everything is under `tt_LARGE_SAMPLES`, and the climb acts only on a measuring link. Plain ADAPTIVE and every other setting run as before; the ETHERNET object is byte for byte the same.
+
+**The first A/B** (`wtc_ab_probe_20261208`, the climb after any cut, against echo; WIRE_AB_2026-12-05.md section 13): N2 1 MiB p99 / max fell ~100 ms (1,859 -> 1,751), but the cells with steps of the link's own lost more: P6 2.5 x the receiver-queue trips (82.5 against 32.5 a run) and 19 % more resends, P5a +15 % resends and a p99 / max of 988 / 1,483 against 924 / 1,292, S2 a p99 / max of 2,832 / 3,039 against 2,610 / 2,667. There a step goes over the new link before the receiver's queue shows the drop and ends in a trip, 11-30 climbs a run. Hence the deep-cut condition.
 
 **Counter (RESULT):** `measure_up_steps` (`ap_pacer.m_up_steps`).
 
@@ -1513,6 +1517,7 @@ A reading within RTprop and a reading's span of a step judges nothing, because i
 - `test_measure_climbs_back_after_a_cut`: 4 -> 200 Mbit/s in at most 16 blocks of 50 ms on a 41 ms path, never past 200, and the cut is then forgotten.
 - `test_measure_climb_stops_on_a_real_drop`: at most one step.
 - `test_measure_climb_needs_room_and_a_cut`: no climb when application-limited in bursts, with a known receiver queue, or without a cut. A trip records the cut and ends a climb, also one that cuts nothing.
+- `test_measure_climb_needs_a_deep_cut`: no step after a cut from 30 to 10 Mbit/s, on a 10 or a 30 Mbit/s link, nor from exactly 4 x; a cut from 41 to 10 climbs to 41.
 - `test_measure_climb_n2_blockage_model`, a model of #33 (17 ms path; 5.2 then 200 Mbit/s; queue 500; repairs unstamped; rounds every 100 ms):
   - 260 repairs are through 148 ms after the link's return, against 385 without the climb;
   - with 3,000 repairs the rate passes 100 Mbit/s 258 ms (15 RTTs) after the return; without the climb it never does;
@@ -1528,4 +1533,5 @@ Each test fails on one of its mutants:
 - the trip not recording the cut;
 - the step not held at the round's end;
 - no straddle skip;
-- the step not judged by the reading.
+- the step not judged by the reading;
+- the climb after any cut.

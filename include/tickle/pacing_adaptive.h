@@ -159,6 +159,7 @@
 #define AP_SHARE_LOSS_MAX_PPM 50000U // the loss-aware share reads at most this much loss (100 / 0.95 = 105 %)
 #define AP_UP_KEEP_READINGS 2U       // the climb (ap_measure_up()): readings that kept up before its first step
 #define AP_UP_HOLD_RTPROPS 2U        // a step holds against the round's rate this many RTprop and two readings' spans
+#define AP_UP_DEEP_CUT_DIV 4U        // the climb only after a deep cut: BtlBw under where it began over this
 #define AP_RTT_OUTLIER_X \
     16U // and so is one above this many times the estimate, once there are three (a queue of a few times the path
         // is the signal the queue guard reads and stays)
@@ -284,6 +285,7 @@ struct ap_pacer {
     // the rate the climb has stepped to and until when it holds, readings in a row that kept
     // up, the bytes sent and the rate and time at the latest reading, when the newest stamped block came, and steps.
     uint64_t m_cut_from_bps;
+    bool m_cut_deep; // BtlBw went under m_cut_from_bps / AP_UP_DEEP_CUT_DIV since the cut began
     uint64_t m_up_bps;
     uint64_t m_up_until_ns;
     uint32_t m_up_kept;
@@ -575,6 +577,9 @@ static inline void ap_check_stall(struct ap_pacer* ctl, uint64_t now) {
 // A guard is about to cut BtlBw from `from_bps`: the climb (ap_measure_up()) may take the rate back up to it. A queue
 // guard's cut also ends a climb under way - the queue is the link's answer to it.
 static inline void ap_note_cut(struct ap_pacer* ctl, uint64_t from_bps, bool queue) {
+    if (ctl->m_cut_from_bps == 0) {
+        ctl->m_cut_deep = false; // a new cut: deep only if BtlBw goes deep under it
+    }
     ctl->m_cut_from_bps = ap_max_u64(ctl->m_cut_from_bps, from_bps);
     if (queue) {
         ctl->m_up_bps = 0;
@@ -1549,7 +1554,13 @@ static inline void ap_measure_up(struct ap_pacer* ctl, uint64_t now, uint64_t rx
     if (ctl->m_cut_from_bps != 0 && ctl->rate_bps >= ctl->m_cut_from_bps) {
         ctl->m_cut_from_bps = 0; // regained
     }
-    if (first || ctl->state != AP_CRUISE || ctl->m_cut_from_bps == 0 || rate0 == 0) {
+    if (ctl->m_cut_from_bps != 0 && ap_btlbw_bps(ctl) * AP_UP_DEEP_CUT_DIV < ctl->m_cut_from_bps) {
+        ctl->m_cut_deep = true; // held while the climb raises the rate past the cut's quarter
+    }
+    // Only after a deep cut (N2's blockage, 204 -> 5.2 Mbit/s): after a step of the link's own (P6's 30 -> 10) a climb
+    // steps over the new link before the receiver's queue shows it, and ends in a trip (wtc_ab_probe_20261208: P6 2.5 x
+    // the trips, P5a +15 % resends, S2's tail +200 ms; WIRE_AB_2026-12-05.md section 13).
+    if (first || ctl->state != AP_CRUISE || ctl->m_cut_from_bps == 0 || !ctl->m_cut_deep || rate0 == 0) {
         ctl->m_up_kept = 0;
         return;
     }

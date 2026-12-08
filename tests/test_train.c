@@ -1599,6 +1599,38 @@ static struct n2_model n2_blockage_model(uint32_t recover_ms, uint32_t backlog) 
     return sim.out;
 }
 
+// A step of the link's own (P6: 30 -> 10 Mbit/s): the cut left BtlBw a third of where it began, not under a quarter, so
+// no climb - not over the 10 Mbit/s link, nor back to 30 if the link comes back (the rounds' probes find that). A cut
+// from just over 4 x does climb, and the deep cut stays deep while the climb raises the rate; a later shallow cut is
+// judged on its own. Mutants: the climb after any cut (one step over the 10 Mbit/s link, more back to 30); deep not
+// held (the climb stops at 10.25); deep not forgotten at a new cut.
+static void test_measure_climb_needs_a_deep_cut(void) {
+    struct ap_pacer ap;
+    uint64_t now = 20U * tt_SECOND;
+    measure_cruise(&ap, now, 10U * MBIT, 10U * MBIT);
+    ap_note_cut(&ap, 30U * MBIT, true);
+    EXPECT_EQ_U64(0, climb_blocks(&ap, &now, 10U * MBIT, 100U, false, 20));
+    EXPECT_EQ_U64(10U * MBIT, ap.rate_bps);
+    EXPECT_EQ_U64(0, climb_blocks(&ap, &now, 30U * MBIT, 100U, false, 20));
+    measure_cruise(&ap, now, 10U * MBIT, 10U * MBIT);
+    ap_note_cut(&ap, 40U * MBIT, true); // exactly 4 x: not deep
+    EXPECT_EQ_U64(0, climb_blocks(&ap, &now, 40U * MBIT, 100U, false, 20));
+    measure_cruise(&ap, now, 10U * MBIT, 10U * MBIT);
+    ap_note_cut(&ap, 41U * MBIT, true);
+    for (uint32_t i = 0; i < 20U; i++) {
+        climb_blocks(&ap, &now, 41U * MBIT, 100U, false, 1);
+        ap_filter_reset(&ap.bw, ap.rate_bps, ap.rounds); // the rounds' delivery follows the climb
+    }
+    EXPECT_EQ_U64(41U * MBIT, ap.rate_bps); // climbed all the way: deep held past BtlBw 10.25
+    EXPECT_EQ_U64(0, ap.m_cut_from_bps);
+    // A later shallow cut (41 -> 15) is judged on its own, not by the deep one before it.
+    uint64_t steps = ap.m_up_steps;
+    ap_filter_reset(&ap.bw, 15U * MBIT, ap.rounds);
+    ap.rate_bps = 15U * MBIT;
+    ap_note_cut(&ap, 41U * MBIT, true);
+    EXPECT_EQ_U64(steps, climb_blocks(&ap, &now, 41U * MBIT, 100U, false, 20));
+}
+
 // The model of N2 sample 33: the rate is back over 100 Mbit/s within 20 round trips (340 ms) of the link's return and
 // the repairs are through 300 ms after it, where at the cut rate they took 600 ms more (the trace: 3.9 Mbit/s for 598
 // ms); during the blockage the climb queues at most one step's worth. Mutant: no climb (the rate never comes back).
@@ -2189,6 +2221,7 @@ int main(void) {
     test_measure_climbs_back_after_a_cut();
     test_measure_climb_stops_on_a_real_drop();
     test_measure_climb_needs_room_and_a_cut();
+    test_measure_climb_needs_a_deep_cut();
     test_measure_climb_n2_blockage_model();
     test_measure_falls_back_without_blocks();
     test_measure_rate_counts_the_intervals_of_a_block();
