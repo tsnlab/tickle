@@ -2153,6 +2153,86 @@ static void test_a_lost_resend_at_the_acknack_base_goes_again(void) {
     destroy_adaptive();
 }
 
+// An ACKNACK naming `unit` alone, no block, read by process_acknack().
+static void named_acknack(uint32_t unit) {
+    uint8_t datagram[sizeof(struct tt_AckNackHeader) + sizeof(uint64_t)];
+    memset(datagram, 0, sizeof(datagram));
+    struct tt_AckNackHeader* acknack = (struct tt_AckNackHeader*)datagram;
+    acknack->endpoint_id = pub.endpoint.id;
+    acknack->entity_id = pub.endpoint.entity_id;
+    acknack->sender_entity_id = PEER_ENTITY;
+    acknack->seq_no = unit;
+    acknack->bitmap_words = 1;
+    acknack->bitmap[0] = 1U;
+    struct tt_Header header = {.magic_value = NATIVE_MAGIC_VALUE, .version = tt_VERSION, .source = PEER_ID};
+    EXPECT_TRUE(process_acknack(&node, &header, datagram, 0, (uint32_t)sizeof(datagram), PEER_IP, 8282));
+}
+
+// The context's timers, due ones run, up to `until`; the clock ends there.
+static void run_timers_until(uint64_t until) {
+    for (uint32_t entries = 0; entries < 1000U; entries++) {
+        uint64_t next = 0;
+        bool has_next = false;
+        if (!sched_next_time(&node, &next) || next > until) {
+            break;
+        }
+        test_mock_now = next > test_mock_now ? next : test_mock_now;
+        (void)run_due_entry(&node, test_mock_now, &has_next, &next);
+    }
+    test_mock_now = until > test_mock_now ? until : test_mock_now;
+}
+
+// F2 (large_probe_heartbeat()): a resend on an ADAPTIVE_MEASURE link is followed a reorder window later by one
+// HEARTBEAT, stamped (its answer's echo shows the resend lost or not); two resends inside the window bring one; a link
+// that does not measure gets none, and resends every half window do not put it off. Mutants: not armed (none); no wait
+// (it goes with the resend); not limited (put off by each later resend).
+static void test_a_resend_is_followed_by_a_stamped_heartbeat(void) {
+    create_adaptive(tt_RATE_CONTROL_ADAPTIVE_MEASURE);
+    uint32_t first_seq = pub.seq_no + 1U;
+    publish_and_send();
+    uint64_t reo = ap_rtprop_ns(&node.rate[0].ap) / 4U;
+    reo = reo > LARGE_ECHO_REO_MIN_NS ? reo : LARGE_ECHO_REO_MIN_NS;
+    node.pacers[0].until_ns = test_mock_now;
+    uint64_t probes = node.large.measure_probe_heartbeats;
+    uint64_t resent = test_mock_now;
+    named_acknack(first_seq + 30U);
+    named_acknack(first_seq + 31U); // a second resend inside the window
+    EXPECT_TRUE(pub.large_probe_armed);
+    run_timers_until(resent + reo - 1U);
+    EXPECT_EQ_U64(probes, node.large.measure_probe_heartbeats); // not before the window
+    uint32_t mark = sent_n;
+    run_timers_until(resent + reo);
+    EXPECT_EQ_U64(probes + 1U, node.large.measure_probe_heartbeats);
+    bool stamped = false;
+    for (uint32_t i = mark; i < sent_n; i++) {
+        stamped =
+            stamped || (sent_log[i].kind == SENT_HEARTBEAT && (sent_log[i].flags & tt_HEARTBEAT_FLAG_MEASURE_TX) != 0);
+    }
+    EXPECT_TRUE(stamped);
+    run_timers_until(resent + (3U * reo));
+    EXPECT_EQ_U64(probes + 1U, node.large.measure_probe_heartbeats); // one for the two
+    // Resends every half window: one HEARTBEAT a window after the first, not put off by the ones after it.
+    reo = ap_rtprop_ns(&node.rate[0].ap) / 4U; // RTprop moved with the round trips of the requests
+    reo = reo > LARGE_ECHO_REO_MIN_NS ? reo : LARGE_ECHO_REO_MIN_NS;
+    resent = test_mock_now;
+    node.pacers[0].until_ns = test_mock_now;
+    named_acknack(first_seq + 40U);
+    run_timers_until(resent + (reo / 2U));
+    node.pacers[0].until_ns = test_mock_now;
+    named_acknack(first_seq + 41U);
+    run_timers_until(resent + reo + (reo / 4U)); // the mock clock moves a little at each read
+    EXPECT_EQ_U64(probes + 2U, node.large.measure_probe_heartbeats);
+    destroy_adaptive();
+    // Not on a link that does not measure.
+    create_adaptive(tt_RATE_CONTROL_ADAPTIVE);
+    first_seq = pub.seq_no + 1U;
+    publish_and_send();
+    node.pacers[0].until_ns = test_mock_now;
+    named_acknack(first_seq + 30U);
+    EXPECT_TRUE(!pub.large_probe_armed);
+    destroy_adaptive();
+}
+
 // The head's queue allowed for the sample (ap_note_head_burst()): S2's 4 Mbit/s, 41 ms path (target 41 / 4 ms), a
 // 64-datagram unpaced head (787 kbit: 197 ms of the link) in a 1 MiB sample (682 units: 2.1 s) at `t0` when `head`,
 // then blocks every 20 ms reading q_ms from `from_ms` to `until_ms`. Returns the queue trips; *first_ms the first one's
@@ -2288,6 +2368,7 @@ int main(void) {
     test_measure_the_head_is_noted_when_it_goes();
     test_an_echo_sent_after_a_resend_shows_it_lost();
     test_a_lost_resend_at_the_acknack_base_goes_again();
+    test_a_resend_is_followed_by_a_stamped_heartbeat();
     if (test_failures != 0) {
         printf("test_train: %d check(s) failed\n", test_failures);
         return 1;

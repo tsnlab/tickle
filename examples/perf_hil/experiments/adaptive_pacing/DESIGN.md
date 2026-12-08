@@ -1487,7 +1487,9 @@ The test fails when the rule is removed, when the window is dropped, when `echo_
 
 **F1, the base rule** (`large_base_lost()`). The unit at an ACKNACK's base is missing at the reader for certain. When it has a resend outstanding and the echo shows a send a reorder window after that resend, the resend was lost: the base counts as named and the echo rule resends it. Only the base: a unit left out above it may have arrived. Counter `measure_base_releases`.
 
-Test: `test_a_lost_resend_at_the_acknack_base_goes_again` (resent at an echo 40 ms after the resend, the reorder window being 22 ms; held at one inside the window, and when the base is below the unit). Mutants: the rule gone; the window not kept.
+**F2, a HEARTBEAT after a resend** (`large_probe_heartbeat()`). A resend on an ADAPTIVE_MEASURE link arms one stamped, non-FINAL HEARTBEAT (the end-of-sample one, `large_send_end_heartbeat()`) a reorder window later; at most one a reorder window (armed while none is). On a path that keeps order it reaches the reader after the repair, and the reader's answer echoes it, so F1 or the echo rule sees a lost resend about a round trip after it, not on the reader's backed-off timer. Counter `measure_probe_heartbeats`. Test: `test_a_resend_is_followed_by_a_stamped_heartbeat` (one stamped HEARTBEAT a window after two resends; none before it; none on an ADAPTIVE link that does not measure). Mutants: not armed; no wait; not limited.
+
+Test (F1): `test_a_lost_resend_at_the_acknack_base_goes_again` (resent at an echo 40 ms after the resend, the reorder window being 22 ms; held at one inside the window, and when the base is below the unit). Mutants: the rule gone; the window not kept.
 
 #### 30.5 The climb after a cut (research; WIRE_AB_2026-12-05.md section 11)
 

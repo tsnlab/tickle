@@ -685,8 +685,10 @@ struct tt_LargeState {
     // arrived (large_resend_due()).
     uint64_t measure_hb_stamped;
     uint64_t measure_echo_releases;
-    // ... and of those, the ones an ACKNACK's base showed lost without naming them (large_base_lost()).
+    // ... and of those, the ones an ACKNACK's base showed lost without naming them (large_base_lost()); and the
+    // HEARTBEATs sent a reorder window after a resend (large_probe_heartbeat()).
     uint64_t measure_base_releases;
+    uint64_t measure_probe_heartbeats;
 };
 #endif
 
@@ -3652,6 +3654,10 @@ struct tt_Publisher { // extends endpoint
     uint8_t large_head;
     uint8_t large_count;
     uint16_t large_blocked;
+    // ADAPTIVE_MEASURE: the HEARTBEAT a reorder window after a resend (large_probe_heartbeat(), tickle.c) is armed, and
+    // when the last went.
+    bool large_probe_armed;
+    uint64_t large_probe_ns;
 #endif
     // Hybrid transport (DESIGN.md section 8), after every older field so that none of them moved (tt_Context's end
     // says why). This Publisher's override of the context's large_fragmentation (tt_LARGE_FRAGMENTATION_INHERIT, the

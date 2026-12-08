@@ -13105,6 +13105,7 @@ static void large_drop_oldest(struct tt_Context* node, struct tt_Publisher* pub)
 #if tt_LARGE_END_HEARTBEAT
 static void large_ack_chase(struct tt_Context* node, uint64_t time, void* param);
 #endif
+static void large_probe_heartbeat(struct tt_Context* node, uint64_t time, void* param);
 
 static void large_release_publisher(struct tt_Context* node, struct tt_Publisher* pub) {
     large_cursor_stop(node, pub);
@@ -13119,6 +13120,10 @@ static void large_release_publisher(struct tt_Context* node, struct tt_Publisher
         pub->large_ack_armed = false;
     }
 #endif
+    if (pub->large_probe_armed) {
+        tt_Context_unschedule(node, large_probe_heartbeat, pub);
+        pub->large_probe_armed = false;
+    }
     while (pub->large_count != 0) {
         large_drop_oldest(node, pub);
     }
@@ -14077,6 +14082,34 @@ static void large_ack_chase(struct tt_Context* node, uint64_t time, void* param)
 }
 #endif
 
+// F2 (research, DESIGN.md 30.6): a HEARTBEAT a reorder window after a resend, on an ADAPTIVE_MEASURE link. At a
+// sample's tail no data follows a repair, and the HEARTBEATs were 100 ms apart or more (the ack chase's backoff): the
+// reader's next request then echoed a send from before the resend, and the writer held a lost resend for its timeout or
+// the reader's next, backed-off, request (all 1,524 held decisions of wtc_taildiag_20261209). This one reaches the
+// reader after the repair on a path that keeps order; its answer echoes it, so the echo rule (large_resend_due()) or
+// the base rule (large_base_lost()) sees a lost resend about a round trip after it. At most one a reorder window: armed
+// while none is, and it goes a window after the arming.
+static void large_probe_heartbeat(struct tt_Context* node, uint64_t time, void* param) {
+    struct tt_Publisher* pub = (struct tt_Publisher*)param;
+    pub->large_probe_armed = false;
+    pub->large_probe_ns = time;
+    if (!pub->reliable || !large_unacknowledged(pub)) {
+        return;
+    }
+    node->large.measure_probe_heartbeats++;
+    large_send_end_heartbeat(node, pub);
+}
+
+static void large_arm_probe_heartbeat(struct tt_Context* node, struct tt_Publisher* pub, const struct tt_Peer* target) {
+    uint8_t link = pace_link(node, target->ip);
+    if (!node->pacing || !node->rate[link].measure || pub->large_probe_armed) {
+        return;
+    }
+    uint64_t reo = ap_rtprop_ns(&node->rate[link].ap) / 4U;
+    reo = reo > LARGE_ECHO_REO_MIN_NS ? reo : LARGE_ECHO_REO_MIN_NS;
+    pub->large_probe_armed = tt_Context_schedule(node, tt_get_ns() + reo, large_probe_heartbeat, pub);
+}
+
 static void large_end_heartbeat(struct tt_Context* node, struct tt_Publisher* pub) {
 #if tt_LARGE_END_HEARTBEAT
     if (!pub->reliable || publisher_unmatched(pub)) {
@@ -14469,6 +14502,9 @@ static void large_deferred_resume(struct tt_Context* node, uint64_t time, void* 
             break;
         }
         node->large.requeued_sent += pub->retransmitted - sent_before;
+        if (pub->retransmitted != sent_before) {
+            large_arm_probe_heartbeat(node, pub, &tos[i]); // F2
+        }
     }
     for (; i < count && cursor->deferred_count < tt_LARGE_DEFERRED_REPAIRS; i++) {
         uint32_t idx = cursor->deferred_count++;
@@ -24499,9 +24535,15 @@ static bool process_acknack(struct tt_Context* node, struct tt_Header* header, u
             node->large.acknack_order = &large_order;
         }
 #endif
+#if tt_LARGE_SAMPLES
+        uint64_t resent_before = pub->retransmitted;
+#endif
         retransmit_reliable_samples(node, pub, cache, depth, seq_no, bitmap, bitmap_words, &target);
 #if tt_LARGE_SAMPLES
         node->large.acknack_order = NULL;
+        if (pub->large_count != 0 && pub->retransmitted != resent_before) {
+            large_arm_probe_heartbeat(node, pub, &target); // F2
+        }
 #endif
     }
 
