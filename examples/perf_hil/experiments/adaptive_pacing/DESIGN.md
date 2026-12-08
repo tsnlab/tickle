@@ -1489,6 +1489,20 @@ The test fails when the rule is removed, when the window is dropped, when `echo_
 
 **F2, a HEARTBEAT after a resend** (`large_probe_heartbeat()`). A resend on an ADAPTIVE_MEASURE link arms one stamped, non-FINAL HEARTBEAT (the end-of-sample one, `large_send_end_heartbeat()`) a reorder window later; at most one a reorder window (armed while none is). On a path that keeps order it reaches the reader after the repair, and the reader's answer echoes it, so F1 or the echo rule sees a lost resend about a round trip after it, not on the reader's backed-off timer. Counter `measure_probe_heartbeats`. Test: `test_a_resend_is_followed_by_a_stamped_heartbeat` (one stamped HEARTBEAT a window after two resends; none before it; none on an ADAPTIVE link that does not measure). Mutants: not armed; no wait; not limited.
 
+**Model** (`test_the_n4_r7_tail_chain_model`): r7 fmtu sample 36's chain. The writer is the real one (`process_acknack()`, its timers). The reader is modelled as the traces show it:
+- it names the unit on a retry timer of 100 ms, doubling to 400;
+- it answers a stamped HEARTBEAT 15 ms after it, base only within 300 ms of naming the unit;
+- the path is 20 ms each way.
+
+Results (unit through after the first request):
+
+| resends lost | F1 + F2 | F1 alone | F2 alone | neither |
+|---|---|---|---|---|
+| 1 | 97 ms | 106 ms | 140 ms | 140 ms |
+| 4 | 402 ms | 402 ms | 1,102 ms | 1,102 ms (the rig: 1,099 ms) |
+
+In the model F1 carries it: the ack chase's stamped HEARTBEATs (at most 100 ms apart) already give a fresh echo. F2 shortens one lost resend by ~9 ms. On the rig the echoes were older than the resends in every held decision, so the A/B decides F2's share.
+
 Test (F1): `test_a_lost_resend_at_the_acknack_base_goes_again` (resent at an echo 40 ms after the resend, the reorder window being 22 ms; held at one inside the window, and when the base is below the unit). Mutants: the rule gone; the window not kept.
 
 #### 30.5 The climb after a cut (research; WIRE_AB_2026-12-05.md section 11)

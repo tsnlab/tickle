@@ -2233,6 +2233,182 @@ static void test_a_resend_is_followed_by_a_stamped_heartbeat(void) {
     destroy_adaptive();
 }
 
+// N4 128 KiB r7 fmtu sample 36 (wtc_taildiag_20261209; WIRE_AB_2026-12-05.md section 14) as a model: the sample's
+// last unit, its first `lost` resends dropped, on a path 20 ms each way. The writer is the real one (process_acknack(),
+// its timers); the reader is modelled as the traces show it: it names the unit on its retry timer, 100 ms after the
+// last retry and doubling (karn_stall, at most 400 ms); it answers a stamped HEARTBEAT 15 ms after it, leaving the unit
+// out (base only) when it named it within its repair transit time (300 ms: r7 AUTO sample 41 left it out 283 ms after
+// naming it), naming it otherwise; and echoes the newest stamped HEARTBEAT. Gives the ms from the first request to the
+// unit's arrival (UINT64_MAX: not within 3 s).
+#define R36_ONE_WAY_NS (20U * MS_NS)
+#define R36_QUEUE 64U
+struct r36_flight {
+    uint64_t at_ns; // arrival
+    uint8_t kind;   // SENT_FRAGMENT or SENT_HEARTBEAT to the reader; 1 (named) or 0 (base only) to the writer
+    uint32_t tx_us; // a HEARTBEAT's stamp; an ACKNACK's echo
+};
+struct r36_sim {
+    uint32_t unit;
+    uint32_t lost;
+    uint32_t copies; // resends of the unit that reached the link
+    uint32_t seen;   // sent_log entries read
+    uint64_t done_ns;
+    uint32_t hb_tx_us;  // the reader: the newest stamped HEARTBEAT it received
+    uint64_t named_ns;  // ... when it last named the unit
+    uint64_t retry_ns;  // ... when its retry timer last asked
+    uint32_t karn;      // ... retries in a row
+    uint64_t answer_ns; // ... a HEARTBEAT's answer due (0: none)
+    struct r36_flight to_reader[R36_QUEUE];
+    uint32_t to_reader_n;
+    struct r36_flight to_writer[R36_QUEUE];
+    uint32_t to_writer_n;
+};
+
+static void r36_push(struct r36_flight* queue, uint32_t* count, struct r36_flight flight) {
+    if (*count < R36_QUEUE) {
+        queue[(*count)++] = flight;
+    }
+}
+
+// The first flight in `queue` due by `now`, taken out; false if none.
+static bool r36_pop(struct r36_flight* queue, uint32_t* count, uint64_t now, struct r36_flight* out) {
+    for (uint32_t i = 0; i < *count; i++) {
+        if (queue[i].at_ns <= now) {
+            *out = queue[i];
+            queue[i] = queue[--(*count)];
+            return true;
+        }
+    }
+    return false;
+}
+
+// What the writer sent since the last look goes on the link: its fragments (resends of the unit) and its stamped
+// HEARTBEATs.
+static void r36_writer_sent(struct r36_sim* sim) {
+    for (; sim->seen < sent_n; sim->seen++) {
+        const struct sent* entry = &sent_log[sim->seen];
+        bool stamped = entry->kind == SENT_HEARTBEAT && (entry->flags & tt_HEARTBEAT_FLAG_MEASURE_TX) != 0;
+        if (entry->kind == SENT_FRAGMENT || stamped) {
+            struct r36_flight flight = {entry->at_ns + R36_ONE_WAY_NS, entry->kind, stamped ? entry->seq_no : 0U};
+            r36_push(sim->to_reader, &sim->to_reader_n, flight);
+        }
+    }
+}
+
+static void r36_reader_asks(struct r36_sim* sim, uint64_t now, bool named) {
+    if (named) {
+        sim->named_ns = now;
+    }
+    struct r36_flight flight = {now + R36_ONE_WAY_NS, named ? 1U : 0U, sim->hb_tx_us};
+    r36_push(sim->to_writer, &sim->to_writer_n, flight);
+}
+
+static void r36_reader(struct r36_sim* sim, uint64_t now) {
+    struct r36_flight flight;
+    while (r36_pop(sim->to_reader, &sim->to_reader_n, now, &flight)) {
+        if (flight.kind == SENT_FRAGMENT) {
+            if (sim->copies++ >= sim->lost && sim->done_ns == 0) {
+                sim->done_ns = now;
+            }
+        } else {
+            sim->hb_tx_us = flight.tx_us;
+            sim->answer_ns = sim->answer_ns == 0 ? now + (15U * MS_NS) : sim->answer_ns;
+        }
+    }
+    if (sim->done_ns != 0) {
+        return;
+    }
+    if (sim->answer_ns != 0 && now >= sim->answer_ns) {
+        sim->answer_ns = 0;
+        r36_reader_asks(sim, now, now - sim->named_ns >= 300U * MS_NS);
+    }
+    uint64_t interval = (100U * MS_NS) << (sim->karn < 2U ? sim->karn : 2U);
+    if (now - sim->retry_ns >= interval) {
+        sim->retry_ns = now;
+        sim->karn++;
+        r36_reader_asks(sim, now, true);
+    }
+}
+
+// An ACKNACK with the unit at its base, named or not, echoing `echo_us`, read by the writer.
+static void r36_writer_reads(const struct r36_sim* sim, bool named, uint32_t echo_us) {
+    uint8_t datagram[sizeof(struct tt_AckNackHeader) + sizeof(uint64_t) + sizeof(struct tt_AckNackMeasureEcho)];
+    memset(datagram, 0, sizeof(datagram));
+    struct tt_AckNackHeader* acknack = (struct tt_AckNackHeader*)datagram;
+    acknack->endpoint_id = pub.endpoint.id;
+    acknack->entity_id = pub.endpoint.entity_id;
+    acknack->sender_entity_id = PEER_ENTITY;
+    acknack->seq_no = sim->unit;
+    acknack->bitmap_words = named ? 1U : 0U;
+    uint32_t words = named ? (uint32_t)sizeof(uint64_t) : 0U;
+    if (named) {
+        acknack->bitmap[0] = 1U;
+    }
+    struct tt_AckNackMeasureEcho* block =
+        (struct tt_AckNackMeasureEcho*)(datagram + sizeof(struct tt_AckNackHeader) + words);
+    block->measure.kind = tt_ACKNACK_MEASURE_KIND;
+    block->measure.length = sizeof(struct tt_AckNackMeasureEcho);
+    block->measure.q_floor_8us = tt_ACKNACK_MEASURE_NONE;
+    block->echo_last_us = echo_us;
+    struct tt_Header header = {.magic_value = NATIVE_MAGIC_VALUE, .version = tt_VERSION, .source = PEER_ID};
+    uint32_t length = (uint32_t)(sizeof(struct tt_AckNackHeader) + words + sizeof(struct tt_AckNackMeasureEcho));
+    node.pacers[0].until_ns = test_mock_now;
+    EXPECT_TRUE(process_acknack(&node, &header, datagram, 0, length, PEER_IP, 8282));
+}
+
+static void r36_writer(struct r36_sim* sim, uint64_t now) {
+    struct r36_flight flight;
+    while (r36_pop(sim->to_writer, &sim->to_writer_n, now, &flight)) {
+        r36_writer_reads(sim, flight.kind != 0U, flight.tx_us);
+    }
+    for (uint32_t entries = 0; entries < 64U; entries++) {
+        uint64_t next = 0;
+        bool has_next = false;
+        if (!sched_next_time(&node, &next) || next > now) {
+            break;
+        }
+        (void)run_due_entry(&node, now, &has_next, &next);
+    }
+}
+
+static uint64_t r36_model(uint32_t lost) {
+    static struct r36_sim sim;
+    memset(&sim, 0, sizeof(sim));
+    create_adaptive(tt_RATE_CONTROL_ADAPTIVE_MEASURE);
+    sim.unit = pub.seq_no + 1U + 30U;
+    sim.lost = lost;
+    publish_and_send();
+    struct tt_PeerAck* ack = find_peer_ack(&pub, PEER_ID, PEER_ENTITY);
+    EXPECT_TRUE(ack != NULL);
+    ack->repair_srtt_ns = 55U * (uint32_t)MS_NS; // the repair timeout of the trace, ~110 ms; no RACK (the last unit)
+    ack->repair_rack_rtt_ns = 0;
+    ack->repair_min_arrived_ns = 0;
+    sim.seen = sent_n;
+    uint64_t t0 = test_mock_now;
+    sim.retry_ns = t0;
+    r36_reader_asks(&sim, t0, true); // the original was lost: the first request
+    for (uint64_t now = t0; now < t0 + (3U * tt_SECOND) && sim.done_ns == 0; now += 100000U) {
+        test_mock_now = now > test_mock_now ? now : test_mock_now;
+        r36_writer(&sim, test_mock_now);
+        r36_writer_sent(&sim);
+        r36_reader(&sim, test_mock_now);
+    }
+    destroy_adaptive();
+    return sim.done_ns != 0 ? (sim.done_ns - t0) / MS_NS : UINT64_MAX;
+}
+
+// F1 + F2 on the chain of N4 r7 fmtu sample 36 (four resends lost in a row; 1,099 ms on the rig, the reader naming the
+// unit 103, 206 and 412 ms apart): each lost resend now costs a reorder window, a round trip and the reader's answer.
+// Mutants: F1 gone, F2 gone, both gone (the chain then runs on the reader's backed-off timer).
+static void test_the_n4_r7_tail_chain_model(void) {
+    uint64_t one = r36_model(1U);
+    uint64_t four = r36_model(4U);
+    printf("r36 model: unit through %llu ms after the first request with 1 resend lost, %llu ms with 4\n",
+           (unsigned long long)one, (unsigned long long)four);
+    EXPECT_TRUE(one <= 150U);
+    EXPECT_TRUE(four <= 450U);
+}
+
 // The head's queue allowed for the sample (ap_note_head_burst()): S2's 4 Mbit/s, 41 ms path (target 41 / 4 ms), a
 // 64-datagram unpaced head (787 kbit: 197 ms of the link) in a 1 MiB sample (682 units: 2.1 s) at `t0` when `head`,
 // then blocks every 20 ms reading q_ms from `from_ms` to `until_ms`. Returns the queue trips; *first_ms the first one's
@@ -2369,6 +2545,7 @@ int main(void) {
     test_an_echo_sent_after_a_resend_shows_it_lost();
     test_a_lost_resend_at_the_acknack_base_goes_again();
     test_a_resend_is_followed_by_a_stamped_heartbeat();
+    test_the_n4_r7_tail_chain_model();
     if (test_failures != 0) {
         printf("test_train: %d check(s) failed\n", test_failures);
         return 1;
