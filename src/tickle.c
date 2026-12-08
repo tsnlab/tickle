@@ -12368,6 +12368,12 @@ struct large_order {
     // repair round trip, min_RTT + min_RTT / 4 (tt_PeerAck.repair_min_arrived_ns; the same units, 0: none yet).
     bool adaptive;
     uint32_t rack_floor;
+    // ADAPTIVE_MEASURE (WIRE_AB_2026-12-05.md section 10): when the newest send the reader's block echoes went (the
+    // same units), and by how much a resend must precede it to be shown lost - the reorder window, max(1 ms, RTprop /
+    // 4).
+    bool echo;
+    uint32_t echo_at;
+    uint32_t echo_reo;
 };
 
 // The bit positions (from the ACKNACK's seq_no) of its lowest and highest request; false when it names nothing.
@@ -12583,6 +12589,45 @@ static void large_order_begin(struct tt_Context* node, struct tt_Publisher* pub,
     }
 }
 
+// The reorder window's least (large_order_echo()).
+#define LARGE_ECHO_REO_MIN_NS tt_MILLISECOND
+
+// ADAPTIVE_MEASURE: what the reader's block shows - the send time of the newest of the writer's datagrams to reach it
+// that carried one (a stamped fragment's echo_tx_us, and with struct tt_AckNackMeasureEcho a HEARTBEAT's too). Anything
+// resent more than the reorder window before that went before it on a path that keeps order, so a request that names
+// it again shows it lost (large_resend_due()). At a sample's tail no data follows a repair, and the order rule had
+// nothing to show it by: the repair timeout, doubled for each resend in a row, held a lost one 300-900 ms (N4 128 KiB,
+// fix ba1c9f97: requests named it six times in 310 ms; WIRE_AB_2026-12-05.md section 10). The HEARTBEATs that go on
+// meanwhile now show it. A stamp out of the clock's reach (its age past 2^31 us) shows nothing.
+static void large_order_echo(struct tt_Context* node, const struct tt_Peer* target, struct tt_Header* header,
+                             const struct tt_AckNackMeasure* block, struct large_order* order) {
+    if (!order->active || block == NULL) {
+        return;
+    }
+    uint64_t now = tt_get_ns();
+    uint32_t now_us = (uint32_t)(now / tt_MICROSECOND);
+    uint32_t sent[2] = {rd32(header, block->echo_tx_us), 0U};
+    if (block->length == sizeof(struct tt_AckNackMeasureEcho)) {
+        sent[1] = rd32(header, ((const struct tt_AckNackMeasureEcho*)block)->echo_last_us);
+    }
+    uint32_t age_us = UINT32_MAX;
+    for (uint32_t i = 0; i < 2U; i++) {
+        uint32_t age = now_us - sent[i];
+        if (sent[i] != 0 && age <= (uint32_t)INT32_MAX && age < age_us) {
+            age_us = age;
+        }
+    }
+    uint64_t age_ns = (uint64_t)age_us * tt_MICROSECOND;
+    if (age_us == UINT32_MAX || age_ns > now) {
+        return;
+    }
+    uint64_t reo = ap_rtprop_ns(&node->rate[pace_link(node, target->ip)].ap) / 4U;
+    reo = reo > LARGE_ECHO_REO_MIN_NS ? reo : LARGE_ECHO_REO_MIN_NS;
+    order->echo = true;
+    order->echo_at = (uint32_t)((now - age_ns) >> LARGE_REPAIR_SHIFT);
+    order->echo_reo = (uint32_t)(reo >> LARGE_REPAIR_SHIFT) + 1U;
+}
+
 // Whether the reader has shown progress (large_order_progress()) since slot's last resend.
 static bool large_progressed_since(const struct large_order* order, const struct tt_LargeRepair* slot) {
     return order->progressed && (int32_t)(order->progress_at - slot->resent_at) > 0;
@@ -12602,6 +12647,11 @@ static bool large_resend_due(struct tt_Context* node, const struct tt_Publisher*
     if (order->shown && large_serial_after(order->shown_serial, slot->serial)) {
         RSTAT_LRO_RELEASED(seq_no, false, false, 0, 0);
         return true; // something sent after its resend arrived: on a path that keeps order, the resend was lost
+    }
+    if (order->echo && (int32_t)(order->echo_at - slot->resent_at) > (int32_t)order->echo_reo) {
+        RSTAT_LRO_RELEASED(seq_no, false, false, 0, 0);
+        node->large.measure_echo_releases++;
+        return true; // the reader echoed a send a reorder window after the resend (large_order_echo()): lost
     }
     uint32_t now = (uint32_t)(tt_get_ns() >> LARGE_REPAIR_SHIFT);
     // ADAPTIVE: RACK's round trip is the least one a repair took to be shown arrived, when that is shorter - RACK.rtt
@@ -24417,6 +24467,7 @@ static bool process_acknack(struct tt_Context* node, struct tt_Header* header, u
         if (pub->large_count != 0) {
             large_order_begin(node, pub, &target, sender_entity_id, prev_ack, seq_no, bitmap, bitmap_words,
                               &large_order);
+            large_order_echo(node, &target, header, measure, &large_order);
             node->large.acknack_order = &large_order;
         }
 #endif

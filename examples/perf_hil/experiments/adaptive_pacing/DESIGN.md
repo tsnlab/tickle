@@ -1459,3 +1459,21 @@ Karn's rule in this path (0a7003f8: RTprop and the repair timeout from echoes on
 **Counter (RESULT):** `measure_hb_stamped`.
 
 **Tests** (`test_train`): the measuring HEARTBEATs carry the time and plain ADAPTIVE's none; the reader's block length per writer, `echo_last_us` following HEARTBEATs and fragments while `echo_tx_us` follows fragments only; the writer reading the 24-byte block, and not a block that claims 24 bytes without them. Each fails on its mutant (the time not appended; not read; replacing `echo_tx_us`; the 24-byte block not read).
+
+#### 30.4 A resend shown lost by the echo (research)
+
+`large_resend_due()` gets one more release, before RACK and the timeout: on a link that measures, a unit asked for again is resent at once when the reader's block echoes a send that went more than the reorder window after the unit's last resend. The send is the newest of `echo_tx_us` and, in the 24-byte block, `echo_last_us` (30.3). The window is max(1 ms, RTprop / 4), RFC 8985's reo_wnd on the link's RTprop.
+
+- **Why it is sound.** On a path that keeps order, a datagram sent after the resend arriving first means the resend was lost. This is RACK's order rule with the writer's own clock and the reader's echo as the proof. The reader-side order proof of the four-part repair stack (34112114, part 3) inferred "sent after" from arrival times, and queueing broke it (REPAIR_AB_2026-12-05.md); here the writer compares its own send times. A reordering path within the window is still held as before.
+- **What it changes.** A tail unit whose resend was lost goes again at the first request after the next HEARTBEAT arrived (~100 ms apart on an idle writer), not at a repair timeout doubled for each resend in a row (300-900 ms on N4 128 KiB). It releases any resend, not only a unit's first as RACK does: every copy it lets go is one the reader has shown missing after something later arrived.
+- **What it costs.** Nothing on the wire beyond 30.3. A copy goes only for a unit the reader names again, so a resend that was merely late cannot be doubled on an order-keeping path.
+
+**Counter (RESULT):** `measure_echo_releases`.
+
+**Test:** `test_an_echo_sent_after_a_resend_shows_it_lost` covers:
+- held without an echo, with an echo from before the resend, and with one inside the window;
+- released by a HEARTBEAT's echo 20 ms after the resend, and by a stamped fragment's in the 20-byte block;
+- a second resend needing an echo after it;
+- end to end through `process_acknack()`, the repair sent.
+
+The test fails when the rule is removed, when the window is dropped, when `echo_last_us` is ignored, or when the call in `process_acknack()` is removed.

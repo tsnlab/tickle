@@ -1762,6 +1762,94 @@ static void test_the_least_arrived_round_trip_is_fed_by_arrivals_only(void) {
     destroy_adaptive();
 }
 
+// The reader's block for large_order_echo(): echo_tx_us (a stamped fragment's send time) and, when echo_last_us is not
+// 0, the 24-byte form with it; both as offsets in ns from `base`, sent at that time on the writer's us clock.
+static void echo_order(uint64_t base, int64_t tx_off, int64_t last_off, struct large_order* order) {
+    struct tt_AckNackMeasureEcho block;
+    memset(&block, 0, sizeof(block));
+    block.measure.kind = tt_ACKNACK_MEASURE_KIND;
+    block.measure.length = last_off != 0 ? sizeof(struct tt_AckNackMeasureEcho) : sizeof(struct tt_AckNackMeasure);
+    block.measure.echo_tx_us = (uint32_t)((uint64_t)((int64_t)base + tx_off) / tt_MICROSECOND);
+    block.echo_last_us = last_off != 0 ? (uint32_t)((uint64_t)((int64_t)base + last_off) / tt_MICROSECOND) : 0U;
+    struct tt_Header header = {.magic_value = NATIVE_MAGIC_VALUE, .version = tt_VERSION, .source = PEER_ID};
+    large_order_echo(&node, &repair_peer, &header, &block.measure, order);
+}
+
+// The echo rule (large_order_echo()): a unit resent and asked for again is resent at once when the reader's block
+// echoes a send that went more than the reorder window after the resend - a HEARTBEAT's (the 24-byte block) or a
+// stamped fragment's - however long the repair timeout; an echo from before the resend, or inside the window, holds
+// it as before. N4 128 KiB, fix r5 sample 24: the tail units' repairs went 311 and 927 ms after the first request, the
+// HEARTBEATs between them reaching the reader every 100 ms. Mutants: the rule is gone (held for the timeout); the
+// window is not kept (released 0.5 ms after the resend).
+static void test_an_echo_sent_after_a_resend_shows_it_lost(void) {
+    create_adaptive(tt_RATE_CONTROL_ADAPTIVE_MEASURE);
+    uint32_t first_seq = pub.seq_no + 1U;
+    publish_and_send();
+    node.pacers[0].until_ns = test_mock_now;
+    struct tt_PeerAck* ack = find_peer_ack(&pub, PEER_ID, PEER_ENTITY);
+    EXPECT_TRUE(ack != NULL);
+    ack->repair_srtt_ns = 500U * (uint32_t)MS_NS; // the repair timeout: 1 s; no RACK yet
+    ack->repair_rack_rtt_ns = 0;
+    ack->repair_min_arrived_ns = 0;
+    uint32_t unit = first_seq + 30U;
+    answer_request_for(unit); // its one resend
+    uint64_t resent = test_mock_now;
+    test_mock_now += 40U * MS_NS; // the reader names it again 40 ms on
+    uint64_t bitmap[1] = {1U};
+    struct large_order order;
+    large_order_begin(&node, &pub, &repair_peer, PEER_ENTITY, unit, unit, bitmap, 1, &order);
+    EXPECT_TRUE(order.active && order.adaptive && !order.echo);
+    EXPECT_TRUE(!large_resend_due(&node, &pub, unit, &repair_peer, &order)); // no echo: held for the timeout
+    echo_order(resent, -10 * (int64_t)MS_NS, 0, &order);                     // the newest stamp went before the resend
+    EXPECT_TRUE(order.echo);
+    EXPECT_TRUE(!large_resend_due(&node, &pub, unit, &repair_peer, &order));
+    echo_order(resent, -10 * (int64_t)MS_NS, (int64_t)(MS_NS / 2U), &order); // a HEARTBEAT inside the window
+    EXPECT_TRUE(!large_resend_due(&node, &pub, unit, &repair_peer, &order));
+    EXPECT_EQ_U64(0, node.large.measure_echo_releases);
+    echo_order(resent, -10 * (int64_t)MS_NS, 20 * (int64_t)MS_NS, &order); // a HEARTBEAT 20 ms after the resend
+    EXPECT_TRUE(large_resend_due(&node, &pub, unit, &repair_peer, &order));
+    EXPECT_EQ_U64(1, node.large.measure_echo_releases);
+    echo_order(resent, 20 * (int64_t)MS_NS, 0, &order); // the 20-byte block: a stamped fragment shows it the same
+    EXPECT_TRUE(large_resend_due(&node, &pub, unit, &repair_peer, &order));
+    // Resent again: the next echo must come after the second resend.
+    answer_request_for(unit);
+    resent = test_mock_now;
+    test_mock_now += 40U * MS_NS;
+    large_order_begin(&node, &pub, &repair_peer, PEER_ENTITY, unit, unit, bitmap, 1, &order);
+    echo_order(resent, -20 * (int64_t)MS_NS, -30 * (int64_t)MS_NS, &order); // both before it
+    EXPECT_TRUE(!large_resend_due(&node, &pub, unit, &repair_peer, &order));
+    echo_order(resent, -20 * (int64_t)MS_NS, 30 * (int64_t)MS_NS, &order);
+    EXPECT_TRUE(large_resend_due(&node, &pub, unit, &repair_peer, &order));
+    // End to end: the reader's ACKNACK naming it again, with the 24-byte block, read by process_acknack() - resent.
+    answer_request_for(unit);
+    resent = test_mock_now;
+    test_mock_now += 40U * MS_NS;
+    node.pacers[0].until_ns = test_mock_now;
+    uint8_t datagram[sizeof(struct tt_AckNackHeader) + sizeof(uint64_t) + sizeof(struct tt_AckNackMeasureEcho)];
+    memset(datagram, 0, sizeof(datagram));
+    struct tt_AckNackHeader* acknack = (struct tt_AckNackHeader*)datagram;
+    acknack->endpoint_id = pub.endpoint.id;
+    acknack->entity_id = pub.endpoint.entity_id;
+    acknack->sender_entity_id = PEER_ENTITY;
+    acknack->seq_no = unit;
+    acknack->bitmap_words = 1;
+    acknack->bitmap[0] = 1U;
+    struct tt_AckNackMeasureEcho* block =
+        (struct tt_AckNackMeasureEcho*)(datagram + sizeof(struct tt_AckNackHeader) + sizeof(uint64_t));
+    block->measure.kind = tt_ACKNACK_MEASURE_KIND;
+    block->measure.length = sizeof(struct tt_AckNackMeasureEcho);
+    block->measure.q_floor_8us = tt_ACKNACK_MEASURE_NONE;
+    block->measure.echo_tx_us = (uint32_t)((resent - (10U * MS_NS)) / tt_MICROSECOND);
+    block->echo_last_us = (uint32_t)((resent + (20U * MS_NS)) / tt_MICROSECOND);
+    struct tt_Header header = {.magic_value = NATIVE_MAGIC_VALUE, .version = tt_VERSION, .source = PEER_ID};
+    uint64_t releases = node.large.measure_echo_releases;
+    uint32_t mark = sent_n;
+    EXPECT_TRUE(process_acknack(&node, &header, datagram, 0, (uint32_t)sizeof(datagram), PEER_IP, 8282));
+    EXPECT_EQ_U64(releases + 1U, node.large.measure_echo_releases);
+    EXPECT_EQ_U32(1, count_fragments_from(mark));
+    destroy_adaptive();
+}
+
 // The head's queue allowed for the sample (ap_note_head_burst()): S2's 4 Mbit/s, 41 ms path (target 41 / 4 ms), a
 // 64-datagram unpaced head (787 kbit: 197 ms of the link) in a 1 MiB sample (682 units: 2.1 s) at `t0` when `head`,
 // then blocks every 20 ms reading q_ms from `from_ms` to `until_ms`. Returns the queue trips; *first_ms the first one's
@@ -1890,6 +1978,7 @@ int main(void) {
     test_the_least_arrived_round_trip_is_fed_by_arrivals_only();
     test_measure_head_queue_raises_the_target_for_the_sample();
     test_measure_the_head_is_noted_when_it_goes();
+    test_an_echo_sent_after_a_resend_shows_it_lost();
     if (test_failures != 0) {
         printf("test_train: %d check(s) failed\n", test_failures);
         return 1;
