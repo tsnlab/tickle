@@ -1952,6 +1952,7 @@ static void test_the_loss_timer_runs_on_the_least_repair_round_trip(void) {
     EXPECT_TRUE(order.active && order.adaptive);
     EXPECT_EQ_U32((uint32_t)((50U * MS_NS) >> LARGE_REPAIR_SHIFT) + 1U, order.rack_floor);
     EXPECT_TRUE(!due_after(unit, 30U * MS_NS, &order)); // not yet the least round trip and its window
+    large_repair_slot(&node, unit)->asked = 0;          // the next look is the same request later, not a second (G2)
     EXPECT_TRUE(due_after(unit, 30U * MS_NS, &order));  // 60 ms: past 50 ms, long before RACK.rtt's 210 ms
     // Progress on another unit 80 ms after this unit's second resend does not restart its 100 ms timeout.
     answer_request_for(unit);
@@ -1960,6 +1961,7 @@ static void test_the_loss_timer_runs_on_the_least_repair_round_trip(void) {
     timed.progressed = true;
     timed.progress_at = (uint32_t)((test_mock_now + (80U * MS_NS)) >> LARGE_REPAIR_SHIFT);
     EXPECT_TRUE(!due_after(unit, 90U * MS_NS, &timed));
+    large_repair_slot(&node, unit)->asked = 0;
     EXPECT_TRUE(due_after(unit, 20U * MS_NS, &timed)); // 110 ms from the resend
     destroy_adaptive();
 
@@ -2052,11 +2054,15 @@ static void test_an_echo_sent_after_a_resend_shows_it_lost(void) {
     large_order_begin(&node, &pub, &repair_peer, PEER_ENTITY, unit, unit, bitmap, 1, &order);
     EXPECT_TRUE(order.active && order.adaptive && !order.echo);
     EXPECT_TRUE(!large_resend_due(&node, &pub, unit, &repair_peer, &order)); // no echo: held for the timeout
-    echo_order(resent, -10 * (int64_t)MS_NS, 0, &order);                     // the newest stamp went before the resend
+    // Each look below is that one request read under another echo, not a second request (G2 sends a second again).
+    large_repair_slot(&node, unit)->asked = 0;
+    echo_order(resent, -10 * (int64_t)MS_NS, 0, &order); // the newest stamp went before the resend
     EXPECT_TRUE(order.echo);
     EXPECT_TRUE(!large_resend_due(&node, &pub, unit, &repair_peer, &order));
+    large_repair_slot(&node, unit)->asked = 0;
     echo_order(resent, -10 * (int64_t)MS_NS, (int64_t)(MS_NS / 2U), &order); // a HEARTBEAT inside the window
     EXPECT_TRUE(!large_resend_due(&node, &pub, unit, &repair_peer, &order));
+    large_repair_slot(&node, unit)->asked = 0;
     EXPECT_EQ_U64(0, node.large.measure_echo_releases);
     echo_order(resent, -10 * (int64_t)MS_NS, 20 * (int64_t)MS_NS, &order); // a HEARTBEAT 20 ms after the resend
     EXPECT_TRUE(large_resend_due(&node, &pub, unit, &repair_peer, &order));
@@ -2230,6 +2236,65 @@ static void test_an_unreadable_first_train_ends_its_wait(void) {
     EXPECT_EQ_U64(1, aborts);
     EXPECT_TRUE(g1_fragments_by_100ms(5U, 1U, &aborts) <= 18U); // one between them: its span may come; the wait holds
     EXPECT_EQ_U64(0, aborts);
+}
+
+// G2 (large_resend_due()): on an ADAPTIVE link a named unit is held for one request at most - the second since its
+// resend sends it again - and no longer than RTprop and the ack chase's cap past its resend; a new resend starts the
+// count afresh. Off an ADAPTIVE link it is held as before. Mutants: the rule gone; the request count not kept; the
+// count not reset by a resend; the time bound gone; on any link.
+static void test_a_named_unit_is_held_for_one_request_at_most(void) {
+    create_adaptive(tt_RATE_CONTROL_ADAPTIVE);
+    uint32_t first_seq = pub.seq_no + 1U;
+    publish_and_send();
+    node.pacers[0].until_ns = test_mock_now;
+    struct tt_PeerAck* ack = find_peer_ack(&pub, PEER_ID, PEER_ENTITY);
+    EXPECT_TRUE(ack != NULL);
+    ack->repair_srtt_ns = 500U * (uint32_t)MS_NS; // the repair timeout: 1 s; no RACK
+    ack->repair_rack_rtt_ns = 0;
+    ack->repair_min_arrived_ns = 0;
+    uint32_t unit = first_seq + 30U;
+    uint32_t mark = sent_n;
+    named_acknack(unit); // its resend
+    EXPECT_EQ_U32(1, count_fragments_from(mark));
+    test_mock_now += 10U * MS_NS;
+    node.pacers[0].until_ns = test_mock_now;
+    mark = sent_n;
+    named_acknack(unit); // the first request since: held
+    EXPECT_EQ_U32(0, count_fragments_from(mark));
+    test_mock_now += 10U * MS_NS;
+    node.pacers[0].until_ns = test_mock_now;
+    mark = sent_n;
+    named_acknack(unit); // the second: again
+    EXPECT_EQ_U32(1, count_fragments_from(mark));
+    EXPECT_EQ_U64(1, node.large.measure_named_releases);
+    test_mock_now += 10U * MS_NS;
+    node.pacers[0].until_ns = test_mock_now;
+    mark = sent_n;
+    named_acknack(unit); // the first since that resend: held
+    EXPECT_EQ_U32(0, count_fragments_from(mark));
+    // The time bound: the first request since a resend, RTprop and 100 ms after it.
+    uint32_t other = first_seq + 40U;
+    node.pacers[0].until_ns = test_mock_now;
+    mark = sent_n;
+    named_acknack(other);
+    EXPECT_EQ_U32(1, count_fragments_from(mark));
+    uint64_t resent = test_mock_now;
+    uint64_t bound = ap_rtprop_ns(&node.rate[0].ap) + (100U * MS_NS);
+    uint64_t named = node.large.measure_named_releases;
+    test_mock_now = resent + bound + (2U * MS_NS);
+    node.pacers[0].until_ns = test_mock_now;
+    mark = sent_n;
+    named_acknack(other);
+    EXPECT_EQ_U32(1, count_fragments_from(mark));
+    EXPECT_EQ_U64(named + 1U, node.large.measure_named_releases);
+    // Off an ADAPTIVE link a second request is held as before.
+    uint32_t plain_unit = first_seq + 50U;
+    node.pacers[0].until_ns = test_mock_now;
+    answer_request_for(plain_unit);
+    struct large_order plain = {.active = true, .timeout = (uint32_t)(tt_SECOND >> LARGE_REPAIR_SHIFT)};
+    EXPECT_TRUE(!due_after(plain_unit, 10U * MS_NS, &plain));
+    EXPECT_TRUE(!due_after(plain_unit, 10U * MS_NS, &plain));
+    destroy_adaptive();
 }
 
 // F2 (large_probe_heartbeat()): a resend on an ADAPTIVE_MEASURE link is followed a reorder window later by one
@@ -2597,6 +2662,7 @@ int main(void) {
     test_a_resend_is_followed_by_a_stamped_heartbeat();
     test_the_n4_r7_tail_chain_model();
     test_an_unreadable_first_train_ends_its_wait();
+    test_a_named_unit_is_held_for_one_request_at_most();
     if (test_failures != 0) {
         printf("test_train: %d check(s) failed\n", test_failures);
         return 1;

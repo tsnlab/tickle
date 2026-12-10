@@ -496,6 +496,8 @@ struct tt_LargeRepair {
     // Its resends in a row with no progress shown by the reader between them (at most LARGE_STALL_MAX): the repair
     // timeout doubles with each while the reader still shows none (large_resend_due()).
     uint8_t stalls : 3;
+    // ADAPTIVE: a request for it was held since it last went (large_resend_due(), G2).
+    uint8_t asked : 1;
 };
 
 #if tt_LARGE_SHM
@@ -692,6 +694,9 @@ struct tt_LargeState {
     // ADAPTIVE: a link's first-train wait ended by an ACKNACK that showed the train unreadable
     // (train_wait_unreadable()).
     uint64_t train_wait_aborts;
+    // ADAPTIVE: requests answered at once because the unit had been held for one request already, or longer than
+    // RTprop and the ack chase's cap since its resend (large_resend_due(), G2).
+    uint64_t measure_named_releases;
 };
 #endif
 

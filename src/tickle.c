@@ -12374,6 +12374,9 @@ struct large_order {
     bool echo;
     uint32_t echo_at;
     uint32_t echo_reo;
+    // ADAPTIVE (G2): how long a named unit is held at most since its resend - RTprop and the ack chase's cap (the same
+    // units; 0: no bound).
+    uint32_t named_bound;
 };
 
 // The bit positions (from the ACKNACK's seq_no) of its lowest and highest request; false when it names nothing.
@@ -12490,9 +12493,18 @@ static void large_order_times(const struct tt_PeerAck* ack, struct large_order* 
 
 // ADAPTIVE links: RACK's time rule on the least arrived repair round trip too, min_RTT + min_RTT / 4
 // (tt_PeerAck.repair_min_arrived_ns; large_resend_due() takes it where it is shorter than RACK.rtt's).
+// The end-of-sample HEARTBEAT's chase backs off to this at most (large_ack_chase()). G2 holds a named unit no longer
+// than RTprop and this past its resend: a stamped HEARTBEAT goes at least this often while a sample is unacknowledged,
+// so an echo still older than that is one of its HEARTBEATs lost too.
+#define tt_LARGE_ACK_CHASE_MAX_NS (100ULL * tt_MILLISECOND)
+
 static void large_order_adaptive(struct tt_Context* node, const struct tt_Peer* target, const struct tt_PeerAck* ack,
                                  struct large_order* order) {
     order->adaptive = node->rate[pace_link(node, target->ip)].adaptive;
+    if (order->adaptive) {
+        uint64_t bound = ap_rtprop_ns(&node->rate[pace_link(node, target->ip)].ap) + tt_LARGE_ACK_CHASE_MAX_NS;
+        order->named_bound = (uint32_t)(bound >> LARGE_REPAIR_SHIFT) + 1U;
+    }
     if (order->adaptive && ack->repair_min_arrived_ns != 0) {
         uint64_t floor = (uint64_t)ack->repair_min_arrived_ns + (ack->repair_min_arrived_ns / 4U);
         order->rack_floor = (uint32_t)(floor >> LARGE_REPAIR_SHIFT) + 1U;
@@ -12666,7 +12678,7 @@ static bool large_progressed_since(const struct large_order* order, const struct
 // unanswered and counted (resend_held); the reader asks again.
 static bool large_resend_due(struct tt_Context* node, const struct tt_Publisher* pub, uint32_t seq_no,
                              const struct tt_Peer* target, const struct large_order* order) {
-    const struct tt_LargeRepair* slot = large_repair_slot(node, seq_no);
+    struct tt_LargeRepair* slot = large_repair_slot(node, seq_no);
     if (order == NULL || !order->active || !large_repair_is(slot, pub, seq_no, target->context_id) ||
         slot->left_out != 0) {
         return true; // never resent to it, or an ACKNACK has since left it out (large_order_left_out())
@@ -12723,6 +12735,18 @@ static bool large_resend_due(struct tt_Context* node, const struct tt_Publisher*
                            (uint64_t)wait << LARGE_REPAIR_SHIFT);
         return true; // nothing shown for a repair timeout: lost where nothing later shows it, as a tail is
     }
+    // G2 (research, DESIGN.md 30.6), ADAPTIVE: a named unit is held for one request at most, and no longer than RTprop
+    // and the ack chase's cap past its resend. The reader names a unit again only once its repair is overdue
+    // (repair_in_flight_ns()); held past that, a lost resend waited for a HEARTBEAT's echo, and with the writer's sends
+    // lost in a run those were lost with it: M2 fmtu r19 sample 9 named six times over 550 ms, 613 ms
+    // (WIRE_AB_2026-12-05.md section 21).
+    if (order->adaptive &&
+        (slot->asked != 0 || (order->named_bound != 0 && now - slot->resent_at >= order->named_bound))) {
+        RSTAT_LRO_RELEASED(seq_no, false, false, 0, 0);
+        node->large.measure_named_releases++;
+        return true;
+    }
+    slot->asked = order->adaptive ? 1U : 0U;
     RSTAT_LRO_HELD(seq_no);
     node->large.resend_held++;
     return false;
@@ -12769,6 +12793,7 @@ static void large_note_resent(struct tt_Context* node, const struct tt_Publisher
     }
     slot->serial = large_next_serial(node);
     slot->resent_at = now;
+    slot->asked = 0;
 }
 
 // A Publisher going away takes its pending repairs with it.
@@ -14095,8 +14120,8 @@ static void large_send_end_heartbeat(struct tt_Context* node, struct tt_Publishe
 // The end-of-sample HEARTBEAT is one datagram and can be lost with the tail it is there to reveal - and for the last
 // sample of a burst nothing else would reveal it. So while a large sample stays unacknowledged the HEARTBEAT is sent
 // again, first one retry interval on, then at
-// twice the wait each time up to tt_LARGE_ACK_CHASE_MAX_NS, until every matched reader has acknowledged it.
-#define tt_LARGE_ACK_CHASE_MAX_NS (100ULL * tt_MILLISECOND)
+// twice the wait each time up to tt_LARGE_ACK_CHASE_MAX_NS (defined with large_order_adaptive()), until every matched
+// reader has acknowledged it.
 
 static void large_arm_ack_chase(struct tt_Context* node, struct tt_Publisher* pub, uint64_t wait_ns) {
     if (pub->large_ack_armed) {
