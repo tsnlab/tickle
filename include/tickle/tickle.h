@@ -689,6 +689,9 @@ struct tt_LargeState {
     // HEARTBEATs sent a reorder window after a resend (large_probe_heartbeat()).
     uint64_t measure_base_releases;
     uint64_t measure_probe_heartbeats;
+    // ADAPTIVE: a link's first-train wait ended by an ACKNACK that showed the train unreadable
+    // (train_wait_unreadable()).
+    uint64_t train_wait_aborts;
 };
 #endif
 

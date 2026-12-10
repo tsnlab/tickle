@@ -13374,6 +13374,45 @@ static bool train_waiting(struct tt_Context* node, struct tt_LargeCursor* cursor
     return true;
 }
 
+// Whether an ACKNACK at `seq_no` with `bitmap` names `unit`.
+static bool acknack_names(uint32_t seq_no, const uint64_t* bitmap, uint16_t words, uint32_t unit) {
+    int32_t bit = seq_delta(unit, seq_no);
+    if (bit < 0 || (uint32_t)bit >= (uint32_t)words * tt_RELIABLE_BITMAP_WORD_BITS) {
+        return false;
+    }
+    return ((bitmap[(uint32_t)bit / tt_RELIABLE_BITMAP_WORD_BITS] >> ((uint32_t)bit % tt_RELIABLE_BITMAP_WORD_BITS)) &
+            1U) != 0;
+}
+
+// G1 (research, DESIGN.md 30.6): the link's first train cannot be read when an ACKNACK of its reader names two of its
+// datagrams, or its first or its last. The reader answers such a train with no span (train_rx_close(): one missing
+// between the first and the last is answered; a named one that arrives later arrives out of order, which is not), so
+// the wait for its answer (train_waiting()) ends now: the sample goes on at the rate the estimator has, as it does
+// when the wait runs out. On M2 fmtu the wait held a sample's first 16 units' successors 200 ms after the reader had
+// named the train's losses at 20-26 ms (wtc_ab_tailm2_20261210, WIRE_AB_2026-12-05.md section 21). The 200 ms stay
+// the bound when the ACKNACK does not come.
+static void train_wait_unreadable(struct tt_Context* node, struct tt_Publisher* pub, const struct tt_PeerAck* ack,
+                                  uint32_t ip, uint32_t seq_no, const uint64_t* bitmap, uint16_t words) {
+    struct tt_LargeCursor* cursor = &pub->large_cursor;
+    if (!node->rate[pace_link(node, ip)].adaptive || cursor->train_wait_ns == 0 || !ack->train_open ||
+        ack->train_retrain || ack->train_k < 3U || ack->context_id != cursor->dests[cursor->next_dest].context_id) {
+        return;
+    }
+    uint32_t first = ack->train_seq - ack->train_k + 1U;
+    uint32_t named = 0;
+    bool edge = false;
+    for (uint32_t i = 0; i < ack->train_k; i++) {
+        if (acknack_names(seq_no, bitmap, words, first + i)) {
+            named++;
+            edge = edge || i == 0 || i + 1U == ack->train_k;
+        }
+    }
+    if (named >= 2U || edge) {
+        cursor->train_wait_ns = 0; // its next look (TRAIN_POLL_NS at most) sends on
+        node->large.train_wait_aborts++;
+    }
+}
+
 // The send cursor's datagrams to its destination that its link's pacing lets go now (pace_units()), at most `want`
 // of `len` bytes each - all of them on a context with no paced link. 0 stops the send with the cursor's pace_at_ns set
 // (large_pump() then waits in the scheduler, large_wait_for_pace()): what the publish has not encoded yet is encoded
@@ -24488,6 +24527,7 @@ static bool process_acknack(struct tt_Context* node, struct tt_Header* header, u
         if (rate_ack != NULL) {
             rate_acknack(node, sender_ip, header->source, rate_ack, rate_units_held(seq_no, bitmap, bitmap_words),
                          seq_no, rd16(header, acknack_header->reserved));
+            train_wait_unreadable(node, pub, rate_ack, sender_ip, seq_no, bitmap, bitmap_words); // G1
             rate_measure(node, sender_ip, header, rate_ack, measure);
         }
     }

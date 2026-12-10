@@ -1503,6 +1503,8 @@ Results (unit through after the first request):
 
 In the model F1 carries it: the ack chase's stamped HEARTBEATs (at most 100 ms apart) already give a fresh echo. F2 shortens one lost resend by ~9 ms. On the rig the echoes were older than the resends in every held decision, so the A/B decides F2's share.
 
+**G1, an unreadable first train ends its wait** (`train_wait_unreadable()`; ADAPTIVE links). The link's first train makes the rest of its sample wait up to 200 ms (`TRAIN_WAIT_NS`) for the reader's span. The reader answers no span when two of the train's datagrams are missing, or its first or its last (`train_rx_close()`), and before G1 the wait then ran out in full. M2 fmtu, both builds: 200 ms after the first 16 units in every run that lost one of them, sample 0 at about 300 ms (WIRE_AB_2026-12-05.md sections 20-21). An ACKNACK of the reader that names two of the train's datagrams, or the first or the last, now ends the wait; the sample goes on at the estimator's rate, as it did when the wait ran out. The 200 ms stay the bound. Writer only, no wire change. Counter `train_wait_aborts`. Test: `test_an_unreadable_first_train_ends_its_wait`. Mutants: the rule gone; one named enough; the edges not told apart.
+
 Test (F1): `test_a_lost_resend_at_the_acknack_base_goes_again` (resent at an echo 40 ms after the resend, the reorder window being 22 ms; held at one inside the window, and when the base is below the unit). Mutants: the rule gone; the window not kept.
 
 #### 30.5 The climb after a cut (research; WIRE_AB_2026-12-05.md section 11)

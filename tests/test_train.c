@@ -2182,6 +2182,56 @@ static void run_timers_until(uint64_t until) {
     test_mock_now = until > test_mock_now ? until : test_mock_now;
 }
 
+// An ACKNACK at `base` naming the units of `bits` (bit i: base + i), no block, read by process_acknack().
+static void bitmap_acknack(uint32_t base, uint64_t bits) {
+    uint8_t datagram[sizeof(struct tt_AckNackHeader) + sizeof(uint64_t)];
+    memset(datagram, 0, sizeof(datagram));
+    struct tt_AckNackHeader* acknack = (struct tt_AckNackHeader*)datagram;
+    acknack->endpoint_id = pub.endpoint.id;
+    acknack->entity_id = pub.endpoint.entity_id;
+    acknack->sender_entity_id = PEER_ENTITY;
+    acknack->seq_no = base;
+    acknack->bitmap_words = 1;
+    acknack->bitmap[0] = bits;
+    struct tt_Header header = {.magic_value = NATIVE_MAGIC_VALUE, .version = tt_VERSION, .source = PEER_ID};
+    EXPECT_TRUE(process_acknack(&node, &header, datagram, 0, (uint32_t)sizeof(datagram), PEER_IP, 8282));
+}
+
+// G1 model: the link's first sample, its 16-datagram train sent and its TRAIN HEARTBEAT outstanding; 20 ms on, the
+// reader's ACKNACK names `bits` from the train's datagram `from`. The fragments sent by 100 ms after the train.
+static uint32_t g1_fragments_by_100ms(uint32_t from, uint64_t bits, uint64_t* aborts) {
+    create_adaptive(tt_RATE_CONTROL_ADAPTIVE);
+    uint32_t first_seq = pub.seq_no + 1U;
+    uint8_t data[8] = {0};
+    EXPECT_EQ_INT(tt_RET_OK, tt_Publisher_publish(&pub, (struct tt_Data*)data));
+    uint64_t t0 = sent_n != 0 ? sent_log[0].at_ns : test_mock_now;
+    EXPECT_EQ_U32(1, count_trains());
+    EXPECT_TRUE(pub.large_cursor.train_wait_ns != 0);
+    run_timers_until(t0 + (20U * MS_NS));
+    bitmap_acknack(first_seq + from, bits);
+    run_timers_until(t0 + (100U * MS_NS));
+    uint32_t fragments = count_fragments_from(0);
+    *aborts = node.large.train_wait_aborts;
+    run_until_sent();
+    destroy_adaptive();
+    return fragments;
+}
+
+// G1 (train_wait_unreadable()): an ACKNACK naming two of the first train's datagrams, or its first, or its last, ends
+// the 200 ms wait for its answer; one named between them does not (the reader answers that train). Mutants: the rule
+// gone; one named enough; the first and last not told apart.
+static void test_an_unreadable_first_train_ends_its_wait(void) {
+    uint64_t aborts = 0;
+    EXPECT_TRUE(g1_fragments_by_100ms(5U, 3U, &aborts) > 24U); // datagrams 5 and 6 named: on at once
+    EXPECT_EQ_U64(1, aborts);
+    EXPECT_TRUE(g1_fragments_by_100ms(0U, 1U, &aborts) > 24U); // its first
+    EXPECT_EQ_U64(1, aborts);
+    EXPECT_TRUE(g1_fragments_by_100ms(15U, 1U, &aborts) > 24U); // its last
+    EXPECT_EQ_U64(1, aborts);
+    EXPECT_TRUE(g1_fragments_by_100ms(5U, 1U, &aborts) <= 18U); // one between them: its span may come; the wait holds
+    EXPECT_EQ_U64(0, aborts);
+}
+
 // F2 (large_probe_heartbeat()): a resend on an ADAPTIVE_MEASURE link is followed a reorder window later by one
 // HEARTBEAT, stamped (its answer's echo shows the resend lost or not); two resends inside the window bring one; a link
 // that does not measure gets none, and resends every half window do not put it off. Mutants: not armed (none); no wait
@@ -2546,6 +2596,7 @@ int main(void) {
     test_a_lost_resend_at_the_acknack_base_goes_again();
     test_a_resend_is_followed_by_a_stamped_heartbeat();
     test_the_n4_r7_tail_chain_model();
+    test_an_unreadable_first_train_ends_its_wait();
     if (test_failures != 0) {
         printf("test_train: %d check(s) failed\n", test_failures);
         return 1;
