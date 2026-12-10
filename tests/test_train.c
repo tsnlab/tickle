@@ -2223,6 +2223,46 @@ static uint32_t g1_fragments_by_100ms(uint32_t from, uint64_t bits, uint64_t* ab
     return fragments;
 }
 
+// G1b model: the link's first sample with RTprop known (the idle round trip to the reader, 10 ms) or not; an ACKNACK
+// with base `base_off` from the train's first datagram, naming nothing, at `ack_at` ms (0: none). The fragments sent by
+// 100 ms after the train.
+static uint32_t g1b_fragments_by_100ms(bool rtt_known, uint32_t ack_at, uint32_t base_off, uint64_t* timeouts) {
+    create_adaptive(tt_RATE_CONTROL_ADAPTIVE);
+    if (rtt_known) {
+        node.announce_rtt_ns[PEER_ID] = 10U * (uint32_t)MS_NS;
+        node.rate[0].ap.announce_rtt_ns = 10U * MS_NS;
+    }
+    uint32_t first_seq = pub.seq_no + 1U;
+    uint8_t data[8] = {0};
+    EXPECT_EQ_INT(tt_RET_OK, tt_Publisher_publish(&pub, (struct tt_Data*)data));
+    uint64_t t0 = sent_n != 0 ? sent_log[0].at_ns : test_mock_now;
+    EXPECT_TRUE(pub.large_cursor.train_wait_ns != 0);
+    if (ack_at != 0) {
+        run_timers_until(t0 + (ack_at * MS_NS));
+        bitmap_acknack(first_seq + base_off, 0U);
+    }
+    run_timers_until(t0 + (100U * MS_NS));
+    uint32_t fragments = count_fragments_from(0);
+    *timeouts = node.large.train_wait_timeouts;
+    run_until_sent();
+    destroy_adaptive();
+    return fragments;
+}
+
+// G1b (train_waiting()): with RTprop known, a first train no ACKNACK answers within two round trips and the reader's
+// answer time (30 ms here) ends its wait; one that shows the reader has some of it (its base past the train's first)
+// keeps the wait for its span; with RTprop not known the wait is the 200 ms as before. Mutants: the rule gone; an
+// ACKNACK does not stop it; RTprop's seed taken as known; one round trip instead of two.
+static void test_an_unanswered_first_train_ends_its_wait(void) {
+    uint64_t timeouts = 0;
+    EXPECT_TRUE(g1b_fragments_by_100ms(true, 0U, 0U, &timeouts) > 24U); // no answer by 30 ms: on
+    EXPECT_EQ_U64(1, timeouts);
+    EXPECT_TRUE(g1b_fragments_by_100ms(true, 25U, 16U, &timeouts) <= 18U); // its whole train shown at 25 ms: waits
+    EXPECT_EQ_U64(0, timeouts);
+    EXPECT_TRUE(g1b_fragments_by_100ms(false, 0U, 0U, &timeouts) <= 18U); // RTprop not known: the 200 ms
+    EXPECT_EQ_U64(0, timeouts);
+}
+
 // G1 (train_wait_unreadable()): an ACKNACK naming two of the first train's datagrams, or its first, or its last, ends
 // the 200 ms wait for its answer; one named between them does not (the reader answers that train). Mutants: the rule
 // gone; one named enough; the first and last not told apart.
@@ -2662,6 +2702,7 @@ int main(void) {
     test_a_resend_is_followed_by_a_stamped_heartbeat();
     test_the_n4_r7_tail_chain_model();
     test_an_unreadable_first_train_ends_its_wait();
+    test_an_unanswered_first_train_ends_its_wait();
     test_a_named_unit_is_held_for_one_request_at_most();
     if (test_failures != 0) {
         printf("test_train: %d check(s) failed\n", test_failures);

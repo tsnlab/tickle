@@ -13235,6 +13235,7 @@ static void large_cursor_destinations(struct tt_Context* node, struct tt_Publish
         cursor->train_for = 0;
         cursor->train_left = 0;
         cursor->train_wait_ns = 0;
+        cursor->train_answer_by_ns = 0;
         return;
     }
     bool unicast = count <= tt_UNICAST_PEER_THRESHOLD;
@@ -13270,6 +13271,7 @@ static void large_cursor_destinations(struct tt_Context* node, struct tt_Publish
     cursor->retrain_at = 0;
     cursor->burst_left = 0;
     cursor->train_wait_ns = 0;
+    cursor->train_answer_by_ns = 0;
 }
 
 // One batch of fragments to one destination: through its same-host segment when it has one attached (which never
@@ -13385,17 +13387,29 @@ static uint32_t large_end_of(const struct tt_LargeRecord* record, uint32_t last)
 // long, once a link; the wait is checked every TRAIN_POLL_NS.
 #define TRAIN_WAIT_NS (200ULL * tt_MILLISECOND)
 #define TRAIN_POLL_NS (2ULL * tt_MILLISECOND)
+// G1b: the reader's answer to the TRAIN HEARTBEAT on top of two round trips - it answers a non-FINAL HEARTBEAT at once
+// (answer_ack_request()); this is its scheduling and the ACKNACK's own send.
+#define TRAIN_ANSWER_DELAY_NS (10ULL * tt_MILLISECOND)
 
 // Whether the rest of the sample still waits for the link's first train to be answered (cursor->train_wait_ns); if so
 // the cursor's pace_at_ns says when to look again.
 static bool train_waiting(struct tt_Context* node, struct tt_LargeCursor* cursor) {
     const struct tt_RateControl* rate = &node->rate[pace_link(node, cursor->dests[cursor->next_dest].ip)];
     uint64_t now = tt_get_ns();
-    if (rate->ap.train_est_bps != 0 || now >= cursor->train_wait_ns) {
+    // G1b (research, DESIGN.md 30.6): no ACKNACK about the train within two round trips and the reader's answer time -
+    // the TRAIN HEARTBEAT, or the train's end with it, was lost (M2 fmtu, g12 r2 and r20: the reader named nothing for
+    // 200 ms, WIRE_AB_2026-12-05.md section 25). A span that comes later is still applied (rate_train_answer()).
+    bool unanswered = cursor->train_answer_by_ns != 0 && now >= cursor->train_answer_by_ns;
+    if (rate->ap.train_est_bps != 0 || now >= cursor->train_wait_ns || unanswered) {
+        node->large.train_wait_timeouts += unanswered && rate->ap.train_est_bps == 0 ? 1U : 0U;
         cursor->train_wait_ns = 0; // answered, or no answer in time: on at the rate the estimator has
+        cursor->train_answer_by_ns = 0;
         return false;
     }
-    cursor->pace_at_ns = now + TRAIN_POLL_NS < cursor->train_wait_ns ? now + TRAIN_POLL_NS : cursor->train_wait_ns;
+    uint64_t until = cursor->train_answer_by_ns != 0 && cursor->train_answer_by_ns < cursor->train_wait_ns
+                         ? cursor->train_answer_by_ns
+                         : cursor->train_wait_ns;
+    cursor->pace_at_ns = now + TRAIN_POLL_NS < until ? now + TRAIN_POLL_NS : until;
     return true;
 }
 
@@ -13431,6 +13445,9 @@ static void train_wait_unreadable(struct tt_Context* node, struct tt_Publisher* 
             named++;
             edge = edge || i == 0 || i + 1U == ack->train_k;
         }
+    }
+    if (named != 0 || seq_delta(seq_no, first) > 0) {
+        cursor->train_answer_by_ns = 0; // G1b: the reader has the train, or some of it: its span or G1 decides
     }
     if (named >= 2U || edge) {
         cursor->train_wait_ns = 0; // its next look (TRAIN_POLL_NS at most) sends on
@@ -13866,6 +13883,8 @@ static void train_sent(struct tt_Context* node, struct tt_Publisher* pub, const 
     if (rate->ap.train_est_bps == 0 && !rate->train_waited) {
         rate->train_waited = true;
         cursor->train_wait_ns = tt_get_ns() + TRAIN_WAIT_NS; // the link is not known: its answer first
+        cursor->train_answer_by_ns =
+            ap_rtprop_known(&rate->ap) ? tt_get_ns() + (2U * ap_rtprop_ns(&rate->ap)) + TRAIN_ANSWER_DELAY_NS : 0U;
     }
     uint16_t wire = (uint16_t)pace_wire_bytes(&node->pacers[pace_link(node, dest->ip)], cursor->train_len);
     for (int i = 0; i < tt_MAX_ACK_ENTRIES; i++) {

@@ -379,6 +379,20 @@ static inline uint64_t ap_floor_rtt(const struct ap_pacer* ctl, uint64_t rtt_ns)
     return ctl->announce_rtt_ns != 0 ? ap_min_u64(rtt_ns, ctl->announce_rtt_ns) : rtt_ns;
 }
 
+// Whether the path's round trip is known: a sample in the filter, or the idle round trip to a reader. Else
+// ap_rtprop_ns() is the seed, a guess.
+static inline bool ap_rtprop_known(const struct ap_pacer* ctl) {
+    if (ctl->announce_rtt_ns != 0) {
+        return true;
+    }
+    for (uint32_t idx = 0; idx < AP_BUCKETS; idx++) {
+        if (ctl->rtt.value[idx] != UINT64_MAX) {
+            return true;
+        }
+    }
+    return false;
+}
+
 // The path's round trip: the median of the minima of the buckets that have a sample - a single early bad sample poisons
 // one bucket of the filter, not the estimate; with fewer than three buckets, the least.
 static inline uint64_t ap_rtprop_ns(const struct ap_pacer* ctl) {

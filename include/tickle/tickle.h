@@ -697,6 +697,8 @@ struct tt_LargeState {
     // ADAPTIVE: requests answered at once because the unit had been held for one request already, or longer than
     // RTprop and the ack chase's cap since its resend (large_resend_due(), G2).
     uint64_t measure_named_releases;
+    // ADAPTIVE: first-train waits ended because no ACKNACK about the train came within its answer time (G1b).
+    uint64_t train_wait_timeouts;
 };
 #endif
 
@@ -3203,6 +3205,9 @@ struct tt_LargeCursor {
     uint16_t burst_left;
     uint64_t
         train_wait_ns; // the link's first train: the rest of the sample waits for its answer until then (0: no wait)
+    // ... and, once RTprop is known, at most until then unless an ACKNACK about the train came (0: no such bound;
+    // G1b, train_waiting())
+    uint64_t train_answer_by_ns;
     // ADAPTIVE links only: repairs pace_repair_allowed() refused, oldest first - each unit, the reader it was asked
     // for, and when it was refused (tt_get_ns() >> 10) - sent when the bucket has room (large_deferred_resume(),
     // tickle.c). Left to the reader's next request they waited out its in-flight window, which took them as on their
