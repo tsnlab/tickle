@@ -2223,14 +2223,13 @@ static uint32_t g1_fragments_by_100ms(uint32_t from, uint64_t bits, uint64_t* ab
     return fragments;
 }
 
-// G1b model: the link's first sample with RTprop known (the idle round trip to the reader, 10 ms) or not; an ACKNACK
+// G1b model: the link's first sample with RTprop known (discovery's round trip to the reader, 10 ms) or not; an ACKNACK
 // with base `base_off` from the train's first datagram, naming nothing, at `ack_at` ms (0: none). The fragments sent by
 // 100 ms after the train.
 static uint32_t g1b_fragments_by_100ms(bool rtt_known, uint32_t ack_at, uint32_t base_off, uint64_t* timeouts) {
     create_adaptive(tt_RATE_CONTROL_ADAPTIVE);
     if (rtt_known) {
-        node.announce_rtt_ns[PEER_ID] = 10U * (uint32_t)MS_NS;
-        node.rate[0].ap.announce_rtt_ns = 10U * MS_NS;
+        node.announce_rtt_ns[PEER_ID] = 10U * (uint32_t)MS_NS; // discovery's: no ACKNACK yet to copy it to the pacer
     }
     uint32_t first_seq = pub.seq_no + 1U;
     uint8_t data[8] = {0};
@@ -2252,7 +2251,8 @@ static uint32_t g1b_fragments_by_100ms(bool rtt_known, uint32_t ack_at, uint32_t
 // G1b (train_waiting()): with RTprop known, a first train no ACKNACK answers within two round trips and the reader's
 // answer time (30 ms here) ends its wait; one that shows the reader has some of it (its base past the train's first)
 // keeps the wait for its span; with RTprop not known the wait is the 200 ms as before. Mutants: the rule gone; an
-// ACKNACK does not stop it; RTprop's seed taken as known; one round trip instead of two.
+// ACKNACK does not stop it; RTprop's seed taken as known; one round trip instead of two; discovery's round trip
+// not used before the link's first ACKNACK.
 static void test_an_unanswered_first_train_ends_its_wait(void) {
     uint64_t timeouts = 0;
     EXPECT_TRUE(g1b_fragments_by_100ms(true, 0U, 0U, &timeouts) > 24U); // no answer by 30 ms: on

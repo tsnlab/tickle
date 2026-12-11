@@ -13883,8 +13883,16 @@ static void train_sent(struct tt_Context* node, struct tt_Publisher* pub, const 
     if (rate->ap.train_est_bps == 0 && !rate->train_waited) {
         rate->train_waited = true;
         cursor->train_wait_ns = tt_get_ns() + TRAIN_WAIT_NS; // the link is not known: its answer first
-        cursor->train_answer_by_ns =
-            ap_rtprop_known(&rate->ap) ? tt_get_ns() + (2U * ap_rtprop_ns(&rate->ap)) + TRAIN_ANSWER_DELAY_NS : 0U;
+        // RTprop: the pacer's, or before the link's first ACKNACK (which copies it there, rate_acknack()) the
+        // discovery round trip to this reader - the first train of a link is sent before any ACKNACK of it
+        // (wtc_ab_g12b_20261211: train_wait_timeouts 0 in 96 runs, the 200 ms pause still on fmtu sample 0).
+        uint64_t rtprop = 0;
+        if (ap_rtprop_known(&rate->ap)) {
+            rtprop = ap_rtprop_ns(&rate->ap);
+        } else if (dest->context_id < tt_MAX_CONTEXT_IDS) {
+            rtprop = node->announce_rtt_ns[dest->context_id];
+        }
+        cursor->train_answer_by_ns = rtprop != 0 ? tt_get_ns() + (2U * rtprop) + TRAIN_ANSWER_DELAY_NS : 0U;
     }
     uint16_t wire = (uint16_t)pace_wire_bytes(&node->pacers[pace_link(node, dest->ip)], cursor->train_len);
     for (int i = 0; i < tt_MAX_ACK_ENTRIES; i++) {
