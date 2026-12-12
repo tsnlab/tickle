@@ -2226,7 +2226,23 @@ static uint32_t g1_fragments_by_100ms(uint32_t from, uint64_t bits, uint64_t* ab
 // G1b model: the link's first sample with RTprop known (discovery's round trip to the reader, 10 ms) or not; an ACKNACK
 // with base `base_off` from the train's first datagram, naming nothing, at `ack_at` ms (0: none). The fragments sent by
 // 100 ms after the train.
-static uint32_t g1b_fragments_by_100ms(bool rtt_known, uint32_t ack_at, uint32_t base_off, uint64_t* timeouts) {
+static void bitmap_acknack_span(uint32_t base, uint64_t bits, uint16_t span) {
+    uint8_t datagram[sizeof(struct tt_AckNackHeader) + sizeof(uint64_t)];
+    memset(datagram, 0, sizeof(datagram));
+    struct tt_AckNackHeader* acknack = (struct tt_AckNackHeader*)datagram;
+    acknack->endpoint_id = pub.endpoint.id;
+    acknack->entity_id = pub.endpoint.entity_id;
+    acknack->sender_entity_id = PEER_ENTITY;
+    acknack->seq_no = base;
+    acknack->bitmap_words = 1;
+    acknack->reserved = span; // the train's span in 8 us units (train_rx_take()); 0: none
+    acknack->bitmap[0] = bits;
+    struct tt_Header header = {.magic_value = NATIVE_MAGIC_VALUE, .version = tt_VERSION, .source = PEER_ID};
+    EXPECT_TRUE(process_acknack(&node, &header, datagram, 0, (uint32_t)sizeof(datagram), PEER_IP, 8282));
+}
+
+static uint32_t g1b_fragments_by_100ms(bool rtt_known, uint32_t ack_at, uint32_t base_off, uint16_t span,
+                                       uint64_t* timeouts) {
     create_adaptive(tt_RATE_CONTROL_ADAPTIVE);
     if (rtt_known) {
         node.announce_rtt_ns[PEER_ID] = 10U * (uint32_t)MS_NS; // discovery's: no ACKNACK yet to copy it to the pacer
@@ -2238,7 +2254,7 @@ static uint32_t g1b_fragments_by_100ms(bool rtt_known, uint32_t ack_at, uint32_t
     EXPECT_TRUE(pub.large_cursor.train_wait_ns != 0);
     if (ack_at != 0) {
         run_timers_until(t0 + (ack_at * MS_NS));
-        bitmap_acknack(first_seq + base_off, 0U);
+        bitmap_acknack_span(first_seq + base_off, 0U, span);
     }
     run_timers_until(t0 + (100U * MS_NS));
     uint32_t fragments = count_fragments_from(0);
@@ -2248,18 +2264,22 @@ static uint32_t g1b_fragments_by_100ms(bool rtt_known, uint32_t ack_at, uint32_t
     return fragments;
 }
 
-// G1b (train_waiting()): with RTprop known, a first train no ACKNACK answers within two round trips and the reader's
-// answer time (30 ms here) ends its wait; one that shows the reader has some of it (its base past the train's first)
-// keeps the wait for its span; with RTprop not known the wait is the 200 ms as before. Mutants: the rule gone; an
-// ACKNACK does not stop it; RTprop's seed taken as known; one round trip instead of two; discovery's round trip
-// not used before the link's first ACKNACK.
+// G1b (train_waiting()): with RTprop known, a first train no span answers within two round trips and the reader's
+// answer time (30 ms here) ends its wait - an ACKNACK about it with no span does not stop that (G1b'), one with a span
+// ends the wait as answered; with RTprop not known the wait is the 200 ms as before. Mutants: the rule gone; RTprop's
+// seed taken as known; one round trip instead of two; discovery's round trip not used before the link's first
+// ACKNACK; an ACKNACK with span 0 disarms it (G1b').
 static void test_an_unanswered_first_train_ends_its_wait(void) {
     uint64_t timeouts = 0;
-    EXPECT_TRUE(g1b_fragments_by_100ms(true, 0U, 0U, &timeouts) > 24U); // no answer by 30 ms: on
+    EXPECT_TRUE(g1b_fragments_by_100ms(true, 0U, 0U, 0U, &timeouts) > 24U); // no answer by 30 ms: on
     EXPECT_EQ_U64(1, timeouts);
-    EXPECT_TRUE(g1b_fragments_by_100ms(true, 25U, 16U, &timeouts) <= 18U); // its whole train shown at 25 ms: waits
+    // G1b': its whole train shown at 25 ms with no span - the reader could not time it - still on at 30 ms
+    EXPECT_TRUE(g1b_fragments_by_100ms(true, 25U, 16U, 0U, &timeouts) > 24U);
+    EXPECT_EQ_U64(1, timeouts);
+    // its whole train shown at 25 ms with a span (2 ms): answered, on at once, no timeout
+    EXPECT_TRUE(g1b_fragments_by_100ms(true, 25U, 16U, 250U, &timeouts) > 24U);
     EXPECT_EQ_U64(0, timeouts);
-    EXPECT_TRUE(g1b_fragments_by_100ms(false, 0U, 0U, &timeouts) <= 18U); // RTprop not known: the 200 ms
+    EXPECT_TRUE(g1b_fragments_by_100ms(false, 0U, 0U, 0U, &timeouts) <= 18U); // RTprop not known: the 200 ms
     EXPECT_EQ_U64(0, timeouts);
 }
 

@@ -13446,9 +13446,10 @@ static void train_wait_unreadable(struct tt_Context* node, struct tt_Publisher* 
             edge = edge || i == 0 || i + 1U == ack->train_k;
         }
     }
-    if (named != 0 || seq_delta(seq_no, first) > 0) {
-        cursor->train_answer_by_ns = 0; // G1b: the reader has the train, or some of it: its span or G1 decides
-    }
+    // G1b' (DESIGN.md 30.6): an ACKNACK about the train does not disarm G1b's deadline; only its span does
+    // (train_waiting(): train_est_bps). A reader that did not get the train whole and in order answers it with no
+    // span (train_rx_close()), and the wait then ran to the 200 ms: g12b N4 fmtu r9, r22, r46 (wtc_ab_g12b2n4_20261212,
+    // WIRE_AB_2026-12-05.md section 29).
     if (named >= 2U || edge) {
         cursor->train_wait_ns = 0; // its next look (TRAIN_POLL_NS at most) sends on
         node->large.train_wait_aborts++;
