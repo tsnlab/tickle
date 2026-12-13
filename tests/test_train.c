@@ -2357,6 +2357,121 @@ static void test_a_named_unit_is_held_for_one_request_at_most(void) {
     destroy_adaptive();
 }
 
+// An ACKNACK naming `unit` alone, with the 24-byte block echoing a send `echo_off` after `resent` (a stamped fragment
+// 10 ms before it), read by process_acknack(). Returns the fragments it resent.
+static uint32_t named_echo_acknack(uint32_t unit, uint64_t resent, int64_t echo_off) {
+    uint8_t datagram[sizeof(struct tt_AckNackHeader) + sizeof(uint64_t) + sizeof(struct tt_AckNackMeasureEcho)];
+    memset(datagram, 0, sizeof(datagram));
+    struct tt_AckNackHeader* acknack = (struct tt_AckNackHeader*)datagram;
+    acknack->endpoint_id = pub.endpoint.id;
+    acknack->entity_id = pub.endpoint.entity_id;
+    acknack->sender_entity_id = PEER_ENTITY;
+    acknack->seq_no = unit;
+    acknack->bitmap_words = 1;
+    acknack->bitmap[0] = 1U;
+    struct tt_AckNackMeasureEcho* block =
+        (struct tt_AckNackMeasureEcho*)(datagram + sizeof(struct tt_AckNackHeader) + sizeof(uint64_t));
+    block->measure.kind = tt_ACKNACK_MEASURE_KIND;
+    block->measure.length = sizeof(struct tt_AckNackMeasureEcho);
+    block->measure.q_floor_8us = tt_ACKNACK_MEASURE_NONE;
+    block->measure.echo_tx_us = (uint32_t)((resent - (10U * MS_NS)) / tt_MICROSECOND);
+    block->echo_last_us = (uint32_t)((uint64_t)((int64_t)resent + echo_off) / tt_MICROSECOND);
+    struct tt_Header header = {.magic_value = NATIVE_MAGIC_VALUE, .version = tt_VERSION, .source = PEER_ID};
+    uint32_t mark = sent_n;
+    EXPECT_TRUE(process_acknack(&node, &header, datagram, 0, (uint32_t)sizeof(datagram), PEER_IP, 8282));
+    return count_fragments_from(mark);
+}
+
+// G3 (large_arm_held_timer(), large_held_timer()): on an ADAPTIVE link a unit whose request is held on a stale echo is
+// resent by the writer RTprop and the reorder window after its resend - not before - once; RACK's least round trip
+// puts it off when longer; a request that sends it first (G2's second) ends the hold, and the timer then sends nothing.
+// Off an ADAPTIVE link a hold arms nothing. Mutants: the timer gone; it fires before RTprop (the window alone); on any
+// link.
+static void test_a_held_unit_is_resent_by_the_writer(void) {
+    create_adaptive(tt_RATE_CONTROL_ADAPTIVE_MEASURE);
+    uint32_t first_seq = pub.seq_no + 1U;
+    publish_and_send();
+    struct tt_PeerAck* ack = find_peer_ack(&pub, PEER_ID, PEER_ENTITY);
+    EXPECT_TRUE(ack != NULL);
+    ack->repair_srtt_ns = 500U * (uint32_t)MS_NS; // the repair timeout: 1 s; no RACK
+    ack->repair_rack_rtt_ns = 0;
+    ack->repair_min_arrived_ns = 0;
+    uint32_t unit = first_seq + 30U;
+    node.pacers[0].until_ns = test_mock_now;
+    EXPECT_EQ_U32(1, named_echo_acknack(unit, test_mock_now, -20 * (int64_t)MS_NS)); // its resend
+    uint64_t resent = test_mock_now;
+    test_mock_now += 5U * MS_NS; // inside RTprop (10 ms here) and the window
+    node.pacers[0].until_ns = test_mock_now;
+    uint64_t held = node.large.resend_held;
+    EXPECT_EQ_U32(0, named_echo_acknack(unit, resent, -10 * (int64_t)MS_NS)); // named again, a stale echo: held
+    EXPECT_EQ_U64(held + 1U, node.large.resend_held);
+    EXPECT_EQ_U32(1, pub.large_cursor.held_count);
+    uint64_t rtprop = ap_rtprop_ns(&node.rate[0].ap);
+    uint64_t reo = rtprop / 4U > LARGE_ECHO_REO_MIN_NS ? rtprop / 4U : LARGE_ECHO_REO_MIN_NS;
+    uint32_t mark = sent_n;
+    run_timers_until(resent + rtprop + reo - (2U * MS_NS));
+    EXPECT_EQ_U32(0, count_fragments_from(mark)); // not before RTprop and the window
+    EXPECT_EQ_U64(0, node.large.measure_timer_resends);
+    node.pacers[0].until_ns = test_mock_now;
+    run_timers_until(resent + rtprop + reo + (2U * MS_NS));
+    EXPECT_EQ_U32(1, count_fragments_from(mark));
+    EXPECT_EQ_U64(1, node.large.measure_timer_resends);
+    run_timers_until(test_mock_now + (500U * MS_NS));
+    EXPECT_EQ_U32(1, count_fragments_from(mark)); // one a hold
+    EXPECT_EQ_U64(1, node.large.measure_timer_resends);
+    EXPECT_EQ_U32(0, pub.large_cursor.held_count);
+    // A request that sends it first ends the hold: G2's second request since the resend.
+    uint32_t other = first_seq + 40U;
+    node.pacers[0].until_ns = test_mock_now;
+    EXPECT_EQ_U32(1, named_echo_acknack(other, test_mock_now, -20 * (int64_t)MS_NS));
+    resent = test_mock_now;
+    test_mock_now += 2U * MS_NS;
+    node.pacers[0].until_ns = test_mock_now;
+    EXPECT_EQ_U32(0, named_echo_acknack(other, resent, -10 * (int64_t)MS_NS));
+    test_mock_now += 2U * MS_NS;
+    node.pacers[0].until_ns = test_mock_now;
+    EXPECT_EQ_U32(1, named_echo_acknack(other, resent, -10 * (int64_t)MS_NS));
+    mark = sent_n;
+    run_timers_until(resent + (500U * MS_NS));
+    EXPECT_EQ_U32(0, count_fragments_from(mark));
+    EXPECT_EQ_U64(1, node.large.measure_timer_resends);
+    // RACK's least round trip, when longer, puts it off: 200 ms arrived, x 1.25.
+    ack->repair_min_arrived_ns = 200U * (uint32_t)MS_NS;
+    uint32_t third = first_seq + 50U;
+    node.pacers[0].until_ns = test_mock_now;
+    EXPECT_EQ_U32(1, named_echo_acknack(third, test_mock_now, -20 * (int64_t)MS_NS));
+    resent = test_mock_now;
+    test_mock_now += 5U * MS_NS;
+    node.pacers[0].until_ns = test_mock_now;
+    EXPECT_EQ_U32(0, named_echo_acknack(third, resent, -10 * (int64_t)MS_NS));
+    rtprop = ap_rtprop_ns(&node.rate[0].ap);
+    reo = rtprop / 4U > LARGE_ECHO_REO_MIN_NS ? rtprop / 4U : LARGE_ECHO_REO_MIN_NS;
+    EXPECT_TRUE(rtprop + reo + (10U * MS_NS) < 250U * MS_NS);
+    mark = sent_n;
+    run_timers_until(resent + rtprop + reo + (10U * MS_NS));
+    EXPECT_EQ_U32(0, count_fragments_from(mark));
+    node.pacers[0].until_ns = test_mock_now;
+    run_timers_until(resent + (252U * MS_NS));
+    EXPECT_EQ_U32(1, count_fragments_from(mark));
+    EXPECT_EQ_U64(2, node.large.measure_timer_resends);
+    // Off an ADAPTIVE link a hold arms nothing, under the same stale echo.
+    ack->repair_min_arrived_ns = 0;
+    uint32_t plain_unit = first_seq + 60U;
+    node.pacers[0].until_ns = test_mock_now;
+    answer_request_for(plain_unit);
+    resent = test_mock_now;
+    struct large_order plain = {.active = true, .timeout = (uint32_t)(tt_SECOND >> LARGE_REPAIR_SHIFT)};
+    echo_order(resent, -10 * (int64_t)MS_NS, -5 * (int64_t)MS_NS, &plain);
+    EXPECT_TRUE(plain.echo && !plain.adaptive);
+    EXPECT_TRUE(!due_after(plain_unit, 5U * MS_NS, &plain));
+    EXPECT_EQ_U32(0, pub.large_cursor.held_count);
+    plain.adaptive = true; // the same hold on an ADAPTIVE link arms it
+    large_repair_slot(&node, plain_unit)->asked = 0;
+    EXPECT_TRUE(!due_after(plain_unit, 0, &plain));
+    EXPECT_EQ_U32(1, pub.large_cursor.held_count);
+    destroy_adaptive();
+}
+
 // F2 (large_probe_heartbeat()): a resend on an ADAPTIVE_MEASURE link is followed a reorder window later by one
 // HEARTBEAT, stamped (its answer's echo shows the resend lost or not); two resends inside the window bring one; a link
 // that does not measure gets none, and resends every half window do not put it off. Mutants: not armed (none); no wait
@@ -2724,6 +2839,7 @@ int main(void) {
     test_an_unreadable_first_train_ends_its_wait();
     test_an_unanswered_first_train_ends_its_wait();
     test_a_named_unit_is_held_for_one_request_at_most();
+    test_a_held_unit_is_resent_by_the_writer();
     if (test_failures != 0) {
         printf("test_train: %d check(s) failed\n", test_failures);
         return 1;

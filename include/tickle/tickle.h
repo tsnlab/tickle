@@ -699,6 +699,9 @@ struct tt_LargeState {
     uint64_t measure_named_releases;
     // ADAPTIVE: first-train waits ended because no ACKNACK about the train came within its answer time (G1b).
     uint64_t train_wait_timeouts;
+    // ADAPTIVE: held units the writer resent on its own, RTprop and the reorder window after their resend (G3,
+    // large_held_timer()).
+    uint64_t measure_timer_resends;
 };
 #endif
 
@@ -3217,6 +3220,17 @@ struct tt_LargeCursor {
     struct tt_Peer deferred_to[tt_LARGE_DEFERRED_REPAIRS];
     uint8_t deferred_count;
     bool deferred_scheduled;
+    // ADAPTIVE links only (G3, research): units a request was held for on a stale echo (large_resend_due()) - each
+    // unit, the reader it was asked for, its resent_at when held and when the writer resends it (tt_get_ns() >> 10)
+    // unless an ACKNACK or a request deals with it first (large_held_timer(), tickle.c). held_scheduled: its scheduler
+    // entry is set, for held_fire_ns.
+    uint32_t held_seq[tt_LARGE_DEFERRED_REPAIRS];
+    uint32_t held_resent[tt_LARGE_DEFERRED_REPAIRS];
+    uint32_t held_due[tt_LARGE_DEFERRED_REPAIRS];
+    struct tt_Peer held_to[tt_LARGE_DEFERRED_REPAIRS];
+    uint64_t held_fire_ns;
+    uint8_t held_count;
+    bool held_scheduled;
 #if tt_HYBRID_TRANSPORT
     uint8_t run_n[tt_LARGE_DESTINATIONS];      // units per datagram to each destination, fixed for the sample (1: MTU)
     uint16_t run_until[tt_LARGE_DESTINATIONS]; // units [0, run_until) go in runs; a re-probe sends only its first

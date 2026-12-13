@@ -12667,6 +12667,59 @@ static uint16_t large_base_lost(struct tt_Context* node, const struct tt_Publish
     return words;
 }
 
+static void large_held_timer(struct tt_Context* node, uint64_t time, void* param);
+
+// The writer's time unit (tt_get_ns() >> LARGE_REPAIR_SHIFT) `due` as an absolute time in ns: now when it has passed.
+static uint64_t large_due_ns(uint32_t due, uint64_t now) {
+    int32_t ahead = (int32_t)(due - (uint32_t)(now >> LARGE_REPAIR_SHIFT));
+    return now + (ahead > 0 ? (uint64_t)ahead << LARGE_REPAIR_SHIFT : 0U);
+}
+
+// G3 (research, DESIGN.md 30.6), ADAPTIVE: a unit whose request was held on a stale echo is resent by the writer once
+// RTprop and the reorder window have passed since its resend - RACK's least round trip (order->rack_floor) when that is
+// longer - unless an ACKNACK or a request deals with it first. The reader, having just named it, names it again only
+// on its retry timer: 97-153 ms after a hold on N4 128 KiB, and the held resend had been lost
+// (wtc_trace_g12c_n4_20261214, WIRE_AB_2026-12-05.md section 34). One resend a hold: the entry is for the resend it was
+// armed after, and goes with it. RTprop not yet known, or the queue full: left to the reader's next request, as before.
+static void large_arm_held_timer(struct tt_Context* node, struct tt_Publisher* pub, const struct tt_LargeRepair* slot,
+                                 const struct tt_Peer* target, const struct large_order* order) {
+    uint8_t link = pace_link(node, target->ip);
+    if (!order->adaptive || !order->echo || !ap_rtprop_known(&node->rate[link].ap)) {
+        return;
+    }
+    struct tt_LargeCursor* cursor = &pub->large_cursor;
+    uint32_t idx = 0;
+    while (idx < cursor->held_count &&
+           !(cursor->held_seq[idx] == slot->seq_no && cursor->held_to[idx].context_id == target->context_id)) {
+        idx++;
+    }
+    if (idx == cursor->held_count) {
+        if (cursor->held_count >= tt_LARGE_DEFERRED_REPAIRS) {
+            return;
+        }
+        cursor->held_count++;
+    }
+    uint32_t wait = (uint32_t)(ap_rtprop_ns(&node->rate[link].ap) >> LARGE_REPAIR_SHIFT) + order->echo_reo;
+    wait = order->rack_floor > wait ? order->rack_floor : wait;
+    cursor->held_seq[idx] = slot->seq_no;
+    cursor->held_resent[idx] = slot->resent_at;
+    cursor->held_due[idx] = slot->resent_at + wait;
+    cursor->held_to[idx] = *target;
+    uint64_t fire = large_due_ns(cursor->held_due[idx], tt_get_ns());
+    if (cursor->held_scheduled && fire >= cursor->held_fire_ns) {
+        return; // the entry set fires first, and finds this one
+    }
+    if (cursor->held_scheduled) {
+        tt_Context_unschedule(node, large_held_timer, pub);
+        cursor->held_scheduled = false;
+    }
+    cursor->held_scheduled = tt_Context_schedule(node, fire, large_held_timer, pub);
+    cursor->held_fire_ns = fire;
+    if (!cursor->held_scheduled) {
+        cursor->held_count = 0; // nothing would send them: left to the reader's next requests
+    }
+}
+
 // Whether the reader has shown progress (large_order_progress()) since slot's last resend.
 static bool large_progressed_since(const struct large_order* order, const struct tt_LargeRepair* slot) {
     return order->progressed && (int32_t)(order->progress_at - slot->resent_at) > 0;
@@ -12676,7 +12729,7 @@ static bool large_progressed_since(const struct large_order* order, const struct
 // (the reader received something sent after it), or a repair timeout past it and past the reader's last progress -
 // doubled for each resend in a row with no progress between (tt_LargeRepair.stalls). Otherwise the request is left
 // unanswered and counted (resend_held); the reader asks again.
-static bool large_resend_due(struct tt_Context* node, const struct tt_Publisher* pub, uint32_t seq_no,
+static bool large_resend_due(struct tt_Context* node, struct tt_Publisher* pub, uint32_t seq_no,
                              const struct tt_Peer* target, const struct large_order* order) {
     struct tt_LargeRepair* slot = large_repair_slot(node, seq_no);
     if (order == NULL || !order->active || !large_repair_is(slot, pub, seq_no, target->context_id) ||
@@ -12747,6 +12800,7 @@ static bool large_resend_due(struct tt_Context* node, const struct tt_Publisher*
         return true;
     }
     slot->asked = order->adaptive ? 1U : 0U;
+    large_arm_held_timer(node, pub, slot, target, order); // G3
     RSTAT_LRO_HELD(seq_no);
     node->large.resend_held++;
     return false;
@@ -13139,6 +13193,11 @@ static void large_release_publisher(struct tt_Context* node, struct tt_Publisher
         pub->large_cursor.deferred_scheduled = false;
     }
     pub->large_cursor.deferred_count = 0;
+    if (pub->large_cursor.held_scheduled) { // and its held units (large_arm_held_timer())
+        tt_Context_unschedule(node, large_held_timer, pub);
+        pub->large_cursor.held_scheduled = false;
+    }
+    pub->large_cursor.held_count = 0;
 #if tt_LARGE_END_HEARTBEAT
     if (pub->large_ack_armed) {
         tt_Context_unschedule(node, large_ack_chase, pub);
@@ -14605,6 +14664,52 @@ static void large_deferred_resume(struct tt_Context* node, uint64_t time, void* 
         cursor->deferred_to[idx] = tos[i];
     }
     tx_class_leave(node, outer_class);
+}
+
+// G3 (large_arm_held_timer()): the held units now due are resent, as a request would have them - large_resend() with
+// no ACKNACK being answered; pacing may still make one wait for the bucket (large_defer_repair()). One that arrived,
+// was left out or went again since it was held is dropped: its hold is over. The rest wait for the next due.
+static void large_held_timer(struct tt_Context* node, uint64_t time, void* param) {
+    UNUSED(time);
+    struct tt_Publisher* pub = (struct tt_Publisher*)param;
+    struct tt_LargeCursor* cursor = &pub->large_cursor;
+    cursor->held_scheduled = false;
+    uint64_t now = tt_get_ns();
+    uint64_t next = UINT64_MAX;
+    uint32_t kept = 0;
+    const uint8_t outer_class = tx_class_enter(node, tt_TX_CLASS_REPAIR);
+    for (uint32_t i = 0; i < cursor->held_count; i++) {
+        uint32_t seq_no = cursor->held_seq[i];
+        struct tt_Peer reader = cursor->held_to[i];
+        const struct tt_LargeRepair* slot = large_repair_slot(node, seq_no);
+        if (!large_repair_is(slot, pub, seq_no, reader.context_id) || slot->left_out != 0 ||
+            slot->resent_at != cursor->held_resent[i]) {
+            continue;
+        }
+        uint64_t fire = large_due_ns(cursor->held_due[i], now);
+        if (fire > now) {
+            cursor->held_seq[kept] = seq_no;
+            cursor->held_resent[kept] = cursor->held_resent[i];
+            cursor->held_due[kept] = cursor->held_due[i];
+            cursor->held_to[kept] = reader;
+            kept++;
+            next = fire < next ? fire : next;
+            continue;
+        }
+        uint64_t sent_before = pub->retransmitted;
+        (void)large_resend(node, pub, seq_no, &reader);
+        if (pub->retransmitted != sent_before) {
+            node->large.measure_timer_resends++;
+            large_arm_probe_heartbeat(node, pub, &reader); // F2: its answer shows this resend lost or not
+        }
+    }
+    tx_class_leave(node, outer_class);
+    cursor->held_count = (uint8_t)kept;
+    if (kept != 0) {
+        cursor->held_scheduled = tt_Context_schedule(node, next, large_held_timer, pub);
+        cursor->held_fire_ns = next;
+        cursor->held_count = cursor->held_scheduled ? cursor->held_count : 0U;
+    }
 }
 
 // Every retained large record, oldest first, to a durable late joiner (deliver_durability_backlog()), each before the
