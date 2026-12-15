@@ -187,6 +187,8 @@ static void test_a_large_send_on_an_adaptive_link(void) {
     sent_count = 0;
     sent_wire_bytes = 0;
     test_mock_send_hook = capture;
+    // The paced start this measures: ab/wire-fp-echo-g12e's K1 (pace_charge()) sends a context's first frames unpaced.
+    node.large.g12e_off |= G12E_K1_OFF;
     uint8_t data[8] = {0};
     EXPECT_EQ_INT(tt_RET_OK, tt_Publisher_publish(&pub, (struct tt_Data*)data));
     run_until_sent();

@@ -803,6 +803,8 @@ static void create_adaptive_with(uint8_t rate_control, uint8_t fragmentation) {
     sample_len = 256U * 1024U;
     sent_n = 0;
     test_mock_send_hook = capture;
+    // The tests before ab/wire-fp-echo-g12e see the behaviour they were written for; its own switch them back on.
+    node.large.g12e_off = G12E_K1_OFF | G12E_K2_OFF | G12E_K3_OFF;
 }
 
 static void create_adaptive(uint8_t rate_control) {
@@ -2646,6 +2648,162 @@ static void test_measure_the_head_is_noted_when_it_goes(void) {
     destroy_adaptive();
 }
 
+// K1 (ab/wire-fp-echo-g12e, pace_charge()): on an ADAPTIVE link the context's first sends go unpaced - the bucket does
+// not move - up to TT_G12E_K1_UNITS full frames on the wire, then paced as before; switched off, every send is paced.
+// Mutants: K1 gone; no limit; the limit not ending the free start.
+static void test_g12e_the_first_sends_go_unpaced(void) {
+    create_adaptive(tt_RATE_CONTROL_ADAPTIVE);
+    node.large.g12e_off = G12E_K2_OFF | G12E_K3_OFF;
+    uint64_t limit = (uint64_t)TT_G12E_K1_UNITS * node.rate[0].unit_wire;
+    uint64_t until = node.pacers[0].until_ns;
+    pace_charge(&node, PEER_IP, 1400U, test_mock_now);
+    EXPECT_EQ_U64(until, node.pacers[0].until_ns); // free: the bucket does not move
+    EXPECT_EQ_U64(1, node.large.k1_free_datagrams);
+    EXPECT_TRUE(node.large.k1_free_bytes > 1400U);
+    for (uint32_t i = 0; i < 200U && !node.large.k1_done; i++) {
+        pace_charge(&node, PEER_IP, 1400U, test_mock_now);
+    }
+    EXPECT_TRUE(node.large.k1_done);
+    EXPECT_TRUE(node.large.k1_free_bytes <= limit);
+    EXPECT_TRUE(node.large.k1_free_bytes + 1600U > limit); // all of it was used
+    EXPECT_TRUE(node.large.k1_free_datagrams >= TT_G12E_K1_UNITS - 2U);
+    EXPECT_TRUE(node.pacers[0].until_ns > test_mock_now); // the send that ended it was paced
+    until = node.pacers[0].until_ns;
+    uint64_t free_datagrams = node.large.k1_free_datagrams;
+    pace_charge(&node, PEER_IP, 1400U, test_mock_now);
+    EXPECT_TRUE(node.pacers[0].until_ns > until);
+    EXPECT_EQ_U64(free_datagrams, node.large.k1_free_datagrams);
+    destroy_adaptive();
+    create_adaptive(tt_RATE_CONTROL_ADAPTIVE); // switched off (the tests before it): paced from the first
+    until = node.pacers[0].until_ns > test_mock_now ? node.pacers[0].until_ns : test_mock_now;
+    pace_charge(&node, PEER_IP, 1400U, test_mock_now);
+    EXPECT_TRUE(node.pacers[0].until_ns > until);
+    EXPECT_EQ_U64(0, node.large.k1_free_datagrams);
+    destroy_adaptive();
+}
+
+// K2 (large_resend_due()): on an ADAPTIVE link a request for a resent unit is answered once TT_G12E_K2_GAP has passed
+// since its last resend, whatever G2, RACK or the timeout would hold; inside the gap it is held. Off an ADAPTIVE link
+// it is held as before. Mutants: K2 gone; no gap; on any link.
+static void test_g12e_the_writer_answers_without_a_hold(void) {
+    create_adaptive(tt_RATE_CONTROL_ADAPTIVE);
+    node.large.g12e_off = G12E_K1_OFF | G12E_K3_OFF;
+    uint32_t first_seq = pub.seq_no + 1U;
+    publish_and_send();
+    node.pacers[0].until_ns = test_mock_now;
+    struct tt_PeerAck* ack = find_peer_ack(&pub, PEER_ID, PEER_ENTITY);
+    EXPECT_TRUE(ack != NULL);
+    ack->repair_srtt_ns = 500U * (uint32_t)MS_NS; // the repair timeout: 1 s; no RACK
+    ack->repair_rack_rtt_ns = 0;
+    ack->repair_min_arrived_ns = 0;
+    uint32_t unit = first_seq + 30U;
+    uint32_t mark = sent_n;
+    named_acknack(unit); // its resend
+    EXPECT_EQ_U32(1, count_fragments_from(mark));
+    test_mock_now += 5U * MS_NS; // inside the gap: held
+    node.pacers[0].until_ns = test_mock_now;
+    mark = sent_n;
+    uint64_t held = node.large.resend_held;
+    named_acknack(unit);
+    EXPECT_EQ_U32(0, count_fragments_from(mark));
+    EXPECT_EQ_U64(held + 1U, node.large.resend_held);
+    EXPECT_EQ_U64(0, node.large.k2_resends);
+    for (uint32_t i = 0; i < 3U; i++) { // every 10 ms after: answered each time, no hold, no back-off
+        test_mock_now += 10U * MS_NS;
+        node.pacers[0].until_ns = test_mock_now;
+        mark = sent_n;
+        named_acknack(unit);
+        EXPECT_EQ_U32(1, count_fragments_from(mark));
+    }
+    EXPECT_EQ_U64(3, node.large.k2_resends);
+    // Off an ADAPTIVE link the request is held as before.
+    uint32_t plain_unit = first_seq + 50U;
+    node.pacers[0].until_ns = test_mock_now;
+    answer_request_for(plain_unit);
+    struct large_order plain = {.active = true, .timeout = (uint32_t)(tt_SECOND >> LARGE_REPAIR_SHIFT)};
+    EXPECT_TRUE(!due_after(plain_unit, 20U * MS_NS, &plain));
+    EXPECT_EQ_U64(3, node.large.k2_resends);
+    destroy_adaptive();
+}
+
+// K3 (large_resend()): a unit asked for again RTprop or more after its first resend goes as TT_G12E_K3_DATA_COPIES
+// copies; asked for again sooner, once; switched off, once. Mutants: K3 gone; copies from the second resend whatever
+// its age; the age taken from the last resend instead of the first.
+static void test_g12e_a_stalled_resend_goes_as_copies(void) {
+    create_adaptive(tt_RATE_CONTROL_ADAPTIVE);
+    node.large.g12e_off = G12E_K1_OFF;
+    uint32_t first_seq = pub.seq_no + 1U;
+    publish_and_send();
+    node.pacers[0].until_ns = test_mock_now;
+    uint64_t rtprop = ap_rtprop_ns(&node.rate[0].ap);
+    EXPECT_TRUE(rtprop > 8U * MS_NS && rtprop <= 16U * MS_NS); // 10 ms here
+    uint32_t unit = first_seq + 30U;
+    uint32_t mark = sent_n;
+    named_acknack(unit); // its first resend
+    EXPECT_EQ_U32(1, count_fragments_from(mark));
+    test_mock_now += 8U * MS_NS; // the first resend younger than RTprop: once
+    node.pacers[0].until_ns = test_mock_now;
+    mark = sent_n;
+    named_acknack(unit);
+    EXPECT_EQ_U32(1, count_fragments_from(mark));
+    EXPECT_EQ_U64(0, node.large.k3_data_copies);
+    test_mock_now += 8U * MS_NS; // the first a round trip old, the last not: stalled
+    node.pacers[0].until_ns = test_mock_now;
+    mark = sent_n;
+    named_acknack(unit);
+    EXPECT_EQ_U32(TT_G12E_K3_DATA_COPIES, count_fragments_from(mark));
+    EXPECT_EQ_U64(TT_G12E_K3_DATA_COPIES - 1U, node.large.k3_data_copies);
+    destroy_adaptive();
+    create_adaptive(tt_RATE_CONTROL_ADAPTIVE); // switched off: once
+    node.large.g12e_off = G12E_K1_OFF | G12E_K3_OFF;
+    first_seq = pub.seq_no + 1U;
+    publish_and_send();
+    node.pacers[0].until_ns = test_mock_now;
+    unit = first_seq + 30U;
+    named_acknack(unit);
+    test_mock_now += rtprop + (20U * MS_NS);
+    node.pacers[0].until_ns = test_mock_now;
+    mark = sent_n;
+    named_acknack(unit);
+    EXPECT_EQ_U32(1, count_fragments_from(mark));
+    EXPECT_EQ_U64(0, node.large.k3_data_copies);
+    destroy_adaptive();
+}
+
+// K2 and K3 on the reader (acknack_retry_delay(), repair_in_flight_ns(), g12e_nack_copies()): a reader of large
+// samples on a context with an ADAPTIVE link retries every 10 ms with no back-off and names again what it named 10 ms
+// ago; its retry goes as TT_G12E_K3_NACK_COPIES copies once the watermark's first request is older than the repair
+// transit time, once before. A writer it has no large sample from, or switched off: as before. Mutants: K2 gone; the
+// back-off kept; K3 before the transit time; K3 for any proxy.
+static void test_g12e_the_reader_asks_again_every_10_ms(void) {
+    create_adaptive(tt_RATE_CONTROL_ADAPTIVE);
+    node.large.g12e_off = G12E_K1_OFF;
+    struct tt_WriterProxy proxy;
+    memset(&proxy, 0, sizeof(proxy));
+    proxy.transit_srtt_ns = 40U * (uint32_t)MS_NS;
+    proxy.transit_rttvar_ns = 2U * (uint32_t)MS_NS;
+    proxy.backoff = 3;
+    EXPECT_TRUE(repair_in_flight_ns(&node, &proxy) >= 48U * MS_NS); // no large sample from it: as before
+    EXPECT_TRUE(acknack_retry_delay(&node, &proxy) != TT_G12E_K2_REASK_NS);
+    proxy.large_arrival_ns = test_mock_now + 1U;
+    EXPECT_EQ_U64(TT_G12E_K2_REASK_NS, repair_in_flight_ns(&node, &proxy));
+    EXPECT_EQ_U64(TT_G12E_K2_REASK_NS, acknack_retry_delay(&node, &proxy)); // the back-off ignored
+    proxy.ack_seq_no = 100U;
+    proxy.probe_seq_no = 100U;
+    proxy.probe_ns = test_mock_now + 1U;
+    uint64_t transit = (40U + 8U) * MS_NS; // srtt + 4 rttvar
+    EXPECT_EQ_U32(1, g12e_nack_copies(&node, &proxy, proxy.probe_ns + transit - MS_NS));
+    EXPECT_EQ_U32(TT_G12E_K3_NACK_COPIES, g12e_nack_copies(&node, &proxy, proxy.probe_ns + transit + MS_NS));
+    proxy.probe_seq_no = 99U; // the probe is another watermark's
+    EXPECT_EQ_U32(1, g12e_nack_copies(&node, &proxy, proxy.probe_ns + transit + MS_NS));
+    proxy.probe_seq_no = 100U;
+    node.large.g12e_off = G12E_K1_OFF | G12E_K2_OFF | G12E_K3_OFF;
+    EXPECT_TRUE(repair_in_flight_ns(&node, &proxy) >= 48U * MS_NS);
+    EXPECT_TRUE(acknack_retry_delay(&node, &proxy) != TT_G12E_K2_REASK_NS);
+    EXPECT_EQ_U32(1, g12e_nack_copies(&node, &proxy, proxy.probe_ns + transit + MS_NS));
+    destroy_adaptive();
+}
+
 int main(void) {
     tt_current_log_level = TT_LOG_NONE;
     test_first_sample_sets_the_rate();
@@ -2724,6 +2882,10 @@ int main(void) {
     test_an_unreadable_first_train_ends_its_wait();
     test_an_unanswered_first_train_ends_its_wait();
     test_a_named_unit_is_held_for_one_request_at_most();
+    test_g12e_the_first_sends_go_unpaced();
+    test_g12e_the_writer_answers_without_a_hold();
+    test_g12e_a_stalled_resend_goes_as_copies();
+    test_g12e_the_reader_asks_again_every_10_ms();
     if (test_failures != 0) {
         printf("test_train: %d check(s) failed\n", test_failures);
         return 1;

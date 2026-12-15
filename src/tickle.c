@@ -52,6 +52,39 @@ _Static_assert(offsetof(struct tt_Context, tx_buffer) % 4 == 0, "tx_buffer not 4
 // passing runtime check insufficient, which is how a guard comes to be sufficient by accident.
 _Static_assert(sizeof(struct tt_SegmentHeader) % 4 == 0, "tt_SegmentHeader must keep slots 4-aligned");
 _Static_assert(sizeof(struct tt_SegmentSlot) % 4 == 0, "tt_SegmentSlot must keep payloads 4-aligned");
+#if tt_LARGE_SAMPLES
+// ab/wire-fp-echo-g12e (research; WIRE_AB_2026-12-05.md sections 43-45), ADAPTIVE links only, each its own switch so
+// its share can be measured alone (-DTT_G12E_K1=0 and so on):
+// K1 - a context's first sends on an adaptive link go unpaced, up to TT_G12E_K1_UNITS full frames on the wire, then
+//      at the estimator's rate as before. The start rate (8 Mbit/s at most) took sample 0 of a 128 KiB stream 125-145
+//      ms against Fast DDS's 78 (M2), 60 of the 99 M2 samples over 134 ms (section 43.2). 96 frames stay under the
+//      rig's shallowest netem queue (100).
+// K2 - a reader on an adaptive link asks again for what a large sample still misses every TT_G12E_K2_REASK_NS, with
+//      no back-off, naming everything not named within that time; the writer answers every request for a unit
+//      resent at least TT_G12E_K2_GAP (~us) ago, holding nothing else (G2's hold, RACK, the timeout and its back-off
+//      are not consulted). netem's loss model steps per packet, so a lost resend's retry is lost about half the time,
+//      and the tail is attempts x round time (section 43.3).
+// K3 - a unit asked for again a round trip (RTprop) after its first resend goes as TT_G12E_K3_DATA_COPIES copies,
+//      and a reader whose oldest missing unit has waited past its repair transit time sends its re-request
+//      TT_G12E_K3_NACK_COPIES times.
+#ifndef TT_G12E_K1
+#define TT_G12E_K1 1
+#endif
+#ifndef TT_G12E_K2
+#define TT_G12E_K2 1
+#endif
+#ifndef TT_G12E_K3
+#define TT_G12E_K3 1
+#endif
+#define TT_G12E_K1_UNITS 96U
+#define TT_G12E_K2_REASK_NS (10ULL * 1000000ULL)
+#define TT_G12E_K2_GAP 7800U // ~8 ms in tt_get_ns() >> 10 units: requests closer than that are one request
+#define TT_G12E_K3_DATA_COPIES 4U
+#define TT_G12E_K3_NACK_COPIES 3U
+#define G12E_K1_OFF 1U // tt_LargeState.g12e_off
+#define G12E_K2_OFF 2U
+#define G12E_K3_OFF 4U
+#endif
 _Static_assert(offsetof(struct tt_Context, rx_buffer) % 8 == 0, "rx_buffer not 8-aligned in tt_Context");
 // What that 8-alignment is for (tickle.h, tt_Context.rx_buffer): a DATA alone in its datagram has its payload at 4 mod
 // 8 in every receive buffer, so a 4-byte prefix and then a struct with 64-bit members lands aligned for it.
@@ -4082,6 +4115,21 @@ static void pace_charge(struct tt_Context* node, uint32_t ip, size_t len, uint64
     if (pacer->ns_per_byte_q16 == 0) {
         return; // a link that is not paced, beside one that is
     }
+#if tt_LARGE_SAMPLES
+#if TT_G12E_K1
+    if (__builtin_expect(node->rate[link].adaptive, 0) && !node->large.k1_done &&
+        (node->large.g12e_off & G12E_K1_OFF) == 0) {
+        uint64_t wire = pace_wire_bytes(pacer, (uint32_t)len);
+        if (node->large.k1_free_bytes + wire <= (uint64_t)TT_G12E_K1_UNITS * node->rate[link].unit_wire) {
+            node->large.k1_free_bytes += wire; // K1: the first sends go unpaced, still counted by the estimator
+            node->large.k1_free_datagrams++;
+            rate_note_send(node, link, now, (uint32_t)wire);
+            return;
+        }
+        node->large.k1_done = true;
+    }
+#endif
+#endif
     uint64_t start = pacer->until_ns > now ? pacer->until_ns : now;
     pacer->until_ns = start + pace_cost_ns(pacer, (uint32_t)len);
     if (__builtin_expect(node->rate[link].adaptive, 0)) {
@@ -12672,6 +12720,24 @@ static bool large_progressed_since(const struct large_order* order, const struct
     return order->progressed && (int32_t)(order->progress_at - slot->resent_at) > 0;
 }
 
+#if TT_G12E_K2
+// K2, for large_resend_due(): on an ADAPTIVE link a unit already resent is answered (1) unless a resend went within
+// TT_G12E_K2_GAP (0) - the reader asks at its own 10 ms cadence, and the ACKNACKs one event draws (several within a
+// millisecond) are one request. Counted either way (k2_resends, resend_held). -1: K2 does not apply.
+static int g12e_resend_due(struct tt_Context* node, const struct large_order* order,
+                           const struct tt_LargeRepair* slot) {
+    if (!order->adaptive || (node->large.g12e_off & G12E_K2_OFF) != 0) {
+        return -1;
+    }
+    if ((uint32_t)(tt_get_ns() >> LARGE_REPAIR_SHIFT) - slot->resent_at >= TT_G12E_K2_GAP) {
+        node->large.k2_resends++;
+        return 1;
+    }
+    node->large.resend_held++;
+    return 0;
+}
+#endif
+
 // Whether the unit seq_no a reader just asked for is due a resend: never resent to it, its last resend shown lost
 // (the reader received something sent after it), or a repair timeout past it and past the reader's last progress -
 // doubled for each resend in a row with no progress between (tt_LargeRepair.stalls). Otherwise the request is left
@@ -12683,6 +12749,12 @@ static bool large_resend_due(struct tt_Context* node, const struct tt_Publisher*
         slot->left_out != 0) {
         return true; // never resent to it, or an ACKNACK has since left it out (large_order_left_out())
     }
+#if TT_G12E_K2
+    int k2_due = g12e_resend_due(node, order, slot);
+    if (k2_due >= 0) {
+        return k2_due != 0; // K2
+    }
+#endif
     if (order->shown && large_serial_after(order->shown_serial, slot->serial)) {
         RSTAT_LRO_RELEASED(seq_no, false, false, 0, 0);
         return true; // something sent after its resend arrived: on a path that keeps order, the resend was lost
@@ -12775,6 +12847,7 @@ static void large_note_resent(struct tt_Context* node, const struct tt_Publisher
         slot->left_out = 0;
         slot->resends = 1;
         slot->stalls = 0;
+        slot->first_at = now;
         uint32_t sent_at = 0;
         slot->hold = large_unit_sent_after(record, &sent_at) != 0 ? now - sent_at : 0;
     } else {
@@ -12788,6 +12861,7 @@ static void large_note_resent(struct tt_Context* node, const struct tt_Publisher
         slot->left_out = 0;
         slot->untimed = 0;
         slot->stalls = 0;
+        slot->first_at = now;
         uint32_t sent_at = 0;
         slot->hold = large_unit_sent_after(record, &sent_at) != 0 ? now - sent_at : 0;
     }
@@ -14495,6 +14569,22 @@ static void large_defer_repair(struct tt_Context* node, struct tt_Publisher* pub
     }
 }
 
+#if TT_G12E_K3
+// K3: whether seq_no, about to go to target again, has been asked for since its first resend went to it a round trip
+// (the link's RTprop) ago or more - stalled, as a lost resend's retry on a per-packet loss chain is.
+static bool large_k3_stalled(struct tt_Context* node, const struct tt_Publisher* pub, uint32_t seq_no,
+                             const struct tt_Peer* target) {
+    const struct tt_RateControl* rate = &node->rate[pace_link(node, target->ip)];
+    const struct tt_LargeRepair* slot = large_repair_slot(node, seq_no);
+    if (!rate->adaptive || (node->large.g12e_off & G12E_K3_OFF) != 0 ||
+        !large_repair_is(slot, pub, seq_no, target->context_id) || slot->left_out != 0 || slot->resends == 0) {
+        return false;
+    }
+    uint32_t rtprop = (uint32_t)(ap_rtprop_ns(&rate->ap) >> LARGE_REPAIR_SHIFT);
+    return (uint32_t)(tt_get_ns() >> LARGE_REPAIR_SHIFT) - slot->first_at >= rtprop;
+}
+#endif
+
 // Resends the one datagram of a large sample a reader asked for, addressed to it, straight from the record's buffer.
 // A datagram not yet sent the first time is left to the send in progress.
 static enum large_resend_result large_resend(struct tt_Context* node, struct tt_Publisher* pub, uint32_t seq_no,
@@ -14533,6 +14623,9 @@ static enum large_resend_result large_resend(struct tt_Context* node, struct tt_
         record->ref_resent = node->large_ref.acknack_serial - 1U; // not taken after all: its datagrams go below
     }
 #endif
+#if TT_G12E_K3
+    bool stalled = large_k3_stalled(node, pub, seq_no, target);
+#endif
     if (!large_resend_due(node, pub, seq_no, target, node->large.acknack_order)) {
         return LARGE_RESEND_SENT; // its last resend is not yet shown lost: on its way, or the reader asks again
     }
@@ -14558,6 +14651,17 @@ static enum large_resend_result large_resend(struct tt_Context* node, struct tt_
     if (__builtin_expect(node->pacing, 0)) {
         rate_note_resent(node, target, record, index);
     }
+#if TT_G12E_K3
+    // K3: the copies go back to back; the estimator counts each as a repair, not a new unit (rate_note_send()).
+    for (uint32_t copy = 1; stalled && copy < TT_G12E_K3_DATA_COPIES; copy++) {
+        node->rate[pace_link(node, target->ip)].repair_next = true;
+        node->tx_seq_span = 1;
+        if (!send_datagram(node, &dgram, target, 1)) {
+            break;
+        }
+        node->large.k3_data_copies++;
+    }
+#endif
     RSTAT_INC(retransmitted);
     pub->retransmitted++;
     return LARGE_RESEND_SENT;
@@ -17673,7 +17777,51 @@ static uint32_t discovery_seed_ns(const struct tt_Context* node, const struct tt
 // as its mean (rttvar ~ srtt), and every one later than srtt was asked for again. The transit is not the recovery
 // estimate the timer runs on, which a lost repair or a bounded reader's declines lengthen: f3451cd8 was about a reader
 // whose timer had grown to ~130 ms while its writer, stopped and refused, would have answered within a round trip.
+#if tt_LARGE_SAMPLES
+#if TT_G12E_K2 || TT_G12E_K3
+// K2/K3 (`off`, G12E_K2_OFF or _K3_OFF, not switched off): a reader of large samples on a context with an adaptive
+// link. Any link, not the writer's: the rig's contexts have one (research).
+static bool g12e_reader(const struct tt_Context* node, const struct tt_WriterProxy* proxy, uint8_t off) {
+    if (proxy->large_arrival_ns == 0 || (node->large.g12e_off & off) != 0) {
+        return false;
+    }
+    for (uint32_t link = 0; link < tt_MAX_LINK_COUNT; link++) {
+        if (node->rate[link].adaptive) {
+            return true;
+        }
+    }
+    return false;
+}
+#endif
+#endif
+
+#if tt_LARGE_SAMPLES
+#if TT_G12E_K3
+// K3: how many times a retry goes (acknack_retry()) - TT_G12E_K3_NACK_COPIES when the oldest missing unit was first
+// asked for (tt_WriterProxy.probe_ns, the watermark's first request) longer ago than a repair takes to come back (the
+// transit srtt + max(G, 4 rttvar), repair_in_flight_ns()'s own estimate): stalled. Once otherwise, or before a
+// transit is timed.
+static uint32_t g12e_nack_copies(const struct tt_Context* node, const struct tt_WriterProxy* proxy, uint64_t now) {
+    if (!g12e_reader(node, proxy, G12E_K3_OFF) || proxy->probe_ns == 0 || proxy->probe_seq_no != proxy->ack_seq_no ||
+        proxy->transit_srtt_ns == 0) {
+        return 1U;
+    }
+    uint64_t spread = 4ULL * proxy->transit_rttvar_ns;
+    uint64_t granularity = reliable_retry_granularity(node);
+    uint64_t transit = (uint64_t)proxy->transit_srtt_ns + (spread > granularity ? spread : granularity);
+    return now - proxy->probe_ns >= transit ? TT_G12E_K3_NACK_COPIES : 1U;
+}
+#endif
+#endif
+
 static uint64_t repair_in_flight_ns(const struct tt_Context* node, const struct tt_WriterProxy* proxy) {
+#if tt_LARGE_SAMPLES
+#if TT_G12E_K2
+    if (g12e_reader(node, proxy, G12E_K2_OFF)) {
+        return TT_G12E_K2_REASK_NS; // K2: named again once 10 ms have passed since it was last named
+    }
+#endif
+#endif
     if (proxy->transit_srtt_ns == 0) {
         return node->opts.reliable.retry_initial;
     }
@@ -18480,6 +18628,13 @@ static void note_large_arrival(struct tt_Context* node, struct tt_WriterProxy* p
 // request a resend of everything it names. A KEEP_ALL writer's gaps keep the plain interval, as they always had: they
 // never gave up, and its flow control waits on exactly that repair.
 static uint64_t acknack_retry_delay(const struct tt_Context* node, const struct tt_WriterProxy* proxy) {
+#if tt_LARGE_SAMPLES
+#if TT_G12E_K2
+    if (g12e_reader(node, proxy, G12E_K2_OFF)) {
+        return TT_G12E_K2_REASK_NS; // K2: every 10 ms, no back-off
+    }
+#endif
+#endif
     uint64_t interval = reliable_retry_interval(node, proxy);
     if (proxy->keep_all == tt_WRITER_KEEP_ALL_YES) {
         return interval;
@@ -18601,6 +18756,15 @@ static void acknack_retry(struct tt_Context* node, uint64_t time, void* param) {
         send_acknack_skipping(node, proxy, 0, highest, skips, skip_count);
     } else {
         send_acknack(node, proxy);
+#if TT_G12E_K2
+        node->large.k2_reasks += g12e_reader(node, proxy, G12E_K2_OFF) ? 1U : 0U;
+#endif
+#if TT_G12E_K3
+        for (uint32_t copy = 1; copy < g12e_nack_copies(node, proxy, checked_ns); copy++) {
+            send_acknack(node, proxy);
+            node->large.k3_nack_copies++;
+        }
+#endif
     }
 #else
     send_acknack(node, proxy);
@@ -18725,8 +18889,20 @@ static void maybe_arm_acknack_retry(struct tt_Context* node, struct tt_WriterPro
         RSTAT_INC(acknack_immediate);
         send_acknack(node, proxy);
         proxy->retry = 0;
+#if tt_LARGE_SAMPLES
+#if TT_G12E_K2
+        // K2: the first retry too (acknack_retry() still paces a send in progress).
+        uint64_t first_retry =
+            g12e_reader(node, proxy, G12E_K2_OFF) ? TT_G12E_K2_REASK_NS : reliable_unseeded_retry_interval(node, proxy);
+        if (tt_Context_schedule(node, tt_get_ns() + first_retry, acknack_retry, proxy)) {
+#else
         if (tt_Context_schedule(node, tt_get_ns() + reliable_unseeded_retry_interval(node, proxy), acknack_retry,
                                 proxy)) {
+#endif
+#else
+        if (tt_Context_schedule(node, tt_get_ns() + reliable_unseeded_retry_interval(node, proxy), acknack_retry,
+                                proxy)) {
+#endif
             proxy->acknack_scheduled = true;
         } else {
             TT_LOG_ERROR("Cannot schedule acknack_retry");
@@ -30604,7 +30780,8 @@ static tt_ret_t node_destroy_locked(struct tt_Context* node) {
     TT_LOG_INFO(
         "Node %u large: published=%lu reassembled=%lu abandoned=%lu no_buffer=%lu dropped=%lu duplicate=%lu "
         "tail_abandoned=%lu window_too_small=%lu send_waits=%lu encoded_by_range=%lu encode_failed=%lu "
-        "send_writable=%lu discovery_replies_skipped=%lu resend_held=%lu repairs_requeued=%lu requeued_sent=%lu",
+        "send_writable=%lu discovery_replies_skipped=%lu resend_held=%lu repairs_requeued=%lu requeued_sent=%lu"
+        " k1_free_bytes=%lu k1_free_datagrams=%lu k2_resends=%lu k2_reasks=%lu k3_data_copies=%lu k3_nack_copies=%lu",
         node->id, (unsigned long)node->large.published, (unsigned long)node->large.reassembled,
         (unsigned long)node->large.abandoned, (unsigned long)node->large.no_buffer, (unsigned long)node->large.dropped,
         (unsigned long)node->large.duplicate, (unsigned long)node->large.tail_abandoned,
@@ -30612,7 +30789,10 @@ static tt_ret_t node_destroy_locked(struct tt_Context* node) {
         (unsigned long)node->large.encoded_by_range, (unsigned long)node->large.encode_failed,
         (unsigned long)node->large.send_writable, (unsigned long)node->large.discovery_replies_skipped,
         (unsigned long)node->large.resend_held, (unsigned long)node->large.repairs_requeued,
-        (unsigned long)node->large.requeued_sent);
+        (unsigned long)node->large.requeued_sent, (unsigned long)node->large.k1_free_bytes,
+        (unsigned long)node->large.k1_free_datagrams, (unsigned long)node->large.k2_resends,
+        (unsigned long)node->large.k2_reasks, (unsigned long)node->large.k3_data_copies,
+        (unsigned long)node->large.k3_nack_copies);
     large_release_assemblies(node); // every sample still being put together: its buffer back to the caller
 #if tt_LARGE_SHM
     TT_LOG_INFO("Node %u large_ref: sent=%lu received=%lu refused=%lu dropped=%lu region_full=%lu", node->id,

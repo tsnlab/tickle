@@ -498,6 +498,9 @@ struct tt_LargeRepair {
     uint8_t stalls : 3;
     // ADAPTIVE: a request for it was held since it last went (large_resend_due(), G2).
     uint8_t asked : 1;
+    // When it first went to that reader (the same units as resent_at): K3 (research, tickle.c TT_G12E_K3) takes a unit
+    // whose first resend is a round trip old and still asked for as stalled.
+    uint32_t first_at;
 };
 
 #if tt_LARGE_SHM
@@ -699,6 +702,19 @@ struct tt_LargeState {
     uint64_t measure_named_releases;
     // ADAPTIVE: first-train waits ended because no ACKNACK about the train came within its answer time (G1b).
     uint64_t train_wait_timeouts;
+    // ab/wire-fp-echo-g12e (research, tickle.c TT_G12E_K1..K3), ADAPTIVE links only. K1: the bytes on the wire the
+    // context's first sends took unpaced, the datagrams, and whether that free start is over. K2: requests the writer
+    // answered after a resend without holding them, and the retries a reader sent at the 10 ms cadence. K3: the extra
+    // copies of stalled resends the writer sent, and the extra copies of a stalled reader's re-request.
+    uint64_t k1_free_bytes;
+    uint64_t k1_free_datagrams;
+    bool k1_done;
+    uint64_t k2_resends;
+    uint64_t k2_reasks;
+    uint64_t k3_data_copies;
+    uint64_t k3_nack_copies;
+    // Switches each off at run time, for tests of the behaviour before them: G12E_K1_OFF, _K2_OFF, _K3_OFF (tickle.c).
+    uint8_t g12e_off;
 };
 #endif
 
