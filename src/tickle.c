@@ -14071,6 +14071,16 @@ static void train_sent(struct tt_Context* node, struct tt_Publisher* pub, const 
             ack->train_round = rate->train_round;
         }
     }
+    // While a Subscriber is still owed its match point (tt_PeerAck.first_owed_seq_no), the match Heartbeat goes first
+    // in the same datagram, as ahead of the end-of-sample HEARTBEAT (large_send_end_heartbeat()). This HEARTBEAT
+    // follows the sample's first units, so with the match Heartbeat ahead of the sample and the datagram holding unit 0
+    // both lost it was the reader's first contact: a VOLATILE reader took last + 1 as its baseline - past units it had
+    // been sent after the match - never asked for them, and abandoned the sample (fmtu, sample 0, 9 runs in the g12
+    // family; WIRE_AB_2026-12-05.md section 46).
+    uint32_t owed = 0;
+    if (match_point_owed(pub, &owed)) {
+        encode_heartbeat_range(node, pub, first, owed - 1U, false, NULL, 0, tt_HEARTBEAT_FLAG_FINAL);
+    }
     encode_heartbeat_range(node, pub, first, last, true, dest, 1, tt_HEARTBEAT_FLAG_TRAIN);
 }
 
@@ -16502,6 +16512,16 @@ static tt_ret_t publisher_request_ack_locked(struct tt_Publisher* pub) {
     // it there, to ride the solicitation as before.
     if (pub->node->tx_tail != sizeof(struct tt_Header)) {
         flush_batched(pub->node);
+    }
+    // While a Subscriber is still owed its match point (tt_PeerAck.first_owed_seq_no), the match Heartbeat goes first
+    // in the same datagram, as ahead of the periodic and end-of-sample HEARTBEATs. With the match Heartbeat and the
+    // datagram of a sample published after the match both lost, this solicitation (rmw_publisher_wait_for_all_acked(),
+    // the ack solicit period) was the reader's first contact: a VOLATILE reader took last + 1 as its baseline and never
+    // asked for the sample (tests/test_hybrid_send.c, a small sample lost with its match point; WIRE_AB_2026-12-05.md
+    // section 47).
+    uint32_t owed = 0;
+    if (match_point_owed(pub, &owed)) {
+        encode_heartbeat_range(pub->node, pub, first_seq_no, owed - 1U, false, NULL, 0, tt_HEARTBEAT_FLAG_FINAL);
     }
     encode_and_send_heartbeat(pub->node, pub, first_seq_no, live_peers, live_count, 0);
     return tt_RET_OK;
