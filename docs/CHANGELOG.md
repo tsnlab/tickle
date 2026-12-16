@@ -11,6 +11,22 @@ read them with `git show 3c0c505b:<path>` ([DESIGN.md](DESIGN.md), section 16).
 
 ## [Unreleased]
 
+### Fixed
+
+- **A reader's first sample is no longer lost when the HEARTBEAT that first reaches it lacks the match point**
+  (`tt_VERSION` unchanged, no wire format change). A writer owes each newly matched reader its match point
+  (`tt_PeerAck.first_owed_seq_no`): the match Heartbeat goes ahead of the first sample and ahead of every HEARTBEAT the
+  reader could receive first, so a VOLATILE reader never takes a baseline past a sample published after the match. Two
+  HEARTBEATs did not carry it. With the match Heartbeat and the sample's first datagram lost, either was the reader's
+  first contact, its baseline went past the sample, and the sample was never asked for or reported lost:
+  - the TRAIN HEARTBEAT that closes an ADAPTIVE link's packet train (`train_sent()`; rig, 9 of about 1,250 fmtu runs,
+    sample 0);
+  - the ack solicitation (`tt_Publisher_request_ack()`, `rmw_publisher_wait_for_all_acked()`, the ack solicit period),
+    on any link.
+
+  Both now carry the match Heartbeat first in the same datagram while one is owed. The ETHERNET build's object changes
+  (the solicitation); behaviour changes only while a match point is owed. Both are present in 2.2.0.
+
 ## [2.2.0] - 2026-12-05
 
 The wireless and time-varying stage of the user's release order (2026-11-01), on emulated links (netem, `tc`) and the two-Pi

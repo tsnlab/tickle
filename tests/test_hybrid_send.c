@@ -3260,6 +3260,63 @@ static void test_a_periodic_heartbeat_carries_the_match_point(void) {
     }
 }
 
+// A small sample (one DATA, no large path, no ADAPTIVE) published right after the match: its datagram - the match
+// Heartbeat ahead of the DATA (put_match_heartbeat()) - is lost, so the reader's first contact is whatever HEARTBEAT
+// the writer sends next, which names the sample (last = first_seq_no). Arm 0: the periodic Heartbeat; arm 1: a
+// liveliness assertion (tt_Publisher_assert_liveliness()); arm 2: tt_Publisher_request_ack(). Nothing else is sent
+// (sim_settle()'s pause Heartbeat off). A VOLATILE reader whose first contact carries no match point takes last + 1 as
+// its baseline and never asks for the sample (WIRE_AB_2026-12-05.md section 47: is the match point general, or
+// ADAPTIVE-only?).
+static bool small_first_dropping;
+static uint32_t small_first_dropped;
+
+static bool drop_the_first_datagram(const struct sim_datagram* d) {
+    bool drop = small_first_dropping && d->from == SENDER_ID;
+    small_first_dropped += drop ? 1U : 0U;
+    return drop;
+}
+
+static int small_sample_first_contact(int arm) {
+    init_one(200U, FULL_CEILING, true);
+    sim_start(0);
+    sim_announce();
+    small_first_dropping = true;
+    small_first_dropped = 0;
+    sim_drop_hook = drop_the_first_datagram;
+    EXPECT_EQ_INT(tt_RET_OK, sim_publish(1));
+    small_first_dropping = false;
+    EXPECT_EQ_U32(1, small_first_dropped); // the treatment: the one datagram, match Heartbeat and DATA, lost
+    EXPECT_EQ_U32(tt_CONTEXT_ID_INVALID, readers[0].sub.writers[0].context_id); // no first contact yet
+    uint64_t pause = sim_pause_heartbeat_ns;
+    sim_pause_heartbeat_ns = 0;
+    if (arm == 0) {
+        EXPECT_EQ_INT(tt_RET_OK, tt_Publisher_set_heartbeat_period(&pub, SIM_PAUSE_HEARTBEAT_NS));
+    } else if (arm == 1) {
+        pub.liveliness_lease_duration_ns = tt_SECOND;
+        pub.liveliness_asserted_ns = 0;
+        EXPECT_EQ_INT(tt_RET_OK, tt_Publisher_assert_liveliness(&pub));
+    } else {
+        EXPECT_EQ_INT(tt_RET_OK, tt_Publisher_request_ack(&pub));
+    }
+    sim_drain();
+    sim_settle(1, 5 * tt_SECOND);
+    EXPECT_EQ_INT(tt_RET_OK, tt_Publisher_set_heartbeat_period(&pub, 0));
+    pub.liveliness_lease_duration_ns = 0;
+    sim_pause_heartbeat_ns = pause;
+    sim_drop_hook = NULL;
+    if (readers[0].delivered != 1) {
+        printf("test_hybrid_send: small sample, first contact arm %d: not delivered (baseline %u, sample %u)\n", arm,
+               readers[0].sub.writers[0].ack_seq_no, first_seq_no);
+    }
+    return readers[0].delivered;
+}
+
+static void test_a_small_sample_lost_with_its_match_point_is_delivered(void) {
+    for (int arm = 0; arm < 3; arm++) {
+        EXPECT_EQ_INT(1, small_sample_first_contact(arm));
+    }
+}
+
 // The initial HEARTBEAT a re-registration draws carries the match point too. Every new generation of a reader's
 // announce re-adds its peer slot on the writer (process_announce()'s forget-then-re-add), which sends that HEARTBEAT
 // (send_initial_heartbeat()); a hybrid reader announces again whenever its advertised ceiling or loss moves
@@ -4151,6 +4208,7 @@ int main(void) {
     test_the_objective_reads_the_posterior_mean();
     test_a_sample_published_at_the_match_is_delivered();
     test_a_periodic_heartbeat_carries_the_match_point();
+    test_a_small_sample_lost_with_its_match_point_is_delivered();
     test_a_re_registration_carries_the_match_point();
     test_a_reader_without_a_discovery_table_learns_keep_last();
     test_a_keep_last_writer_repairs_a_unit_while_it_holds_it();

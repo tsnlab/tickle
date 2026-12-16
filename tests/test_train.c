@@ -738,6 +738,140 @@ static void test_the_train_grows_with_the_link(void) {
     EXPECT_EQ_U32(tt_TRAIN_MAX_K, train_length(&rate));
 }
 
+// ---- The match point ahead of the TRAIN HEARTBEAT (ab/fix-prematch-hb; WIRE_AB_2026-12-05.md section 46)
+//
+// A reader matched before the writer's first sample is owed its match point (tt_PeerAck.first_owed_seq_no): the match
+// Heartbeat goes alone ahead of a large sample, and every HEARTBEAT that can be the reader's first contact carries it.
+// On an ADAPTIVE link the first sample's first units go as a train closed by a TRAIN HEARTBEAT. With the match
+// Heartbeat and the datagram holding unit 0 both lost (netem, at the start of a run), the reader - no writer proxy yet
+// - drops the train's units (a continuation is not first contact), and the TRAIN HEARTBEAT was its first contact: a
+// VOLATILE reader took last + 1, past the train, as its baseline, never asked for the units below it, and abandoned the
+// sample (8 of 9 runs in the g12 family, fmtu, sample 0, reorder_abandoned = 75). The writer's datagrams are captured
+// and replayed into a reader (process_packet(), as the hybrid suite's link does) with those two lost: its baseline must
+// be the sample's unit 0. Control: nothing lost, the train's units all land. Mutant: no match point ahead of the TRAIN
+// HEARTBEAT.
+
+#define MP_MAX 64U
+static uint8_t mp_bytes[MP_MAX][2048];
+static uint32_t mp_len[MP_MAX];
+static uint32_t mp_n;
+
+static void mp_capture(const void* buf, size_t len) {
+    capture(buf, len);
+    if (mp_n < MP_MAX && len <= sizeof(mp_bytes[0])) {
+        memcpy(mp_bytes[mp_n], buf, len);
+        mp_len[mp_n++] = (uint32_t)len;
+    }
+}
+
+static uint8_t mp_first_type(uint32_t i) {
+    const uint8_t* bytes = mp_bytes[i];
+    bool single = bytes[0] == tt_SINGLE_MARKER_LE || bytes[0] == tt_SINGLE_MARKER_BE;
+    return single ? bytes[3] : bytes[4];
+}
+
+static int32_t mp_decode(struct tt_Data* data, const uint8_t* payload, uint32_t len, bool native) {
+    (void)data;
+    (void)payload;
+    (void)native;
+    return (int32_t)len;
+}
+
+static void mp_free(struct tt_Data* data) {
+    (void)data;
+}
+
+static void mp_on_data(struct tt_Subscriber* sub, uint64_t time, uint16_t seq_no, struct tt_Data* data) {
+    (void)sub;
+    (void)time;
+    (void)seq_no;
+    (void)data;
+}
+
+static struct tt_Context mp_reader;
+static struct tt_TypeSupport mp_topic;
+static struct tt_Subscriber mp_sub;
+static uint64_t mp_sub_storage[(size_t)512U * 1024U / sizeof(uint64_t)];
+
+// The reader's baseline for the writer after the datagrams up to the one that closes the first train are replayed,
+// the match Heartbeat ahead of the sample and unit 0's datagram lost when `lose` is set; UINT32_MAX with no proxy.
+static uint32_t mp_baseline_after_train(bool lose, uint32_t* first_seq) {
+    create_adaptive(tt_RATE_CONTROL_ADAPTIVE);
+    sample_len = 64U * 1024U;
+    struct tt_PeerAck* ack = find_peer_ack(&pub, PEER_ID, PEER_ENTITY);
+    EXPECT_TRUE(ack != NULL);
+    arm_match_heartbeat(&pub, ack); // matched before the first sample, as its announce would
+    *first_seq = pub.seq_no + 1U;
+    mp_n = 0;
+    test_mock_send_hook = mp_capture;
+    publish_and_send();
+    test_mock_send_hook = NULL;
+    // The reader: a bare context with the writer's topic, RELIABLE and VOLATILE.
+    memset(&mp_reader, 0, sizeof(mp_reader));
+    node_init_locks(&mp_reader);
+    reset_node_state(&mp_reader);
+    mp_reader.id = PEER_ID;
+    mp_reader.tx_tail = sizeof(struct tt_Header);
+    mp_reader.tx_size = sizeof(mp_reader.tx_buffer);
+    memset(&mp_topic, 0, sizeof(mp_topic));
+    mp_topic.name = topic.name;
+    mp_topic.data_size = 8;
+    mp_topic.data_decode = mp_decode;
+    mp_topic.data_free = mp_free;
+    struct tt_QosProfile reliable = {.history = {.kind = tt_QOS_HISTORY_KEEP_LAST, .depth = 2},
+                                     .reliability = {.kind = tt_QOS_RELIABILITY_RELIABLE}};
+    size_t storage = tt_Subscriber_storage_size(&mp_topic, &reliable);
+    EXPECT_TRUE(storage <= sizeof(mp_sub_storage));
+    EXPECT_EQ_INT(tt_RET_OK,
+                  tt_Node_create_subscriber(tt_Context_default_node(&mp_reader), &mp_sub, &mp_topic, "train", &reliable,
+                                            &(struct tt_SubscriberOptions) {.callback = mp_on_data},
+                                            storage != 0 ? mp_sub_storage : NULL, storage));
+    EXPECT_TRUE(mp_sub.reliable && !mp_sub.durable);
+    EXPECT_EQ_INT(tt_RET_OK, tt_Context_set_large_buffers(&mp_reader, test_acquire, test_release, NULL));
+    // Replay through the datagram that closes the train: the first one led by a HEARTBEAT after a fragment.
+    bool fragment_seen = false;
+    bool lost_match = false;
+    bool lost_unit0 = false;
+    bool closed = false;
+    for (uint32_t i = 0; i < mp_n && !closed; i++) {
+        uint8_t type = mp_first_type(i);
+        bool heartbeat = type == tt_SUBMESSAGE_TYPE_HEARTBEAT;
+        bool unit0 = type == tt_SUBMESSAGE_TYPE_FRAG_FIRST_L || type == tt_SUBMESSAGE_TYPE_FRAG_FIRST;
+        closed = heartbeat && fragment_seen;
+        fragment_seen |= !heartbeat;
+        if (lose && heartbeat && !fragment_seen && !lost_match) {
+            lost_match = true; // the match Heartbeat, alone ahead of the sample
+            continue;
+        }
+        if (lose && unit0 && !lost_unit0) {
+            lost_unit0 = true;
+            continue;
+        }
+        static uint8_t copy[2048];
+        memcpy(copy, mp_bytes[i], mp_len[i]);
+        mp_reader.rx_tail = mp_len[i];
+        process_packet(&mp_reader, copy, 0, mp_len[i], 0x0a000007U, 8282, tt_TRANSPORT_UDP);
+    }
+    EXPECT_TRUE(closed);
+    EXPECT_TRUE(lost_match == lose && lost_unit0 == lose); // the treatment was applied
+    struct tt_WriterProxy* proxy = find_writer_proxy(&mp_sub, node.id, ((struct tt_Endpoint*)&pub)->entity_id);
+    uint32_t baseline = proxy != NULL ? proxy->ack_seq_no : UINT32_MAX;
+    large_release_assemblies(&mp_reader);
+    destroy_adaptive();
+    return baseline;
+}
+
+static void test_a_train_heartbeat_carries_the_match_point(void) {
+    uint32_t first_seq = 0;
+    // Control: nothing lost - the match Heartbeat is the first contact and the train's units all land.
+    uint32_t baseline = mp_baseline_after_train(false, &first_seq);
+    EXPECT_TRUE(baseline != UINT32_MAX);
+    EXPECT_TRUE(seq_delta(baseline, first_seq) > 0); // past unit 0: the train's units were received
+    // The 8 runs' sequence: the match Heartbeat and unit 0 lost, the TRAIN HEARTBEAT the first contact.
+    baseline = mp_baseline_after_train(true, &first_seq);
+    EXPECT_EQ_U32(first_seq, baseline); // the match point, not past the train: unit 0 and the train are asked for
+}
+
 int main(void) {
     tt_current_log_level = TT_LOG_NONE;
     test_first_sample_sets_the_rate();
@@ -769,6 +903,7 @@ int main(void) {
     test_no_train_off_an_adaptive_link_or_for_a_short_sample();
     test_no_train_while_the_hybrid_transport_measures_the_reader();
     test_the_train_grows_with_the_link();
+    test_a_train_heartbeat_carries_the_match_point();
     if (test_failures != 0) {
         printf("test_train: %d check(s) failed\n", test_failures);
         return 1;
