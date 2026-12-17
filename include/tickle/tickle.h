@@ -713,8 +713,19 @@ struct tt_LargeState {
     uint64_t k2_reasks;
     uint64_t k3_data_copies;
     uint64_t k3_nack_copies;
-    // Switches each off at run time, for tests of the behaviour before them: G12E_K1_OFF, _K2_OFF, _K3_OFF (tickle.c).
+    // Switches each off at run time, for tests of the behaviour before them: G12E_K1_OFF, _K2_OFF, _K3_OFF, and
+    // ab/wire-fp-echo-g12f's G12F_A_OFF, _B_OFF (tickle.c).
     uint8_t g12e_off;
+    // ab/wire-fp-echo-g12f (research, tickle.c TT_G12F_A/_B/_C4; WIRE_AB_2026-12-05.md sections 48/49), ADAPTIVE links
+    // only. A: a K2 reader's retry ticks that went while the writer was still sending, which the busy-writer gate
+    // would have held. B: end-of-sample HEARTBEATs the chase sent at its fixed 10 ms. C4: units handed to the resend
+    // path right after their sample's last original, unasked (sent then, or when pacing has room).
+    uint64_t g12f_a_ungated;
+    uint64_t g12f_b_chases;
+    uint64_t g12f_c4_resends;
+    // C4 is off unless switched on: bit 1 (G12F_C4_ON, tickle.c), set by a build with TT_G12F_C4_DEFAULT=1 at context
+    // creation or by the application (large_sample_bench.c: TT_G12F_C4=1).
+    uint8_t g12f_on;
 };
 #endif
 
@@ -3680,6 +3691,9 @@ struct tt_Publisher { // extends endpoint
     const uint8_t* large_source_buffer;
     uint32_t large_source_size;
     bool large_ack_armed;
+    // ab/wire-fp-echo-g12f B: chases sent at the fixed cadence since this sample's end-of-sample HEARTBEAT (tickle.c,
+    // TT_G12F_B_FIXED_CHASES).
+    uint16_t g12f_b_chases;
     uint8_t large_head;
     uint8_t large_count;
     uint16_t large_blocked;

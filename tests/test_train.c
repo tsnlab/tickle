@@ -804,7 +804,7 @@ static void create_adaptive_with(uint8_t rate_control, uint8_t fragmentation) {
     sent_n = 0;
     test_mock_send_hook = capture;
     // The tests before ab/wire-fp-echo-g12e see the behaviour they were written for; its own switch them back on.
-    node.large.g12e_off = G12E_K1_OFF | G12E_K2_OFF | G12E_K3_OFF;
+    node.large.g12e_off = G12E_K1_OFF | G12E_K2_OFF | G12E_K3_OFF | G12F_A_OFF | G12F_B_OFF;
 }
 
 static void create_adaptive(uint8_t rate_control) {
@@ -2804,6 +2804,134 @@ static void test_g12e_the_reader_asks_again_every_10_ms(void) {
     destroy_adaptive();
 }
 
+// Runs the context's timers for `span` of mock time.
+static void run_for(uint64_t span) {
+    uint64_t end = test_mock_now + span;
+    uint32_t entries = 0;
+    uint64_t next = 0;
+    bool has_next = false;
+    while (entries < 100000U && sched_next_time(&node, &next) && next <= end) {
+        test_mock_now = next > test_mock_now ? next : test_mock_now;
+        while (entries < 100000U && run_due_entry(&node, test_mock_now, &has_next, &next)) {
+            entries++;
+        }
+    }
+    test_mock_now = end;
+}
+
+// The send times of the HEARTBEATs naming `last` from sent_log[from] on, into at[] (up to `max`): how many.
+static uint32_t heartbeats_naming(uint32_t last, uint32_t from, uint64_t* at, uint32_t max) {
+    uint32_t n = 0;
+    for (uint32_t i = from; i < sent_n && n < max; i++) {
+        if (sent_log[i].kind == SENT_HEARTBEAT && (sent_log[i].flags & tt_HEARTBEAT_FLAG_TRAIN) == 0 &&
+            sent_log[i].seq_no == last) {
+            at[n++] = sent_log[i].at_ns;
+        }
+    }
+    return n;
+}
+
+// g12f B (large_ack_chase(), g12f_chase_wait()): on an ADAPTIVE context the end-of-sample HEARTBEAT of a sample nobody
+// has acknowledged goes again every TT_G12F_CHASE_NS for TT_G12F_B_FIXED_CHASES chases, then doubles as before;
+// switched off, it starts at the retry interval and doubles. Mutants: B gone; no limit; the doubling kept from the
+// first chase.
+static void test_g12f_the_tail_is_chased_every_10_ms(void) {
+    create_adaptive(tt_RATE_CONTROL_ADAPTIVE);
+    node.large.g12e_off = G12E_K1_OFF | G12E_K3_OFF;
+    publish_and_send();
+    uint32_t last = pub.seq_no;
+    sent_n = 0;
+    uint64_t start = test_mock_now;
+    run_for(55U * MS_NS);
+    uint64_t at[64];
+    uint32_t n = heartbeats_naming(last, 0, at, 64);
+    EXPECT_TRUE(n >= 5U); // at 10, 20, 30, 40, 50 ms
+    EXPECT_TRUE(at[0] - start <= TT_G12F_CHASE_NS);
+    for (uint32_t i = 1; i < n; i++) {
+        EXPECT_TRUE(at[i] - at[i - 1] <= TT_G12F_CHASE_NS);
+    }
+    EXPECT_EQ_U64(5, node.large.g12f_b_chases);
+    EXPECT_EQ_U64(TT_G12F_CHASE_NS, pub.large_ack_wait_ns);
+    run_for(600U * MS_NS); // past the fixed chases: doubling again
+    EXPECT_EQ_U64(TT_G12F_B_FIXED_CHASES, node.large.g12f_b_chases);
+    EXPECT_EQ_U64(TT_G12F_B_FIXED_CHASES, pub.g12f_b_chases);
+    EXPECT_TRUE(pub.large_ack_wait_ns > TT_G12F_CHASE_NS);
+    destroy_adaptive();
+    create_adaptive(tt_RATE_CONTROL_ADAPTIVE); // switched off: as before
+    node.large.g12e_off = G12E_K1_OFF | G12E_K3_OFF | G12F_B_OFF;
+    publish_and_send();
+    run_for(300U * MS_NS);
+    EXPECT_EQ_U64(0, node.large.g12f_b_chases);
+    EXPECT_TRUE(pub.large_ack_wait_ns > 2U * TT_G12F_CHASE_NS);
+    destroy_adaptive();
+}
+
+// g12f C4 (g12f_c4_tail()): switched on, right after a sample's last original its last TT_G12F_C4_UNITS units go once
+// more to the reader, unasked, each as its first resend; the units before them do not. Off (the default): nothing.
+// Mutants: C4 always on; the first units instead of the last; every sample's tail twice.
+static void test_g12f_c4_resends_the_tail_once(void) {
+    create_adaptive(tt_RATE_CONTROL_ADAPTIVE);
+    node.large.g12e_off = G12E_K1_OFF | G12E_K3_OFF;
+    EXPECT_EQ_U32(TT_G12F_C4_DEFAULT ? G12F_C4_ON : 0U, node.large.g12f_on);
+    uint32_t first_seq = pub.seq_no + 1U;
+    sent_n = 0;
+    publish_and_send();
+    const struct tt_LargeRecord* record = large_find(&pub, first_seq);
+    EXPECT_TRUE(record != NULL);
+    uint32_t count = record != NULL ? record->count : 0U;
+    run_for(5U * MS_NS);
+    EXPECT_EQ_U64(0, node.large.g12f_c4_resends);
+    EXPECT_EQ_U32(count, count_fragments_from(0));
+    destroy_adaptive();
+
+    create_adaptive(tt_RATE_CONTROL_ADAPTIVE);
+    node.large.g12e_off = G12E_K1_OFF | G12E_K3_OFF;
+    node.large.g12f_on = G12F_C4_ON;
+    first_seq = pub.seq_no + 1U;
+    sent_n = 0;
+    publish_and_send();
+    record = large_find(&pub, first_seq);
+    EXPECT_TRUE(record != NULL);
+    count = record != NULL ? record->count : 0U;
+    EXPECT_TRUE(count > TT_G12F_C4_UNITS);
+    EXPECT_EQ_U64(TT_G12F_C4_UNITS, node.large.g12f_c4_resends);
+    run_for(50U * MS_NS); // a deferred one goes when the bucket has room
+    EXPECT_EQ_U32(count + TT_G12F_C4_UNITS, count_fragments_from(0));
+    uint32_t last = first_seq + count - 1U;
+    for (uint32_t k = 0; k < TT_G12F_C4_UNITS; k++) {
+        EXPECT_TRUE(large_repair_is(large_repair_slot(&node, last - k), &pub, last - k, PEER_ID));
+    }
+    EXPECT_TRUE(
+        !large_repair_is(large_repair_slot(&node, last - TT_G12F_C4_UNITS), &pub, last - TT_G12F_C4_UNITS, PEER_ID));
+    EXPECT_TRUE(!large_repair_is(large_repair_slot(&node, first_seq), &pub, first_seq, PEER_ID));
+    EXPECT_EQ_U64(TT_G12F_C4_UNITS, node.large.g12f_c4_resends); // once per sample
+    destroy_adaptive();
+}
+
+// g12f A (g12f_reask_while_sending(), acknack_retry()): a K2 reader - large samples from the writer, an ADAPTIVE link
+// - is not held by the busy-writer gate; any other, or switched off (A or K2), is, as before; a writer not sending is
+// not gated either way. Mutants: A gone; A for any proxy; A's switch ignored.
+static void test_g12f_a_k2_reader_asks_while_the_writer_sends(void) {
+    create_adaptive(tt_RATE_CONTROL_ADAPTIVE);
+    node.large.g12e_off = G12E_K1_OFF | G12E_K3_OFF;
+    struct tt_WriterProxy proxy;
+    memset(&proxy, 0, sizeof(proxy));
+    EXPECT_TRUE(g12f_reask_while_sending(&node, &proxy, true)); // no large sample from it: gated
+    EXPECT_TRUE(!g12f_reask_while_sending(&node, &proxy, false));
+    EXPECT_EQ_U64(0, node.large.g12f_a_ungated);
+    proxy.large_arrival_ns = test_mock_now + 1U;
+    EXPECT_TRUE(!g12f_reask_while_sending(&node, &proxy, true)); // a K2 reader: asks
+    EXPECT_EQ_U64(1, node.large.g12f_a_ungated);
+    EXPECT_TRUE(!g12f_reask_while_sending(&node, &proxy, false));
+    EXPECT_EQ_U64(1, node.large.g12f_a_ungated); // counted only where the gate would have held
+    node.large.g12e_off = G12E_K1_OFF | G12E_K3_OFF | G12F_A_OFF;
+    EXPECT_TRUE(g12f_reask_while_sending(&node, &proxy, true));
+    node.large.g12e_off = G12E_K1_OFF | G12E_K2_OFF | G12E_K3_OFF;
+    EXPECT_TRUE(g12f_reask_while_sending(&node, &proxy, true));
+    EXPECT_EQ_U64(1, node.large.g12f_a_ungated);
+    destroy_adaptive();
+}
+
 int main(void) {
     tt_current_log_level = TT_LOG_NONE;
     test_first_sample_sets_the_rate();
@@ -2886,6 +3014,9 @@ int main(void) {
     test_g12e_the_writer_answers_without_a_hold();
     test_g12e_a_stalled_resend_goes_as_copies();
     test_g12e_the_reader_asks_again_every_10_ms();
+    test_g12f_the_tail_is_chased_every_10_ms();
+    test_g12f_c4_resends_the_tail_once();
+    test_g12f_a_k2_reader_asks_while_the_writer_sends();
     if (test_failures != 0) {
         printf("test_train: %d check(s) failed\n", test_failures);
         return 1;

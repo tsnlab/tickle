@@ -614,6 +614,15 @@ static struct tt_QosProfile publisher_qos(const struct options* opts) {
 // The Publisher as the options make it: the message's encode (-M, -G), the profile (-R, -A), a forced run length (-n)
 // and the shared region (-B). False when it cannot be made.
 static bool setup_publisher(struct tt_Context* node, struct tt_Publisher* pub, const struct options* opts) {
+#if tt_LARGE_SAMPLES
+    // TT_G12F_C4=1 (ab/wire-fp-echo-g12f, research): the writer sends each sample's last 4 units once more, unasked, on
+    // an ADAPTIVE link (tt_LargeState.g12f_on bit 1, G12F_C4_ON in tickle.c); TT_G12F_C4=0 switches a C4 build's
+    // default off.
+    const char* g12f_c4 = getenv("TT_G12F_C4");
+    if (g12f_c4 != NULL && g12f_c4[0] != 0) {
+        node->large.g12f_on = (uint8_t)(g12f_c4[0] == '1' ? (node->large.g12f_on | 1U) : (node->large.g12f_on & ~1U));
+    }
+#endif
     if (opts->message) {
         message = (uint8_t*)malloc(sample_size);
         if (message == NULL) {

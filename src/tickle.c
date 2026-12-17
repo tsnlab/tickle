@@ -84,6 +84,33 @@ _Static_assert(sizeof(struct tt_SegmentSlot) % 4 == 0, "tt_SegmentSlot must keep
 #define G12E_K1_OFF 1U // tt_LargeState.g12e_off
 #define G12E_K2_OFF 2U
 #define G12E_K3_OFF 4U
+// ab/wire-fp-echo-g12f (research; WIRE_AB_2026-12-05.md sections 48/49), on top of g12e, ADAPTIVE links only:
+// A  - a K2 reader's retry is not held while the writer still sends (acknack_retry()'s busy-writer gate): a reader
+//      whose first resend was lost asked again one reliable retry interval later (40-112 ms on M2), the cause of 6 of
+//      the 18 M2 steady-state samples over Fast DDS's max, and of a new gap behind an open one named 145 ms late.
+// B  - the end-of-sample HEARTBEAT chase goes every TT_G12F_CHASE_NS, not from one retry interval doubling to 100 ms,
+//      for TT_G12F_B_FIXED_CHASES chases, then doubles as before: a tail lost with its HEARTBEATs (per-packet loss
+//      chain) was found 600 ms late on N4.
+// C4 - right after a sample's last original, its last TT_G12F_C4_UNITS units go once more to each reader, unasked
+//      (large_resend(): each counts as that unit's first resend). Off unless switched on (tt_LargeState.g12f_on).
+#ifndef TT_G12F_A
+#define TT_G12F_A 1
+#endif
+#ifndef TT_G12F_B
+#define TT_G12F_B 1
+#endif
+#ifndef TT_G12F_C4
+#define TT_G12F_C4 1
+#endif
+#ifndef TT_G12F_C4_DEFAULT
+#define TT_G12F_C4_DEFAULT 0
+#endif
+#define TT_G12F_CHASE_NS (10ULL * 1000000ULL)
+#define TT_G12F_B_FIXED_CHASES 50U // 500 ms at 10 ms: then the doubling, for a reader that has gone
+#define TT_G12F_C4_UNITS 4U
+#define G12F_A_OFF 8U  // tt_LargeState.g12e_off
+#define G12F_B_OFF 16U // tt_LargeState.g12e_off
+#define G12F_C4_ON 1U  // tt_LargeState.g12f_on
 #endif
 _Static_assert(offsetof(struct tt_Context, rx_buffer) % 8 == 0, "rx_buffer not 8-aligned in tt_Context");
 // What that 8-alignment is for (tickle.h, tt_Context.rx_buffer): a DATA alone in its datagram has its payload at 4 mod
@@ -8787,6 +8814,7 @@ static void reset_node_state(struct tt_Context* node) {
 #if tt_LARGE_SAMPLES
     // No buffer callbacks (tt_Context_set_large_buffers() sets them after creation), no assembly, every counter zero.
     memset(&node->large, 0, sizeof(node->large));
+    node->large.g12f_on = TT_G12F_C4_DEFAULT ? G12F_C4_ON : 0U; // g12f C4: on in a build that asks for it
 #endif
 #if tt_HYBRID_TRANSPORT
     // Nothing heard, every counter zero. The announce advertises the reader's slow-start cap, and a cap is kept only
@@ -14218,6 +14246,34 @@ static void large_send_end_heartbeat(struct tt_Context* node, struct tt_Publishe
                            count, 0);
 }
 
+#if TT_G12F_B || TT_G12F_C4
+// g12f: whether this context has an ADAPTIVE link (the writer's side of g12e_reader()).
+static bool g12f_adaptive(const struct tt_Context* node) {
+    for (uint32_t link = 0; link < tt_MAX_LINK_COUNT; link++) {
+        if (node->rate[link].adaptive) {
+            return true;
+        }
+    }
+    return false;
+}
+#endif
+
+#if TT_G12F_B
+// g12f B: the chase's next wait - TT_G12F_CHASE_NS for its first TT_G12F_B_FIXED_CHASES chases on an ADAPTIVE
+// context, else `wait` (the plain arming, or its doubling).
+static uint64_t g12f_chase_wait(const struct tt_Context* node, const struct tt_Publisher* pub, uint64_t wait) {
+    if ((node->large.g12e_off & G12F_B_OFF) != 0 || !g12f_adaptive(node) ||
+        pub->g12f_b_chases >= TT_G12F_B_FIXED_CHASES) {
+        return wait;
+    }
+    return TT_G12F_CHASE_NS;
+}
+#endif
+
+#if TT_G12F_C4
+static void g12f_c4_tail(struct tt_Context* node, struct tt_Publisher* pub);
+#endif
+
 #if tt_LARGE_END_HEARTBEAT
 // The end-of-sample HEARTBEAT is one datagram and can be lost with the tail it is there to reveal - and for the last
 // sample of a burst nothing else would reveal it. So while a large sample stays unacknowledged the HEARTBEAT is sent
@@ -14244,7 +14300,15 @@ static void large_ack_chase(struct tt_Context* node, uint64_t time, void* param)
     }
     large_send_end_heartbeat(node, pub);
     uint64_t wait = pub->large_ack_wait_ns * 2;
-    large_arm_ack_chase(node, pub, wait < tt_LARGE_ACK_CHASE_MAX_NS ? wait : tt_LARGE_ACK_CHASE_MAX_NS);
+    wait = wait < tt_LARGE_ACK_CHASE_MAX_NS ? wait : tt_LARGE_ACK_CHASE_MAX_NS;
+#if TT_G12F_B
+    if (g12f_chase_wait(node, pub, 0) != 0) {
+        node->large.g12f_b_chases++;
+        pub->g12f_b_chases++;
+        wait = g12f_chase_wait(node, pub, wait); // the last fixed chase hands over to the doubling from here
+    }
+#endif
+    large_arm_ack_chase(node, pub, wait);
 }
 #endif
 
@@ -14281,6 +14345,9 @@ static void large_end_heartbeat(struct tt_Context* node, struct tt_Publisher* pu
     if (!pub->reliable || publisher_unmatched(pub)) {
         return; // a sample that went to nobody has nobody to ask
     }
+#if TT_G12F_C4
+    g12f_c4_tail(node, pub);
+#endif
     large_send_end_heartbeat(node, pub);
     if (pub->large_ack_armed) {
         // A chase of an earlier sample may be waiting out a long backoff: this sample starts it again from one retry
@@ -14288,7 +14355,12 @@ static void large_end_heartbeat(struct tt_Context* node, struct tt_Publisher* pu
         tt_Context_unschedule(node, large_ack_chase, pub);
         pub->large_ack_armed = false;
     }
+#if TT_G12F_B
+    pub->g12f_b_chases = 0;
+    large_arm_ack_chase(node, pub, g12f_chase_wait(node, pub, ack_solicit_min_gap(pub)));
+#else
     large_arm_ack_chase(node, pub, ack_solicit_min_gap(pub));
+#endif
 #else
     UNUSED(node);
     UNUSED(pub);
@@ -14666,6 +14738,34 @@ static enum large_resend_result large_resend(struct tt_Context* node, struct tt_
     pub->retransmitted++;
     return LARGE_RESEND_SENT;
 }
+
+#if TT_G12F_C4
+// g12f C4: the sample just sent (the publisher's latest), its last TT_G12F_C4_UNITS units once more to each reader on
+// an ADAPTIVE link, as resends (large_resend(): paced, deferred when the bucket is full, and each the unit's first
+// resend).
+static void g12f_c4_tail(struct tt_Context* node, struct tt_Publisher* pub) {
+    if ((node->large.g12f_on & G12F_C4_ON) == 0 || pub->large_count == 0) {
+        return;
+    }
+    const struct tt_LargeRecord* record = large_find(pub, publisher_announced_last_seq_no(pub));
+    if (record == NULL || !record->sent || record->count == 0) {
+        return;
+    }
+    uint32_t units = record->count < TT_G12F_C4_UNITS ? record->count : TT_G12F_C4_UNITS;
+    uint32_t first = record->seq_no + record->count - units;
+    const uint8_t outer_class = tx_class_enter(node, tt_TX_CLASS_REPAIR);
+    for (int i = 0; i < tt_MAX_PEER_COUNT; i++) {
+        const struct tt_Peer* peer = &pub->peers[i];
+        if (peer->context_id == tt_CONTEXT_ID_INVALID || !node->rate[pace_link(node, peer->ip)].adaptive) {
+            continue;
+        }
+        for (uint32_t k = 0; k < units; k++) {
+            node->large.g12f_c4_resends += large_resend(node, pub, first + k, peer) == LARGE_RESEND_SENT ? 1U : 0U;
+        }
+    }
+    tx_class_leave(node, outer_class);
+}
+#endif
 
 // The bucket has room for the oldest repair pacing refused (large_defer_repair()): the queue goes, oldest first, while
 // it is let go. A unit a request since resent (its resend order slot went after it was refused) is not sent twice; one
@@ -18668,6 +18768,21 @@ static void acknack_retry_note_frontier(const struct tt_ReliableOptions* reliabl
 // shape. Scheduled against proxy's own stable address (not the owning Subscriber) so several
 // writers' independent retry timers on the same Subscriber never collide - see struct tt_
 // WriterProxy.sub's own doc comment for why this can still reach node/endpoint from just `proxy`.
+#if tt_LARGE_SAMPLES
+#if TT_G12E_K2 && TT_G12F_A
+// g12f A, for acknack_retry(): whether a tick still treats the writer as sending (its busy-writer gate). Not for a K2
+// reader, which asks at its 10 ms cadence while the writer sends too: held until the writer had answered within a
+// retry interval, a reader whose first resend was lost asked again only an interval or two later (WIRE_AB section 48).
+static bool g12f_reask_while_sending(struct tt_Context* node, const struct tt_WriterProxy* proxy, bool sending) {
+    if (!sending || !g12e_reader(node, proxy, G12E_K2_OFF | G12F_A_OFF)) {
+        return sending;
+    }
+    node->large.g12f_a_ungated++;
+    return false;
+}
+#endif
+#endif
+
 static void acknack_retry(struct tt_Context* node, uint64_t time, void* param) {
     UNUSED(time);
 
@@ -18715,6 +18830,9 @@ static void acknack_retry(struct tt_Context* node, uint64_t time, void* param) {
         // large send by what the writer is doing, not by a round trip it has not timed.
         uint64_t interval = reliable_unseeded_retry_interval(node, proxy);
         sending = writer_still_sending(proxy, checked_ns, interval);
+#if TT_G12E_K2 && TT_G12F_A
+        sending = g12f_reask_while_sending(node, proxy, sending);
+#endif
         if (sending) {
             bool due = checked_ns - proxy->retry_sent_ns >= retry_cadence_while_sending(node, proxy, interval);
             bool answering = proxy->repair_arrival_ns != 0 && checked_ns - proxy->repair_arrival_ns < interval;
@@ -30781,7 +30899,8 @@ static tt_ret_t node_destroy_locked(struct tt_Context* node) {
         "Node %u large: published=%lu reassembled=%lu abandoned=%lu no_buffer=%lu dropped=%lu duplicate=%lu "
         "tail_abandoned=%lu window_too_small=%lu send_waits=%lu encoded_by_range=%lu encode_failed=%lu "
         "send_writable=%lu discovery_replies_skipped=%lu resend_held=%lu repairs_requeued=%lu requeued_sent=%lu"
-        " k1_free_bytes=%lu k1_free_datagrams=%lu k2_resends=%lu k2_reasks=%lu k3_data_copies=%lu k3_nack_copies=%lu",
+        " k1_free_bytes=%lu k1_free_datagrams=%lu k2_resends=%lu k2_reasks=%lu k3_data_copies=%lu k3_nack_copies=%lu"
+        " g12f_a_ungated=%lu g12f_b_chases=%lu g12f_c4_resends=%lu",
         node->id, (unsigned long)node->large.published, (unsigned long)node->large.reassembled,
         (unsigned long)node->large.abandoned, (unsigned long)node->large.no_buffer, (unsigned long)node->large.dropped,
         (unsigned long)node->large.duplicate, (unsigned long)node->large.tail_abandoned,
@@ -30792,7 +30911,8 @@ static tt_ret_t node_destroy_locked(struct tt_Context* node) {
         (unsigned long)node->large.requeued_sent, (unsigned long)node->large.k1_free_bytes,
         (unsigned long)node->large.k1_free_datagrams, (unsigned long)node->large.k2_resends,
         (unsigned long)node->large.k2_reasks, (unsigned long)node->large.k3_data_copies,
-        (unsigned long)node->large.k3_nack_copies);
+        (unsigned long)node->large.k3_nack_copies, (unsigned long)node->large.g12f_a_ungated,
+        (unsigned long)node->large.g12f_b_chases, (unsigned long)node->large.g12f_c4_resends);
     large_release_assemblies(node); // every sample still being put together: its buffer back to the caller
 #if tt_LARGE_SHM
     TT_LOG_INFO("Node %u large_ref: sent=%lu received=%lu refused=%lu dropped=%lu region_full=%lu", node->id,
