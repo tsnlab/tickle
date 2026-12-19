@@ -111,6 +111,24 @@ _Static_assert(sizeof(struct tt_SegmentSlot) % 4 == 0, "tt_SegmentSlot must keep
 #define G12F_A_OFF 8U  // tt_LargeState.g12e_off
 #define G12F_B_OFF 16U // tt_LargeState.g12e_off
 #define G12F_C4_ON 1U  // tt_LargeState.g12f_on
+// ab/wire-fp-echo-g12g (research; WIRE_AB_2026-12-05.md sections 51/52), on top of g12f, ADAPTIVE links only, no wire
+// change:
+// A1 - the link's first train is not waited for (train_waiting()) while K1's free start still covers the rest of the
+//      sample: that rest went unpaced after the answer anyway, one round trip later (M2 fmtu sample 0: the train in
+//      3 ms, a 46 ms wait, the rest in 28 ms; the run's M2 p99, section 51.1). The answer, when it comes, still sets
+//      the rate (rate_acknack()). Past K1, or with K1 off, the wait stands.
+// A2 - the hybrid transport's alone sample (a reader whose loss is not measured yet, hybrid_peer_unmeasured()) carries
+//      the link's first train too: its k units go back to back in one batch, as any train, and the rest one a call as
+//      before, the same frames the reader's first p is read on. Without it the AUTO arm's first train, and its wait,
+//      came on sample 1 (section 52.2).
+#ifndef TT_G12G_A1
+#define TT_G12G_A1 1
+#endif
+#ifndef TT_G12G_A2
+#define TT_G12G_A2 1
+#endif
+#define G12G_A1_OFF 32U // tt_LargeState.g12e_off
+#define G12G_A2_OFF 64U // tt_LargeState.g12e_off
 #endif
 _Static_assert(offsetof(struct tt_Context, rx_buffer) % 8 == 0, "rx_buffer not 8-aligned in tt_Context");
 // What that 8-alignment is for (tickle.h, tt_Context.rx_buffer): a DATA alone in its datagram has its payload at 4 mod
@@ -13558,6 +13576,32 @@ static void train_wait_unreadable(struct tt_Context* node, struct tt_Publisher* 
     }
 }
 
+// g12g A1: whether the link's first-train wait ends now, K1's free start covering the rest of the sample to the
+// cursor's destination (its units at the link's MTU wire size). It then ends for good: the answer still sets the rate
+// when it comes.
+static bool g12g_a1_go_on(struct tt_Context* node, struct tt_LargeCursor* cursor, const struct tt_LargeRecord* record) {
+#if TT_G12E_K1 && TT_G12G_A1
+    const struct tt_RateControl* rate = &node->rate[pace_link(node, cursor->dests[cursor->next_dest].ip)];
+    if (!rate->adaptive || node->large.k1_done || (node->large.g12e_off & (G12E_K1_OFF | G12G_A1_OFF)) != 0 ||
+        rate->unit_wire == 0 || cursor->next_index >= record->count) {
+        return false;
+    }
+    uint64_t rest = (uint64_t)(record->count - cursor->next_index) * rate->unit_wire;
+    if (node->large.k1_free_bytes + rest > (uint64_t)TT_G12E_K1_UNITS * rate->unit_wire) {
+        return false;
+    }
+    cursor->train_wait_ns = 0;
+    cursor->train_answer_by_ns = 0;
+    node->large.g12g_a1_unheld++;
+    return true;
+#else
+    UNUSED(node);
+    UNUSED(cursor);
+    UNUSED(record);
+    return false;
+#endif
+}
+
 // The send cursor's datagrams to its destination that its link's pacing lets go now (pace_units()), at most `want`
 // of `len` bytes each - all of them on a context with no paced link. 0 stops the send with the cursor's pace_at_ns set
 // (large_pump() then waits in the scheduler, large_wait_for_pace()): what the publish has not encoded yet is encoded
@@ -13571,7 +13615,8 @@ static uint32_t large_paced_count(struct tt_Context* node, struct tt_Publisher* 
     if (__builtin_expect(cursor->train_left != 0, 0)) {
         return want < cursor->train_left ? want : cursor->train_left; // a train goes out unpaced; its bytes are charged
     }
-    if (__builtin_expect(cursor->train_wait_ns != 0, 0) && train_waiting(node, cursor)) {
+    if (__builtin_expect(cursor->train_wait_ns != 0, 0) && !g12g_a1_go_on(node, cursor, record) &&
+        train_waiting(node, cursor)) {
         if (!large_encode_through(pub, record, record->cdr_len)) {
             cursor->pace_at_ns = 0;
             *failed = true;
@@ -13863,6 +13908,20 @@ static uint32_t train_head(struct tt_RateControl* rate, const struct tt_LargeRec
     return burst;
 }
 
+#if tt_HYBRID_TRANSPORT
+// g12g A2: whether the hybrid transport's alone sample to a destination on `rate`'s link carries a train - the link's
+// first only (no train estimate yet, none waited for).
+static bool g12g_a2_alone_train(const struct tt_Context* node, const struct tt_RateControl* rate) {
+#if TT_G12G_A2
+    return (node->large.g12e_off & G12G_A2_OFF) == 0 && rate->ap.train_est_bps == 0 && !rate->train_waited;
+#else
+    UNUSED(node);
+    UNUSED(rate);
+    return false;
+#endif
+}
+#endif
+
 // Decides whether the sample's send to the current destination begins with a train, and sets the cursor.
 static void train_begin(struct tt_Context* node, struct tt_Publisher* pub, const struct tt_LargeRecord* record,
                         const struct tt_Peer* dest) {
@@ -13881,7 +13940,7 @@ static void train_begin(struct tt_Context* node, struct tt_Publisher* pub, const
         rate_sample_close(rate);
     }
 #if tt_HYBRID_TRANSPORT
-    if (cursor->alone[cursor->next_dest]) {
+    if (cursor->alone[cursor->next_dest] && !g12g_a2_alone_train(node, rate)) {
         return;
     }
 #endif
@@ -13926,6 +13985,9 @@ static void train_begin(struct tt_Context* node, struct tt_Publisher* pub, const
     cursor->train_k = (uint8_t)k;
     cursor->burst_left = (uint16_t)(burst - k);
     rate->trains_sent++;
+#if tt_HYBRID_TRANSPORT
+    node->large.g12g_a2_trains += cursor->alone[cursor->next_dest] ? 1U : 0U;
+#endif
     ap_note_train_units(&rate->ap, burst);
 }
 
@@ -14058,20 +14120,27 @@ static bool measure_dest_ok(struct tt_Context* node, const struct tt_Publisher* 
     return any;
 }
 
+// The most datagrams of the next batch to the cursor's destination. The frames a reader's first p rests on go one a
+// call (hybrid_peer_unmeasured()) - but a train's, which g12g A2 gives that sample, back to back in one batch as any
+// train's: one a call they would be spaced by the calls, and the reader would read a fast link low.
+static uint32_t large_batch_max(const struct tt_LargeCursor* cursor) {
+#if tt_HYBRID_TRANSPORT
+    return cursor->alone[cursor->next_dest] && cursor->train_left == 0 ? 1U : LARGE_BATCH;
+#else
+    UNUSED(cursor);
+    return LARGE_BATCH;
+#endif
+}
+
 static bool large_send_mtu(struct tt_Context* node, struct tt_Publisher* pub, struct tt_LargeRecord* record,
                            bool* progress, bool* failed, uint32_t stop) {
     struct tt_LargeCursor* cursor = &pub->large_cursor;
     const struct tt_Peer* dest = &cursor->dests[cursor->next_dest];
     const struct tt_DataHeader* data = (const struct tt_DataHeader*)(record->buffer + tt_LARGE_HEADER_OFFSET);
     const uint8_t* cdr = record->buffer + tt_LARGE_CDR_OFFSET;
-#if tt_HYBRID_TRANSPORT
-    // The frames a reader's first p rests on go one a call, never as a train (hybrid_peer_unmeasured()).
-    const uint32_t batch_max = cursor->alone[cursor->next_dest] ? 1U : LARGE_BATCH;
-#else
-    const uint32_t batch_max = LARGE_BATCH;
-#endif
     while (cursor->next_index < stop) {
         train_retrain(node, pub, record);
+        const uint32_t batch_max = large_batch_max(cursor);
         uint32_t batch_count = stop - cursor->next_index;
         batch_count = batch_count < batch_max ? batch_count : batch_max;
         batch_count = train_cut(cursor, batch_count);
@@ -30900,7 +30969,7 @@ static tt_ret_t node_destroy_locked(struct tt_Context* node) {
         "tail_abandoned=%lu window_too_small=%lu send_waits=%lu encoded_by_range=%lu encode_failed=%lu "
         "send_writable=%lu discovery_replies_skipped=%lu resend_held=%lu repairs_requeued=%lu requeued_sent=%lu"
         " k1_free_bytes=%lu k1_free_datagrams=%lu k2_resends=%lu k2_reasks=%lu k3_data_copies=%lu k3_nack_copies=%lu"
-        " g12f_a_ungated=%lu g12f_b_chases=%lu g12f_c4_resends=%lu",
+        " g12f_a_ungated=%lu g12f_b_chases=%lu g12f_c4_resends=%lu g12g_a1_unheld=%lu g12g_a2_trains=%lu",
         node->id, (unsigned long)node->large.published, (unsigned long)node->large.reassembled,
         (unsigned long)node->large.abandoned, (unsigned long)node->large.no_buffer, (unsigned long)node->large.dropped,
         (unsigned long)node->large.duplicate, (unsigned long)node->large.tail_abandoned,
@@ -30912,7 +30981,8 @@ static tt_ret_t node_destroy_locked(struct tt_Context* node) {
         (unsigned long)node->large.k1_free_datagrams, (unsigned long)node->large.k2_resends,
         (unsigned long)node->large.k2_reasks, (unsigned long)node->large.k3_data_copies,
         (unsigned long)node->large.k3_nack_copies, (unsigned long)node->large.g12f_a_ungated,
-        (unsigned long)node->large.g12f_b_chases, (unsigned long)node->large.g12f_c4_resends);
+        (unsigned long)node->large.g12f_b_chases, (unsigned long)node->large.g12f_c4_resends,
+        (unsigned long)node->large.g12g_a1_unheld, (unsigned long)node->large.g12g_a2_trains);
     large_release_assemblies(node); // every sample still being put together: its buffer back to the caller
 #if tt_LARGE_SHM
     TT_LOG_INFO("Node %u large_ref: sent=%lu received=%lu refused=%lu dropped=%lu region_full=%lu", node->id,

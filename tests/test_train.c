@@ -746,6 +746,7 @@ struct sent {
     uint32_t seq_no; // a HEARTBEAT's last_seq_no
     uint32_t len;    // the datagram's bytes
     uint32_t hb_end; // a HEARTBEAT's: where struct tt_HeartbeatHeader ends in the datagram
+    int batch;       // the tt_send_batch() call it went in (test_mock_send_batch_call_count then)
 };
 static struct sent sent_log[1024];
 static uint32_t sent_n;
@@ -758,7 +759,10 @@ static void capture(const void* buf, size_t len) {
     bool single = bytes[0] == tt_SINGLE_MARKER_LE || bytes[0] == tt_SINGLE_MARKER_BE;
     uint8_t type = single ? bytes[3] : bytes[4];
     struct sent* entry = &sent_log[sent_n++];
-    *entry = (struct sent) {.at_ns = test_mock_now, .type = type, .len = (uint32_t)len};
+    *entry = (struct sent) {.at_ns = test_mock_now,
+                            .type = type,
+                            .len = (uint32_t)len,
+                            .batch = test_mock_send_batch_call_count};
     if (type == tt_SUBMESSAGE_TYPE_FRAG_FIRST_L || type == tt_SUBMESSAGE_TYPE_FRAG_CONT_L ||
         type == tt_SUBMESSAGE_TYPE_FRAG_FIRST_LT || type == tt_SUBMESSAGE_TYPE_FRAG_CONT_LT) {
         entry->kind = SENT_FRAGMENT;
@@ -777,8 +781,8 @@ static void capture(const void* buf, size_t len) {
     }
 }
 
-static void create_adaptive_with(uint8_t rate_control, uint8_t fragmentation) {
-    struct tt_InitOptions opts = one_link(tt_LINK_PROFILE_WIFI);
+static void create_adaptive_on(uint8_t profile, uint8_t rate_control, uint8_t fragmentation) {
+    struct tt_InitOptions opts = one_link(profile);
     opts.net.links[0].rate_control = rate_control;
     opts.net.large_fragmentation = fragmentation;
     mock_setup();
@@ -804,7 +808,11 @@ static void create_adaptive_with(uint8_t rate_control, uint8_t fragmentation) {
     sent_n = 0;
     test_mock_send_hook = capture;
     // The tests before ab/wire-fp-echo-g12e see the behaviour they were written for; its own switch them back on.
-    node.large.g12e_off = G12E_K1_OFF | G12E_K2_OFF | G12E_K3_OFF | G12F_A_OFF | G12F_B_OFF;
+    node.large.g12e_off = G12E_K1_OFF | G12E_K2_OFF | G12E_K3_OFF | G12F_A_OFF | G12F_B_OFF | G12G_A1_OFF | G12G_A2_OFF;
+}
+
+static void create_adaptive_with(uint8_t rate_control, uint8_t fragmentation) {
+    create_adaptive_on(tt_LINK_PROFILE_WIFI, rate_control, fragmentation);
 }
 
 static void create_adaptive(uint8_t rate_control) {
@@ -2911,6 +2919,137 @@ static void test_g12f_c4_resends_the_tail_once(void) {
 // g12f A (g12f_reask_while_sending(), acknack_retry()): a K2 reader - large samples from the writer, an ADAPTIVE link
 // - is not held by the busy-writer gate; any other, or switched off (A or K2), is, as before; a writer not sending is
 // not gated either way. Mutants: A gone; A for any proxy; A's switch ignored.
+// The first fragment after the link's first TRAIN HEARTBEAT in sent_log, and that HEARTBEAT's index (UINT32_MAX: none).
+static uint32_t after_first_train(uint32_t* heartbeat) {
+    *heartbeat = UINT32_MAX;
+    for (uint32_t i = 0; i < sent_n; i++) {
+        if (*heartbeat == UINT32_MAX && sent_log[i].kind == SENT_HEARTBEAT &&
+            (sent_log[i].flags & tt_HEARTBEAT_FLAG_TRAIN) != 0) {
+            *heartbeat = i;
+        } else if (*heartbeat != UINT32_MAX && sent_log[i].kind == SENT_FRAGMENT) {
+            return i;
+        }
+    }
+    return UINT32_MAX;
+}
+
+// g12g A1 (g12g_a1_go_on(), large_paced_count()): while K1's free start covers the rest of the sample, the link's first
+// train is not waited for - the rest goes on at once, unpaced as K1 sends it - and the answer, when it comes, still
+// sets the rate. Past what K1 covers (a 256 KiB sample, 180 units), or with A1 off, the wait stands as before.
+static void test_g12g_a1_the_first_train_is_not_waited_for_while_k1_covers_the_rest(void) {
+    for (int arm = 0; arm < 3; arm++) { // 0: A1, 128 KiB; 1: A1 off; 2: A1, 256 KiB
+        create_adaptive(tt_RATE_CONTROL_ADAPTIVE);
+        node.large.g12e_off =
+            G12E_K2_OFF | G12E_K3_OFF | G12F_A_OFF | G12F_B_OFF | G12G_A2_OFF | (arm == 1 ? G12G_A1_OFF : 0U);
+        sample_len = (arm == 2 ? 256U : 128U) * 1024U;
+        publish_and_send();
+        uint32_t heartbeat = 0;
+        uint32_t after = after_first_train(&heartbeat);
+        EXPECT_TRUE(heartbeat != UINT32_MAX && after != UINT32_MAX);
+        bool waited = sent_log[after].at_ns >= sent_log[0].at_ns + TRAIN_WAIT_NS - TRAIN_POLL_NS;
+        EXPECT_TRUE(arm == 0 ? !waited : waited);
+        EXPECT_EQ_U64(arm == 0 ? 1U : 0U, node.large.g12g_a1_unheld);
+        if (arm == 0) {
+            EXPECT_EQ_U64(sent_log[0].at_ns, sent_log[after].at_ns); // K1: unpaced, at once
+            EXPECT_TRUE(!node.large.k1_done);
+            struct tt_PeerAck* ack = find_peer_ack(&pub, PEER_ID, PEER_ENTITY);
+            EXPECT_TRUE(ack != NULL && ack->train_open); // still answered: the rate for the next sample
+            rate_acknack(&node, PEER_IP, PEER_ID, ack, ack->train_seq + 1U, ack->train_seq + 1U,
+                         span_for(ack, 30U * MBIT));
+            EXPECT_TRUE(within_pct(node.rate[0].ap.train_est_bps, 30U * MBIT, 2));
+        }
+        destroy_adaptive();
+    }
+}
+
+// g12g A2 (g12g_a2_alone_train(), large_send_mtu()): the hybrid transport's alone sample - a reader whose loss is not
+// measured yet - carries the link's first train. On a fast wired link (ETHERNET, answered as a 1 Gbit/s reader would)
+// its k units leave in one batch with one send time, as any train: the reader's span is the link's, not the send calls'
+// (one a call they would be spaced by the calls, and a fast link read low), and the answer reads 1 Gbit/s. The reader's
+// first p rests on the same frames as without A2 - every unit an MTU unit, in order, of the same type and size, those
+// after the train one a call - and the sample is still the alone one; only the TRAIN HEARTBEAT is added.
+static struct sent g12g_off_log[1024];
+
+// The fragments of sent_log against g12g_off_log's first off_n entries: the same, in type, size and order.
+static uint32_t g12g_expect_same_fragments(uint32_t off_n) {
+    uint32_t j = 0;
+    uint32_t fragments = 0;
+    for (uint32_t i = 0; i < sent_n; i++) {
+        if (sent_log[i].kind != SENT_FRAGMENT) {
+            continue;
+        }
+        while (j < off_n && g12g_off_log[j].kind != SENT_FRAGMENT) {
+            j++;
+        }
+        EXPECT_TRUE(j < off_n);
+        if (j >= off_n) {
+            return fragments;
+        }
+        EXPECT_EQ_U32(g12g_off_log[j].type, sent_log[i].type);
+        EXPECT_EQ_U32(g12g_off_log[j].len, sent_log[i].len);
+        j++;
+        fragments++;
+    }
+    while (j < off_n && g12g_off_log[j].kind != SENT_FRAGMENT) {
+        j++;
+    }
+    EXPECT_EQ_U32(off_n, j); // no fragment of the A2-off run left over
+    return fragments;
+}
+
+// sent_log's first 16 fragments in one batch at one send time, ahead of the TRAIN HEARTBEAT; every later one a call.
+static void g12g_expect_train_batched(void) {
+    uint32_t heartbeat = 0;
+    uint32_t after = after_first_train(&heartbeat);
+    EXPECT_TRUE(heartbeat != UINT32_MAX && after != UINT32_MAX);
+    uint32_t seen = 0;
+    int last_batch = -1;
+    for (uint32_t i = 0; i < sent_n; i++) {
+        if (sent_log[i].kind != SENT_FRAGMENT) {
+            continue;
+        }
+        if (seen < 16U) {
+            EXPECT_EQ_U64(sent_log[0].at_ns, sent_log[i].at_ns);
+            EXPECT_TRUE(seen == 0U || last_batch == sent_log[i].batch);
+            EXPECT_TRUE(i < heartbeat);
+        } else {
+            EXPECT_TRUE(sent_log[i].batch != last_batch); // one a call
+        }
+        last_batch = sent_log[i].batch;
+        seen++;
+    }
+}
+
+static void test_g12g_a2_the_alone_sample_carries_the_first_train(void) {
+    uint32_t off_n = 0;
+    for (int arm = 0; arm < 2; arm++) { // 0: A2 off (the frames before it); 1: A2
+        create_adaptive_on(tt_LINK_PROFILE_ETHERNET, tt_RATE_CONTROL_ADAPTIVE, tt_LARGE_FRAGMENTATION_AUTO);
+        node.large.g12e_off = G12E_K1_OFF | G12E_K2_OFF | G12E_K3_OFF | G12F_A_OFF | G12F_B_OFF | G12G_A1_OFF |
+                              (arm == 0 ? G12G_A2_OFF : 0U);
+        publish_and_send();
+        EXPECT_TRUE(pub.large_cursor.alone[0]); // the hybrid's measuring sample still
+        EXPECT_EQ_U32(arm == 0 ? 0U : 1U, count_trains());
+        EXPECT_EQ_U64(arm == 0 ? 0U : 1U, node.large.g12g_a2_trains);
+        if (arm == 0) {
+            memcpy(g12g_off_log, sent_log, sizeof(sent_log));
+            off_n = sent_n;
+            destroy_adaptive();
+            continue;
+        }
+        // The same frames, in the same order; the train's back to back, the rest one a call.
+        EXPECT_EQ_U32(large_record_at(&pub, 0)->count, g12g_expect_same_fragments(off_n));
+        g12g_expect_train_batched();
+        struct tt_PeerAck* ack = find_peer_ack(&pub, PEER_ID, PEER_ENTITY);
+        EXPECT_TRUE(ack != NULL && ack->train_open);
+        EXPECT_EQ_U32(16, ack->train_k);
+        EXPECT_TRUE(ack->train_wire > 1400U); // MTU units' wire size
+        rate_acknack(&node, PEER_IP, PEER_ID, ack, ack->train_seq + 1U, ack->train_seq + 1U,
+                     span_for(ack, 1000U * MBIT));
+        EXPECT_TRUE(within_pct(node.rate[0].ap.train_est_bps, 1000U * MBIT, 2));
+        destroy_adaptive();
+    }
+}
+
 static void test_g12f_a_k2_reader_asks_while_the_writer_sends(void) {
     create_adaptive(tt_RATE_CONTROL_ADAPTIVE);
     node.large.g12e_off = G12E_K1_OFF | G12E_K3_OFF;
@@ -3016,6 +3155,8 @@ int main(void) {
     test_g12e_the_reader_asks_again_every_10_ms();
     test_g12f_the_tail_is_chased_every_10_ms();
     test_g12f_c4_resends_the_tail_once();
+    test_g12g_a1_the_first_train_is_not_waited_for_while_k1_covers_the_rest();
+    test_g12g_a2_the_alone_sample_carries_the_first_train();
     test_g12f_a_k2_reader_asks_while_the_writer_sends();
     if (test_failures != 0) {
         printf("test_train: %d check(s) failed\n", test_failures);
