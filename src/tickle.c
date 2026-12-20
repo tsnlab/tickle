@@ -129,6 +129,21 @@ _Static_assert(sizeof(struct tt_SegmentSlot) % 4 == 0, "tt_SegmentSlot must keep
 #endif
 #define G12G_A1_OFF 32U // tt_LargeState.g12e_off
 #define G12G_A2_OFF 64U // tt_LargeState.g12e_off
+// ab/wire-fp-echo-g12h (research; WIRE_AB_2026-12-05.md sections 54/55), on top of g12g with bec2b8bb (the match point
+// ahead of the TRAIN HEARTBEAT), ADAPTIVE links only, no wire change:
+// A - a link whose first train got no usable answer (no span: a unit of it or the answer lost) is not left at the start
+//     rate for the next sample. Once a later sample has begun and the train estimate is still 0, the newest rate the
+//     receiver timed (ADAPTIVE_MEASURE's blocks, ap_note_measure()) is taken as the link's estimate as a train's would
+//     be (ap_train_apply()) - only one above the rate the writer was sending at, so set by the link, not by the pacer:
+//     the first sample's, which K1 sent unpaced. M2 g12g: 3 of 48 runs, sample 1 at 8 Mbit/s on the 30 Mbit/s link
+//     (114-255 ms) while the receiver had timed 30.6-31.1 Mbit/s and the estimator dropped it (an application-limited
+//     round sets no BtlBw from nothing); section 54. Waiting for the next train instead would cost a round trip and,
+//     with a unit of that train lost too (g12g fmtu r4: fragment 0 of sample 1), still end at the start rate (section
+//     55). It is not entered in the train history: the next train answered is read as the link's first.
+#ifndef TT_G12H_A
+#define TT_G12H_A 1
+#endif
+#define G12H_A_OFF 128U // tt_LargeState.g12e_off
 #endif
 _Static_assert(offsetof(struct tt_Context, rx_buffer) % 8 == 0, "rx_buffer not 8-aligned in tt_Context");
 // What that 8-alignment is for (tickle.h, tt_Context.rx_buffer): a DATA alone in its datagram has its payload at 4 mod
@@ -4062,6 +4077,44 @@ static uint32_t rate_units_held(uint32_t seq_no, const uint64_t* bitmap, uint16_
 }
 
 #if tt_LARGE_SAMPLES
+// g12h A: with a sample after the link's first train begun (g12h_due) and no train estimate yet, the receiver's newest
+// timed rate - when above the rate sent at - becomes the estimate, as a train's would; once.
+static void g12h_a_seed(struct tt_Context* node, uint8_t link, uint64_t now) {
+#if TT_G12H_A
+    struct tt_RateControl* rate = &node->rate[link];
+    uint64_t rx_bps = rate->ap.m_last_rx_bps;
+    if (!rate->g12h_due || rate->ap.train_est_bps != 0 || rx_bps <= rate->ap.rate_bps ||
+        !ap_train_plausible(&rate->ap, rx_bps, AP_MEASURE_MIN_SPAN_NS)) {
+        return;
+    }
+    rate->g12h_due = false;
+    ap_train_apply(&rate->ap, now, rx_bps);
+    node->large.g12h_a_seeds++;
+    rate_sync(node, link);
+#else
+    UNUSED(node);
+    UNUSED(link);
+    UNUSED(now);
+#endif
+}
+
+// g12h A: a sample begins on `link` (its first destination) - one after the link's first train, which has had no usable
+// answer while the estimate is 0 (g12h_a_seed()).
+static void g12h_a_sample_begins(struct tt_Context* node, uint8_t link, uint8_t next_dest) {
+#if TT_G12H_A
+    struct tt_RateControl* rate = &node->rate[link];
+    if (next_dest != 0) {
+        return;
+    }
+    rate->g12h_due = (node->large.g12e_off & G12H_A_OFF) == 0 && rate->train_waited;
+    g12h_a_seed(node, link, tt_get_ns());
+#else
+    UNUSED(node);
+    UNUSED(link);
+    UNUSED(next_dest);
+#endif
+}
+
 // One ACKNACK of a reader on an adaptive link: its advance in units held becomes bytes of the link's pooled delivered
 // count, and the first answer after a solicitation is a round trip sample (the minimum filter keeps the least of them,
 // over every reader). An ACKNACK that arrives for another reason before the answer is read as the answer: a sample
@@ -4111,6 +4164,7 @@ static void rate_acknack(struct tt_Context* node, uint32_t ip, uint8_t source, s
         rate_train_answer(node, rate, ack, train_span, now); // only while a train is outstanding to this reader
     }
     ap_on_feedback(&rate->ap, now, rate->held_units, rate->mark_units);
+    g12h_a_seed(node, link, now);
     rate_sync(node, link);
 }
 
@@ -13939,6 +13993,7 @@ static void train_begin(struct tt_Context* node, struct tt_Publisher* pub, const
     if (cursor->next_dest == 0) {
         rate_sample_close(rate);
     }
+    g12h_a_sample_begins(node, pace_link(node, dest->ip), cursor->next_dest);
 #if tt_HYBRID_TRANSPORT
     if (cursor->alone[cursor->next_dest] && !g12g_a2_alone_train(node, rate)) {
         return;
@@ -30989,7 +31044,8 @@ static tt_ret_t node_destroy_locked(struct tt_Context* node) {
         "tail_abandoned=%lu window_too_small=%lu send_waits=%lu encoded_by_range=%lu encode_failed=%lu "
         "send_writable=%lu discovery_replies_skipped=%lu resend_held=%lu repairs_requeued=%lu requeued_sent=%lu"
         " k1_free_bytes=%lu k1_free_datagrams=%lu k2_resends=%lu k2_reasks=%lu k3_data_copies=%lu k3_nack_copies=%lu"
-        " g12f_a_ungated=%lu g12f_b_chases=%lu g12f_c4_resends=%lu g12g_a1_unheld=%lu g12g_a2_trains=%lu",
+        " g12f_a_ungated=%lu g12f_b_chases=%lu g12f_c4_resends=%lu g12g_a1_unheld=%lu g12g_a2_trains=%lu"
+        " g12h_a_seeds=%lu",
         node->id, (unsigned long)node->large.published, (unsigned long)node->large.reassembled,
         (unsigned long)node->large.abandoned, (unsigned long)node->large.no_buffer, (unsigned long)node->large.dropped,
         (unsigned long)node->large.duplicate, (unsigned long)node->large.tail_abandoned,
@@ -31002,7 +31058,8 @@ static tt_ret_t node_destroy_locked(struct tt_Context* node) {
         (unsigned long)node->large.k2_reasks, (unsigned long)node->large.k3_data_copies,
         (unsigned long)node->large.k3_nack_copies, (unsigned long)node->large.g12f_a_ungated,
         (unsigned long)node->large.g12f_b_chases, (unsigned long)node->large.g12f_c4_resends,
-        (unsigned long)node->large.g12g_a1_unheld, (unsigned long)node->large.g12g_a2_trains);
+        (unsigned long)node->large.g12g_a1_unheld, (unsigned long)node->large.g12g_a2_trains,
+        (unsigned long)node->large.g12h_a_seeds);
     large_release_assemblies(node); // every sample still being put together: its buffer back to the caller
 #if tt_LARGE_SHM
     TT_LOG_INFO("Node %u large_ref: sent=%lu received=%lu refused=%lu dropped=%lu region_full=%lu", node->id,

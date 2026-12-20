@@ -808,7 +808,8 @@ static void create_adaptive_on(uint8_t profile, uint8_t rate_control, uint8_t fr
     sent_n = 0;
     test_mock_send_hook = capture;
     // The tests before ab/wire-fp-echo-g12e see the behaviour they were written for; its own switch them back on.
-    node.large.g12e_off = G12E_K1_OFF | G12E_K2_OFF | G12E_K3_OFF | G12F_A_OFF | G12F_B_OFF | G12G_A1_OFF | G12G_A2_OFF;
+    node.large.g12e_off =
+        G12E_K1_OFF | G12E_K2_OFF | G12E_K3_OFF | G12F_A_OFF | G12F_B_OFF | G12G_A1_OFF | G12G_A2_OFF | G12H_A_OFF;
 }
 
 static void create_adaptive_with(uint8_t rate_control, uint8_t fragmentation) {
@@ -3050,6 +3051,103 @@ static void test_g12g_a2_the_alone_sample_carries_the_first_train(void) {
     }
 }
 
+// g12h A (g12h_a_sample_begins(), g12h_a_seed()): a link whose first train got no usable answer - its units held, no
+// span, as on the rig when a unit of it or the answer was lost (M2 g12g, 3 of 48 runs) - takes the rate the receiver
+// timed as its estimate once the next sample begins, or as soon as the reading comes during it, so that sample does not
+// go at the start rate. Not with the first train answered, nor a reading at or below the rate sent at (the pacer's,
+// not the link's), nor with A off. The next train answered sets the estimate as the link's first would: the seed is
+// not in the train history.
+struct g12h_run {
+    uint64_t send1_ns; // sample 1: its first fragment to its last
+    uint64_t est_bps;  // the train estimate after sample 1 (and the later answer, if any)
+    uint64_t seeds;
+    uint64_t seeds0; // after sample 0
+};
+
+// sent_log's first fragment to its last.
+static uint64_t g12h_fragments_span(void) {
+    uint64_t first = UINT64_MAX;
+    uint64_t last = 0;
+    for (uint32_t i = 0; i < sent_n; i++) {
+        if (sent_log[i].kind == SENT_FRAGMENT) {
+            first = sent_log[i].at_ns < first ? sent_log[i].at_ns : first;
+            last = sent_log[i].at_ns > last ? sent_log[i].at_ns : last;
+        }
+    }
+    return first == UINT64_MAX ? 0U : last - first;
+}
+
+struct g12h_arm {
+    uint8_t off;
+    uint64_t first_bps; // sample 0's train answered at this rate; 0: its units held, no span
+    uint64_t rx_bps;    // the rate the receiver timed
+    bool mid;           // that reading comes 10 ms into sample 1 (an ACKNACK), else before it begins
+    uint64_t later_bps; // sample 1's train answered after it at this rate; 0: not
+    bool early;         // the reading there before sample 0 as well
+};
+
+// Two 128 KiB samples with K1 and A1 (sample 0's train not waited for).
+static struct g12h_run g12h_two_samples(struct g12h_arm arm) {
+    struct g12h_run run = {0};
+    create_adaptive(tt_RATE_CONTROL_ADAPTIVE);
+    node.large.g12e_off = G12E_K2_OFF | G12E_K3_OFF | G12F_A_OFF | G12F_B_OFF | G12G_A2_OFF | arm.off;
+    sample_len = 128U * 1024U;
+    node.rate[0].ap.m_last_rx_bps = arm.early ? arm.rx_bps : 0U;
+    publish_and_send();
+    run.seeds0 = node.large.g12h_a_seeds;
+    struct tt_PeerAck* ack = find_peer_ack(&pub, PEER_ID, PEER_ENTITY);
+    EXPECT_TRUE(ack != NULL && ack->train_open);
+    uint32_t held = ack != NULL ? ack->train_seq + 1U : 0U;
+    if (ack != NULL) {
+        rate_acknack(&node, PEER_IP, PEER_ID, ack, held, held, arm.first_bps != 0 ? span_for(ack, arm.first_bps) : 0U);
+    }
+    test_mock_now += 100U * MS_NS;
+    node.rate[0].ap.m_last_rx_bps = arm.mid ? 0U : arm.rx_bps;
+    sent_n = 0;
+    uint8_t data[8] = {0};
+    EXPECT_EQ_INT(tt_RET_OK, tt_Publisher_publish(&pub, (struct tt_Data*)data));
+    if (arm.mid && ack != NULL && sent_n != 0) {
+        run_timers_until(sent_log[0].at_ns + (10U * MS_NS));
+        node.rate[0].ap.m_last_rx_bps = arm.rx_bps;
+        rate_acknack(&node, PEER_IP, PEER_ID, ack, held, held, 0U);
+    }
+    run_until_sent();
+    run.send1_ns = g12h_fragments_span();
+    if (arm.later_bps != 0 && ack != NULL && ack->train_open) {
+        rate_acknack(&node, PEER_IP, PEER_ID, ack, ack->train_seq + 1U, ack->train_seq + 1U,
+                     span_for(ack, arm.later_bps));
+    }
+    run.est_bps = node.rate[0].ap.train_est_bps;
+    run.seeds = node.large.g12h_a_seeds;
+    destroy_adaptive();
+    return run;
+}
+
+static void test_g12h_a_a_first_train_with_no_usable_answer_leaves_no_start_rate(void) {
+    struct g12h_run on = g12h_two_samples((struct g12h_arm) {.rx_bps = 30U * MBIT});
+    struct g12h_run off = g12h_two_samples((struct g12h_arm) {.off = G12H_A_OFF, .rx_bps = 30U * MBIT});
+    struct g12h_run mid = g12h_two_samples((struct g12h_arm) {.rx_bps = 30U * MBIT, .mid = true});
+    struct g12h_run answered = g12h_two_samples((struct g12h_arm) {.first_bps = 30U * MBIT, .rx_bps = 60U * MBIT});
+    struct g12h_run low = g12h_two_samples((struct g12h_arm) {.rx_bps = 500000ULL});
+    struct g12h_run later = g12h_two_samples((struct g12h_arm) {.rx_bps = 30U * MBIT, .later_bps = 60U * MBIT});
+    struct g12h_run early = g12h_two_samples((struct g12h_arm) {.rx_bps = 30U * MBIT, .early = true});
+    EXPECT_EQ_U64(0, early.seeds0); // the first train not gone yet: no seed
+    EXPECT_EQ_U64(1, early.seeds);
+    EXPECT_EQ_U64(1, on.seeds);
+    EXPECT_TRUE(within_pct(on.est_bps, 30U * MBIT, 2));
+    EXPECT_TRUE(on.send1_ns * 2U < off.send1_ns); // 34 against 115 ms: not at the start rate
+    EXPECT_EQ_U64(0, off.seeds);
+    EXPECT_EQ_U64(0, off.est_bps);
+    EXPECT_EQ_U64(1, mid.seeds); // the reading 10 ms into sample 1: the rest at its rate
+    EXPECT_TRUE(on.send1_ns < mid.send1_ns && mid.send1_ns * 2U < off.send1_ns);
+    EXPECT_EQ_U64(0, answered.seeds); // the train's own answer stands
+    EXPECT_TRUE(within_pct(answered.est_bps, 30U * MBIT, 2));
+    EXPECT_EQ_U64(0, low.seeds); // at or below the rate sent at: the pacer's, not the link's
+    EXPECT_EQ_U64(0, low.est_bps);
+    EXPECT_EQ_U64(1, later.seeds);
+    EXPECT_TRUE(within_pct(later.est_bps, 60U * MBIT, 2)); // as the link's first train: no 1.5 x rise limit
+}
+
 static void test_g12f_a_k2_reader_asks_while_the_writer_sends(void) {
     create_adaptive(tt_RATE_CONTROL_ADAPTIVE);
     node.large.g12e_off = G12E_K1_OFF | G12E_K3_OFF;
@@ -3291,6 +3389,7 @@ int main(void) {
     test_g12f_c4_resends_the_tail_once();
     test_g12g_a1_the_first_train_is_not_waited_for_while_k1_covers_the_rest();
     test_g12g_a2_the_alone_sample_carries_the_first_train();
+    test_g12h_a_a_first_train_with_no_usable_answer_leaves_no_start_rate();
     test_g12f_a_k2_reader_asks_while_the_writer_sends();
     test_a_train_heartbeat_carries_the_match_point();
     if (test_failures != 0) {

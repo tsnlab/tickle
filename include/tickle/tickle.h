@@ -714,7 +714,8 @@ struct tt_LargeState {
     uint64_t k3_data_copies;
     uint64_t k3_nack_copies;
     // Switches each off at run time, for tests of the behaviour before them: G12E_K1_OFF, _K2_OFF, _K3_OFF, and
-    // ab/wire-fp-echo-g12f's G12F_A_OFF, _B_OFF, and ab/wire-fp-echo-g12g's G12G_A1_OFF, _A2_OFF (tickle.c).
+    // ab/wire-fp-echo-g12f's G12F_A_OFF, _B_OFF, ab/wire-fp-echo-g12g's G12G_A1_OFF, _A2_OFF, and
+    // ab/wire-fp-echo-g12h's G12H_A_OFF (tickle.c).
     uint8_t g12e_off;
     // ab/wire-fp-echo-g12f (research, tickle.c TT_G12F_A/_B/_C4; WIRE_AB_2026-12-05.md sections 48/49), ADAPTIVE links
     // only. A: a K2 reader's retry ticks that went while the writer was still sending, which the busy-writer gate
@@ -728,6 +729,9 @@ struct tt_LargeState {
     // hybrid transport's alone sample carried (a link's first).
     uint64_t g12g_a1_unheld;
     uint64_t g12g_a2_trains;
+    // ab/wire-fp-echo-g12h (research, tickle.c TT_G12H_A; WIRE_AB_2026-12-05.md section 55), ADAPTIVE links only:
+    // links whose estimate was taken from the receiver's timed rate, their first train having no usable answer.
+    uint64_t g12h_a_seeds;
     // C4 is off unless switched on: bit 1 (G12F_C4_ON, tickle.c), set by a build with TT_G12F_C4_DEFAULT=1 at context
     // creation or by the application (large_sample_bench.c: TT_G12F_C4=1).
     uint8_t g12f_on;
@@ -1442,6 +1446,7 @@ struct tt_RateControl {
     uint16_t train_skip;      // samples still to go without a train (the last ones went unanswered)
     bool train_waited; // the link's first train has been waited for (once: a link whose trains are never read pays it
                        // once)
+    bool g12h_due;     // g12h A: a sample after the first train has begun; the seed waits on no train estimate
     // 2.3.0 (adaptive_pacing/DESIGN.md 29). The burst budget: datagrams of a sample's head sent unpaced, the train's
     // first (AIMD on the head's completeness, ap_burst_next()); the paced part's loss (ppm, EWMA over samples); whether
     // the last sample tripped a guard (the loss-aware share holds then). The sample being counted: its first seq_no,
