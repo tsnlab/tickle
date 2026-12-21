@@ -144,6 +144,18 @@ _Static_assert(sizeof(struct tt_SegmentSlot) % 4 == 0, "tt_SegmentSlot must keep
 #define TT_G12H_A 1
 #endif
 #define G12H_A_OFF 128U // tt_LargeState.g12e_off
+// ab/wire-fp-echo-g12i (research; WIRE_AB_2026-12-05.md, the analysis of g12h's two slow M2 samples), on top of g12h,
+// ADAPTIVE links only:
+// F1 - a K2 reader's answer to an end-of-send HEARTBEAT (one announcing nothing past the reader's highest unit
+// received)
+//      names every unit still missing, those a request named within the K2 window too (repairs_in_flight()). On M2
+//      the reverse path's bursty loss took the K2 requests such an answer left out: g12h AUTO r6 sample 10 had a unit
+//      lost at +6 ms first named in a request that arrived 60 ms later (127 ms against Fast DDS's 122), while four
+//      HEARTBEAT answers between did arrive, all empty (ack_request_in_flight).
+#ifndef TT_G12I_F1
+#define TT_G12I_F1 1
+#endif
+#define G12I_F1_OFF 256U // tt_LargeState.g12e_off
 #endif
 _Static_assert(offsetof(struct tt_Context, rx_buffer) % 8 == 0, "rx_buffer not 8-aligned in tt_Context");
 // What that 8-alignment is for (tickle.h, tt_Context.rx_buffer): a DATA alone in its datagram has its payload at 4 mod
@@ -18025,7 +18037,7 @@ static uint32_t discovery_seed_ns(const struct tt_Context* node, const struct tt
 #if TT_G12E_K2 || TT_G12E_K3
 // K2/K3 (`off`, G12E_K2_OFF or _K3_OFF, not switched off): a reader of large samples on a context with an adaptive
 // link. Any link, not the writer's: the rig's contexts have one (research).
-static bool g12e_reader(const struct tt_Context* node, const struct tt_WriterProxy* proxy, uint8_t off) {
+static bool g12e_reader(const struct tt_Context* node, const struct tt_WriterProxy* proxy, uint16_t off) {
     if (proxy->large_arrival_ns == 0 || (node->large.g12e_off & off) != 0) {
         return false;
     }
@@ -18923,6 +18935,31 @@ static bool g12f_reask_while_sending(struct tt_Context* node, const struct tt_Wr
     }
     node->large.g12f_a_ungated++;
     return false;
+}
+#endif
+#if TT_G12E_K2 && TT_G12I_F1
+// g12i F1, for answer_ack_request(): skip_count, or 0 - nothing left out - when proxy is a K2 reader, the HEARTBEAT
+// being answered announced nothing past its highest unit received (heartbeat_last_seq_no, just taken from it: the
+// writer's send is over, gaps aside), and one of the skips runs holds a unit still missing. A tail lost with its
+// HEARTBEAT announced past it keeps the plain answer. Counted (g12i_f1_answers) only where the answer changes.
+static int g12i_f1_skips(struct tt_Context* node, const struct tt_WriterProxy* proxy, int high_bit,
+                         const struct acknack_skip* skips, int skip_count) {
+    if (skip_count == 0 || !g12e_reader(node, proxy, G12E_K2_OFF | G12I_F1_OFF) ||
+        seq_delta(proxy->heartbeat_last_seq_no, proxy->ack_seq_no) > proxy_highest_received(proxy)) {
+        return skip_count;
+    }
+    for (int skip = 0; skip < skip_count; skip++) {
+        int low = skips[skip].low_bit;
+        int high = skips[skip].high_bit < high_bit ? skips[skip].high_bit : high_bit;
+        for (int word = low / tt_RELIABLE_BITMAP_WORD_BITS;
+             low <= high && word <= high / tt_RELIABLE_BITMAP_WORD_BITS && word < (int)proxy_words(proxy); word++) {
+            if ((~proxy->received_bitmap[word] & bitmap_range_in_word(word, low, high)) != 0) {
+                node->large.g12i_f1_answers++;
+                return 0;
+            }
+        }
+    }
+    return skip_count;
 }
 #endif
 #endif
@@ -25320,6 +25357,9 @@ static void answer_ack_request(struct tt_Context* node, struct tt_WriterProxy* p
     }
     struct acknack_skip skips[tt_RELIABLE_REQUEST_HISTORY];
     int skip_count = repairs_in_flight(node, proxy, high_bit, tt_get_ns(), skips);
+#if tt_LARGE_SAMPLES && TT_G12E_K2 && TT_G12I_F1
+    skip_count = g12i_f1_skips(node, proxy, high_bit, skips, skip_count);
+#endif
     if (!names_any_open(proxy, high_bit, skips, skip_count)) {
         RSTAT_INC(ack_request_in_flight);
         send_acknack_range(node, proxy, 0, -1);
@@ -31045,7 +31085,7 @@ static tt_ret_t node_destroy_locked(struct tt_Context* node) {
         "send_writable=%lu discovery_replies_skipped=%lu resend_held=%lu repairs_requeued=%lu requeued_sent=%lu"
         " k1_free_bytes=%lu k1_free_datagrams=%lu k2_resends=%lu k2_reasks=%lu k3_data_copies=%lu k3_nack_copies=%lu"
         " g12f_a_ungated=%lu g12f_b_chases=%lu g12f_c4_resends=%lu g12g_a1_unheld=%lu g12g_a2_trains=%lu"
-        " g12h_a_seeds=%lu",
+        " g12h_a_seeds=%lu g12i_f1_answers=%lu",
         node->id, (unsigned long)node->large.published, (unsigned long)node->large.reassembled,
         (unsigned long)node->large.abandoned, (unsigned long)node->large.no_buffer, (unsigned long)node->large.dropped,
         (unsigned long)node->large.duplicate, (unsigned long)node->large.tail_abandoned,
@@ -31059,7 +31099,7 @@ static tt_ret_t node_destroy_locked(struct tt_Context* node) {
         (unsigned long)node->large.k3_nack_copies, (unsigned long)node->large.g12f_a_ungated,
         (unsigned long)node->large.g12f_b_chases, (unsigned long)node->large.g12f_c4_resends,
         (unsigned long)node->large.g12g_a1_unheld, (unsigned long)node->large.g12g_a2_trains,
-        (unsigned long)node->large.g12h_a_seeds);
+        (unsigned long)node->large.g12h_a_seeds, (unsigned long)node->large.g12i_f1_answers);
     large_release_assemblies(node); // every sample still being put together: its buffer back to the caller
 #if tt_LARGE_SHM
     TT_LOG_INFO("Node %u large_ref: sent=%lu received=%lu refused=%lu dropped=%lu region_full=%lu", node->id,

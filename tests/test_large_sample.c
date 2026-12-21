@@ -2962,6 +2962,93 @@ static void test_the_repair_timeout_never_stands_on_less_than_its_path(void) {
 }
 #endif
 
+#if TT_G12E_K2 && TT_G12I_F1
+// ---- g12i F1 (ab/wire-fp-echo-g12i; WIRE_AB_2026-12-05.md): an end-of-send HEARTBEAT's answer names repairs in flight
+//
+// A K2 reader on an ADAPTIVE link: units 100..102 missing, 103..104 received, and a request that named 100..102 a
+// moment ago (within the K2 window). A HEARTBEAT asking for an answer arrives: the answer (answer_ack_request()) is
+// captured. Treatment: the HEARTBEAT announced up to 104 - the writer's send is over - so the answer names 100..102
+// again and counts it (g12i_f1_answers). Controls, each leaving the units out as before and uncounting: the HEARTBEAT
+// announced past what arrived (110: still sending, or a tail lost); F1 switched off; not an ADAPTIVE context (not a K2
+// reader); K2 switched off. And nothing asked yet: named by the plain answer, uncounted (F1 changed nothing).
+struct g12i_arm {
+    uint32_t hb_last;
+    bool adaptive;
+    uint16_t off;
+    bool asked;
+    uint64_t want_named; // bits 0..2 of the answer's first word (units 100..102)
+    uint64_t want_count;
+};
+
+static void g12i_f1_one(const char* name, struct g12i_arm arm) {
+    init_pair(ONE_MB, RELIABLE_KEEP_LAST);
+    sim_start(0);
+    test_mock_now += tt_SECOND;
+    bool first = false;
+    struct tt_WriterProxy* proxy = find_or_create_writer_proxy(&sub, SENDER_ID, pub.endpoint.entity_id, &first);
+    EXPECT_TRUE(proxy != NULL);
+    if (proxy == NULL) {
+        return;
+    }
+    receiver.rate[0].adaptive = arm.adaptive;
+    receiver.large.g12e_off = arm.off;
+    proxy->sender_ip = SENDER_IP;
+    proxy->sender_port = PORT;
+    proxy->large_arrival_ns = test_mock_now;
+    proxy->ack_seq_no = 100U;
+    proxy_clear_received(proxy);
+    proxy_mark_received(proxy, 3U);
+    proxy_mark_received(proxy, 4U);
+    proxy->heartbeat_last_seq_no = arm.hb_last;
+    for (int slot = 0; slot < tt_RELIABLE_REQUEST_HISTORY; slot++) {
+        proxy->requests[slot].sent_ns = 0;
+    }
+    if (arm.asked) {
+        note_requested(&receiver, proxy, 100U, 102U, test_mock_now);
+    }
+    uint64_t count0 = receiver.large.g12i_f1_answers;
+    test_mock_send_hook = sim_capture;
+    sim_acting = RECEIVER_ID;
+    uint32_t before = sim_tail;
+    answer_ack_request(&receiver, proxy);
+    test_mock_send_hook = NULL;
+    EXPECT_EQ_U32(before + 1U, sim_tail);
+    const struct sim_datagram* d = &sim_queue[before % SIM_QUEUE];
+    const struct tt_AckNackHeader* ack = NULL;
+    for (uint32_t at = 0; at + sizeof(struct tt_AckNackHeader) <= d->len; at++) {
+        const struct tt_AckNackHeader* candidate = (const struct tt_AckNackHeader*)(d->bytes + at);
+        if (candidate->seq_no == 100U && candidate->endpoint_id == sub.endpoint.id) {
+            ack = candidate;
+            break;
+        }
+    }
+    EXPECT_TRUE(ack != NULL);
+    uint64_t named = 0;
+    if (ack != NULL && ack->bitmap_words > 0) {
+        uint64_t word = 0;
+        memcpy(&word, (const uint8_t*)ack + sizeof(*ack), sizeof(word));
+        named = word & 7U;
+    }
+    uint64_t count = receiver.large.g12i_f1_answers - count0;
+    printf("test_large_sample: g12i F1 %s - units 100..102 named 0x%llx, g12i_f1_answers +%llu\n", name,
+           (unsigned long long)named, (unsigned long long)count);
+    EXPECT_EQ_U64(arm.want_named, named);
+    EXPECT_EQ_U64(arm.want_count, count);
+    receiver.rate[0].adaptive = false;
+    receiver.large.g12e_off = 0;
+    sim_head = sim_tail;
+}
+
+static void test_g12i_f1_an_end_of_send_answer_names_repairs_in_flight(void) {
+    g12i_f1_one("end of send", (struct g12i_arm) {104U, true, 0, true, 7U, 1U});
+    g12i_f1_one("still sending", (struct g12i_arm) {110U, true, 0, true, 0U, 0U});
+    g12i_f1_one("F1 off", (struct g12i_arm) {104U, true, G12I_F1_OFF, true, 0U, 0U});
+    g12i_f1_one("not ADAPTIVE", (struct g12i_arm) {104U, false, 0, true, 0U, 0U});
+    g12i_f1_one("K2 off", (struct g12i_arm) {104U, true, G12E_K2_OFF, true, 0U, 0U});
+    g12i_f1_one("nothing asked", (struct g12i_arm) {104U, true, 0, false, 7U, 0U});
+}
+#endif
+
 static void test_keep_last_replaces_a_sample_waiting_behind_a_send(void) {
     // Three samples published back to back while the first is still going out: the second waits behind it and the
     // third replaces it before any of it has gone. The reader sees samples 1 and 3, in order, with no gap in between -
@@ -3808,6 +3895,9 @@ int main(void) {
     test_the_repair_timeout_waits_while_the_reader_progresses();
     test_the_repair_timeout_backs_off_while_the_reader_shows_nothing();
     test_the_repair_timeout_never_stands_on_less_than_its_path();
+#endif
+#if TT_G12E_K2 && TT_G12I_F1
+    test_g12i_f1_an_end_of_send_answer_names_repairs_in_flight();
 #endif
     teardown_pair();
 

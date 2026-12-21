@@ -808,8 +808,8 @@ static void create_adaptive_on(uint8_t profile, uint8_t rate_control, uint8_t fr
     sent_n = 0;
     test_mock_send_hook = capture;
     // The tests before ab/wire-fp-echo-g12e see the behaviour they were written for; its own switch them back on.
-    node.large.g12e_off =
-        G12E_K1_OFF | G12E_K2_OFF | G12E_K3_OFF | G12F_A_OFF | G12F_B_OFF | G12G_A1_OFF | G12G_A2_OFF | G12H_A_OFF;
+    node.large.g12e_off = G12E_K1_OFF | G12E_K2_OFF | G12E_K3_OFF | G12F_A_OFF | G12F_B_OFF | G12G_A1_OFF |
+                          G12G_A2_OFF | G12H_A_OFF | G12I_F1_OFF;
 }
 
 static void create_adaptive_with(uint8_t rate_control, uint8_t fragmentation) {

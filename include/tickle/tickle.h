@@ -715,8 +715,8 @@ struct tt_LargeState {
     uint64_t k3_nack_copies;
     // Switches each off at run time, for tests of the behaviour before them: G12E_K1_OFF, _K2_OFF, _K3_OFF, and
     // ab/wire-fp-echo-g12f's G12F_A_OFF, _B_OFF, ab/wire-fp-echo-g12g's G12G_A1_OFF, _A2_OFF, and
-    // ab/wire-fp-echo-g12h's G12H_A_OFF (tickle.c).
-    uint8_t g12e_off;
+    // ab/wire-fp-echo-g12h's G12H_A_OFF, ab/wire-fp-echo-g12i's G12I_F1_OFF (tickle.c).
+    uint16_t g12e_off;
     // ab/wire-fp-echo-g12f (research, tickle.c TT_G12F_A/_B/_C4; WIRE_AB_2026-12-05.md sections 48/49), ADAPTIVE links
     // only. A: a K2 reader's retry ticks that went while the writer was still sending, which the busy-writer gate
     // would have held. B: end-of-sample HEARTBEATs the chase sent at its fixed 10 ms. C4: units handed to the resend
@@ -732,6 +732,10 @@ struct tt_LargeState {
     // ab/wire-fp-echo-g12h (research, tickle.c TT_G12H_A; WIRE_AB_2026-12-05.md section 55), ADAPTIVE links only:
     // links whose estimate was taken from the receiver's timed rate, their first train having no usable answer.
     uint64_t g12h_a_seeds;
+    // ab/wire-fp-echo-g12i (research, tickle.c TT_G12I_F1), ADAPTIVE links only: a K2 reader's answers to an
+    // end-of-send HEARTBEAT that named units a request had named within the K2 window, which the answer used to leave
+    // out.
+    uint64_t g12i_f1_answers;
     // C4 is off unless switched on: bit 1 (G12F_C4_ON, tickle.c), set by a build with TT_G12F_C4_DEFAULT=1 at context
     // creation or by the application (large_sample_bench.c: TT_G12F_C4=1).
     uint8_t g12f_on;
