@@ -715,7 +715,8 @@ struct tt_LargeState {
     uint64_t k3_nack_copies;
     // Switches each off at run time, for tests of the behaviour before them: G12E_K1_OFF, _K2_OFF, _K3_OFF, and
     // ab/wire-fp-echo-g12f's G12F_A_OFF, _B_OFF, ab/wire-fp-echo-g12g's G12G_A1_OFF, _A2_OFF, and
-    // ab/wire-fp-echo-g12h's G12H_A_OFF, ab/wire-fp-echo-g12i's G12I_F1_OFF (tickle.c).
+    // ab/wire-fp-echo-g12h's G12H_A_OFF, ab/wire-fp-echo-g12i's G12I_F1_OFF, ab/wire-fp-echo-g12j's G12J_P_OFF
+    // (tickle.c).
     uint16_t g12e_off;
     // ab/wire-fp-echo-g12f (research, tickle.c TT_G12F_A/_B/_C4; WIRE_AB_2026-12-05.md sections 48/49), ADAPTIVE links
     // only. A: a K2 reader's retry ticks that went while the writer was still sending, which the busy-writer gate
@@ -736,6 +737,9 @@ struct tt_LargeState {
     // end-of-send HEARTBEAT that named units a request had named within the K2 window, which the answer used to leave
     // out.
     uint64_t g12i_f1_answers;
+    // ab/wire-fp-echo-g12j (research, tickle.c TT_G12J_P; WIRE_AB_2026-12-05.md section 61), ADAPTIVE links only:
+    // end-of-sample HEARTBEATs sent again at +2/+4/+8/+16/+32 ms while the sample stayed unacknowledged.
+    uint64_t g12j_tail_probes;
     // C4 is off unless switched on: bit 1 (G12F_C4_ON, tickle.c), set by a build with TT_G12F_C4_DEFAULT=1 at context
     // creation or by the application (large_sample_bench.c: TT_G12F_C4=1).
     uint8_t g12f_on;
@@ -3714,6 +3718,10 @@ struct tt_Publisher { // extends endpoint
     // ADAPTIVE_MEASURE: the HEARTBEAT a reorder window after a resend (large_probe_heartbeat(), tickle.c) is armed, and
     // when the last went.
     bool large_probe_armed;
+    // ab/wire-fp-echo-g12j P (tickle.c, g12j_tail_probe()): a tail probe is armed, and how many went for this sample.
+    // In the padding ahead of large_probe_ns: no field moves.
+    bool g12j_p_armed;
+    uint8_t g12j_p_step;
     uint64_t large_probe_ns;
 #endif
     // Hybrid transport (DESIGN.md section 8), after every older field so that none of them moved (tt_Context's end

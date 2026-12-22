@@ -156,6 +156,21 @@ _Static_assert(sizeof(struct tt_SegmentSlot) % 4 == 0, "tt_SegmentSlot must keep
 #define TT_G12I_F1 1
 #endif
 #define G12I_F1_OFF 256U // tt_LargeState.g12e_off
+// ab/wire-fp-echo-g12j (research; WIRE_AB_2026-12-05.md section 61), on top of g12i, ADAPTIVE links only, no wire
+// change:
+// P - after a sample's end-of-sample HEARTBEAT (and C4), the same HEARTBEAT goes again TT_G12J_P_PROBES times, at +2,
+//     +4, +8, +16 and +32 ms, while the sample stays unacknowledged. netem's Gilbert-Elliott chain steps per packet:
+//     the C4 copies, the end HEARTBEAT and the 10 ms chase that follow the last original are the only datagrams after
+//     it, so one bad run of 6-10 packets took the tail with all of them and the reader learned of it 4-88 ms late (10
+//     of 4,318 M2 samples, 16 of 8,640 N4; 4 of the 12 M2 samples over Fast DDS's 122 ms). Five small HEARTBEATs
+//     close behind move the first one through forward; spread over 32 ms they also outlast a burst timed in
+//     milliseconds.
+#ifndef TT_G12J_P
+#define TT_G12J_P 1
+#endif
+#define TT_G12J_P_PROBES 5U
+#define TT_G12J_P_FIRST_NS (2ULL * 1000000ULL) // then doubling: +2, +4, +8, +16, +32 ms
+#define G12J_P_OFF 512U                        // tt_LargeState.g12e_off
 #endif
 _Static_assert(offsetof(struct tt_Context, rx_buffer) % 8 == 0, "rx_buffer not 8-aligned in tt_Context");
 // What that 8-alignment is for (tickle.h, tt_Context.rx_buffer): a DATA alone in its datagram has its payload at 4 mod
@@ -9853,6 +9868,8 @@ static tt_ret_t publisher_reset(struct tt_Context* node, struct tt_Publisher* pu
     pub->large_blocked = 0;
     pub->large_ack_armed = false;
     pub->large_ack_wait_ns = 0;
+    pub->g12j_p_armed = false;
+    pub->g12j_p_step = 0;
     pub->large_idle_notify = false;
 #endif
 
@@ -13315,6 +13332,9 @@ static void large_drop_oldest(struct tt_Context* node, struct tt_Publisher* pub)
 // Every large buffer this Publisher holds, handed back: at its destruction, or its context's.
 #if tt_LARGE_END_HEARTBEAT
 static void large_ack_chase(struct tt_Context* node, uint64_t time, void* param);
+#if TT_G12J_P
+static void g12j_tail_probe(struct tt_Context* node, uint64_t time, void* param);
+#endif
 #endif
 static void large_probe_heartbeat(struct tt_Context* node, uint64_t time, void* param);
 
@@ -13330,6 +13350,12 @@ static void large_release_publisher(struct tt_Context* node, struct tt_Publisher
         tt_Context_unschedule(node, large_ack_chase, pub);
         pub->large_ack_armed = false;
     }
+#if TT_G12J_P
+    if (pub->g12j_p_armed) {
+        tt_Context_unschedule(node, g12j_tail_probe, pub);
+        pub->g12j_p_armed = false;
+    }
+#endif
 #endif
     if (pub->large_probe_armed) {
         tt_Context_unschedule(node, large_probe_heartbeat, pub);
@@ -14392,7 +14418,7 @@ static void large_send_end_heartbeat(struct tt_Context* node, struct tt_Publishe
                            count, 0);
 }
 
-#if TT_G12F_B || TT_G12F_C4
+#if TT_G12F_B || TT_G12F_C4 || TT_G12J_P
 // g12f: whether this context has an ADAPTIVE link (the writer's side of g12e_reader()).
 static bool g12f_adaptive(const struct tt_Context* node) {
     for (uint32_t link = 0; link < tt_MAX_LINK_COUNT; link++) {
@@ -14418,6 +14444,38 @@ static uint64_t g12f_chase_wait(const struct tt_Context* node, const struct tt_P
 
 #if TT_G12F_C4
 static void g12f_c4_tail(struct tt_Context* node, struct tt_Publisher* pub);
+#endif
+
+#if TT_G12J_P && tt_LARGE_END_HEARTBEAT
+// g12j P: the end-of-sample HEARTBEAT again, while the sample stays unacknowledged; the next probe goes twice as far
+// from the end HEARTBEAT as this one, up to TT_G12J_P_PROBES. An acknowledged sample ends the probes.
+static void g12j_tail_probe(struct tt_Context* node, uint64_t time, void* param) {
+    struct tt_Publisher* pub = (struct tt_Publisher*)param;
+    pub->g12j_p_armed = false;
+    if (!pub->reliable || !large_unacknowledged(pub)) {
+        return;
+    }
+    large_send_end_heartbeat(node, pub);
+    node->large.g12j_tail_probes++;
+    pub->g12j_p_step++;
+    if (pub->g12j_p_step < TT_G12J_P_PROBES) {
+        pub->g12j_p_armed =
+            tt_Context_schedule(node, time + (TT_G12J_P_FIRST_NS << (pub->g12j_p_step - 1U)), g12j_tail_probe, pub);
+    }
+}
+
+// g12j P: armed by each end-of-sample HEARTBEAT on an ADAPTIVE context; a new sample's starts them again.
+static void g12j_arm_tail_probes(struct tt_Context* node, struct tt_Publisher* pub) {
+    if (pub->g12j_p_armed) {
+        tt_Context_unschedule(node, g12j_tail_probe, pub);
+        pub->g12j_p_armed = false;
+    }
+    if ((node->large.g12e_off & G12J_P_OFF) != 0 || !g12f_adaptive(node)) {
+        return;
+    }
+    pub->g12j_p_step = 0;
+    pub->g12j_p_armed = tt_Context_schedule(node, tt_get_ns() + TT_G12J_P_FIRST_NS, g12j_tail_probe, pub);
+}
 #endif
 
 #if tt_LARGE_END_HEARTBEAT
@@ -14495,6 +14553,9 @@ static void large_end_heartbeat(struct tt_Context* node, struct tt_Publisher* pu
     g12f_c4_tail(node, pub);
 #endif
     large_send_end_heartbeat(node, pub);
+#if TT_G12J_P
+    g12j_arm_tail_probes(node, pub);
+#endif
     if (pub->large_ack_armed) {
         // A chase of an earlier sample may be waiting out a long backoff: this sample starts it again from one retry
         // interval, or its own lost HEARTBEAT would be asked about only when that wait ends.
@@ -31085,7 +31146,7 @@ static tt_ret_t node_destroy_locked(struct tt_Context* node) {
         "send_writable=%lu discovery_replies_skipped=%lu resend_held=%lu repairs_requeued=%lu requeued_sent=%lu"
         " k1_free_bytes=%lu k1_free_datagrams=%lu k2_resends=%lu k2_reasks=%lu k3_data_copies=%lu k3_nack_copies=%lu"
         " g12f_a_ungated=%lu g12f_b_chases=%lu g12f_c4_resends=%lu g12g_a1_unheld=%lu g12g_a2_trains=%lu"
-        " g12h_a_seeds=%lu g12i_f1_answers=%lu",
+        " g12h_a_seeds=%lu g12i_f1_answers=%lu g12j_tail_probes=%lu",
         node->id, (unsigned long)node->large.published, (unsigned long)node->large.reassembled,
         (unsigned long)node->large.abandoned, (unsigned long)node->large.no_buffer, (unsigned long)node->large.dropped,
         (unsigned long)node->large.duplicate, (unsigned long)node->large.tail_abandoned,
@@ -31099,7 +31160,8 @@ static tt_ret_t node_destroy_locked(struct tt_Context* node) {
         (unsigned long)node->large.k3_nack_copies, (unsigned long)node->large.g12f_a_ungated,
         (unsigned long)node->large.g12f_b_chases, (unsigned long)node->large.g12f_c4_resends,
         (unsigned long)node->large.g12g_a1_unheld, (unsigned long)node->large.g12g_a2_trains,
-        (unsigned long)node->large.g12h_a_seeds, (unsigned long)node->large.g12i_f1_answers);
+        (unsigned long)node->large.g12h_a_seeds, (unsigned long)node->large.g12i_f1_answers,
+        (unsigned long)node->large.g12j_tail_probes);
     large_release_assemblies(node); // every sample still being put together: its buffer back to the caller
 #if tt_LARGE_SHM
     TT_LOG_INFO("Node %u large_ref: sent=%lu received=%lu refused=%lu dropped=%lu region_full=%lu", node->id,

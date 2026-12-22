@@ -809,7 +809,7 @@ static void create_adaptive_on(uint8_t profile, uint8_t rate_control, uint8_t fr
     test_mock_send_hook = capture;
     // The tests before ab/wire-fp-echo-g12e see the behaviour they were written for; its own switch them back on.
     node.large.g12e_off = G12E_K1_OFF | G12E_K2_OFF | G12E_K3_OFF | G12F_A_OFF | G12F_B_OFF | G12G_A1_OFF |
-                          G12G_A2_OFF | G12H_A_OFF | G12I_F1_OFF;
+                          G12G_A2_OFF | G12H_A_OFF | G12I_F1_OFF | G12J_P_OFF;
 }
 
 static void create_adaptive_with(uint8_t rate_control, uint8_t fragmentation) {
@@ -2875,6 +2875,64 @@ static void test_g12f_the_tail_is_chased_every_10_ms(void) {
     destroy_adaptive();
 }
 
+#if TT_G12J_P
+// g12j P, one arm: a sample sent on a context at `rate_control` with g12e_off `off` (the B chase off, so only the end
+// HEARTBEAT and its probes name the sample early), acknowledged `ack_ms` ms after its end HEARTBEAT (0: never). Which
+// of the five probe times (+2, +4, +8, +16, +32 ms) had a HEARTBEAT the same as the end HEARTBEAT, as bits; and the
+// count.
+static uint32_t g12j_probe_bits(uint8_t rate_control, uint16_t off, uint32_t ack_ms, uint64_t* probes) {
+    create_adaptive(rate_control);
+    node.large.g12e_off = G12E_K1_OFF | G12E_K3_OFF | G12F_B_OFF | off;
+    publish_and_send();
+    uint32_t last = pub.seq_no;
+    uint32_t end = UINT32_MAX;
+    for (uint32_t i = 0; i < sent_n; i++) {
+        if (sent_log[i].kind == SENT_HEARTBEAT && (sent_log[i].flags & tt_HEARTBEAT_FLAG_TRAIN) == 0 &&
+            sent_log[i].seq_no == last) {
+            end = i;
+        }
+    }
+    EXPECT_TRUE(end != UINT32_MAX);
+    struct sent beat = sent_log[end];
+    uint32_t from = sent_n;
+    if (ack_ms != 0) {
+        run_timers_until(beat.at_ns + (ack_ms * MS_NS));
+        bitmap_acknack(last + 1U, 0); // everything acknowledged
+    }
+    run_for(beat.at_ns + (80U * MS_NS) - test_mock_now); // past where a sixth (+64 ms) would go
+    uint32_t bits = 0;
+    for (uint32_t i = from; i < sent_n; i++) {
+        for (uint32_t k = 0; k < TT_G12J_P_PROBES; k++) {
+            if (sent_log[i].at_ns == beat.at_ns + (TT_G12J_P_FIRST_NS << k) && sent_log[i].kind == SENT_HEARTBEAT &&
+                sent_log[i].seq_no == last && sent_log[i].flags == beat.flags && sent_log[i].len == beat.len) {
+                bits |= 1U << k;
+            }
+        }
+    }
+    *probes = node.large.g12j_tail_probes;
+    destroy_adaptive();
+    return bits;
+}
+
+// g12j P (g12j_tail_probe()): on an ADAPTIVE context the end-of-sample HEARTBEAT goes again, the same, at +2, +4, +8,
+// +16 and +32 ms while the sample is unacknowledged. Controls: switched off (G12J_P_OFF), not ADAPTIVE, and the sample
+// acknowledged at +3 ms (the +2 probe only). Mutants: P gone; no acknowledgement check; the probes evenly 2 ms apart;
+// a sixth probe; on without ADAPTIVE; the off bit ignored.
+static void test_g12j_the_end_heartbeat_is_probed_at_2_4_8_16_32_ms(void) {
+    uint64_t probes = 0;
+    uint32_t bits = g12j_probe_bits(tt_RATE_CONTROL_ADAPTIVE, 0, 0, &probes);
+    EXPECT_EQ_U32(0x1FU, bits);
+    EXPECT_EQ_U64(TT_G12J_P_PROBES, probes);
+    printf("test_train: g12j P on - probes at 0x%x, g12j_tail_probes %llu\n", bits, (unsigned long long)probes);
+    EXPECT_EQ_U32(0, g12j_probe_bits(tt_RATE_CONTROL_ADAPTIVE, G12J_P_OFF, 0, &probes));
+    EXPECT_EQ_U64(0, probes);
+    EXPECT_EQ_U32(0, g12j_probe_bits(tt_RATE_CONTROL_OFF, 0, 0, &probes));
+    EXPECT_EQ_U64(0, probes);
+    EXPECT_EQ_U32(0x1U, g12j_probe_bits(tt_RATE_CONTROL_ADAPTIVE, 0, 3, &probes));
+    EXPECT_EQ_U64(1, probes);
+}
+#endif
+
 // g12f C4 (g12f_c4_tail()): switched on, right after a sample's last original its last TT_G12F_C4_UNITS units go once
 // more to the reader, unasked, each as its first resend; the units before them do not. Off (the default): nothing.
 // Mutants: C4 always on; the first units instead of the last; every sample's tail twice.
@@ -3387,6 +3445,9 @@ int main(void) {
     test_g12e_the_reader_asks_again_every_10_ms();
     test_g12f_the_tail_is_chased_every_10_ms();
     test_g12f_c4_resends_the_tail_once();
+#if TT_G12J_P
+    test_g12j_the_end_heartbeat_is_probed_at_2_4_8_16_32_ms();
+#endif
     test_g12g_a1_the_first_train_is_not_waited_for_while_k1_covers_the_rest();
     test_g12g_a2_the_alone_sample_carries_the_first_train();
     test_g12h_a_a_first_train_with_no_usable_answer_leaves_no_start_rate();
