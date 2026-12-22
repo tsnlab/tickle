@@ -621,9 +621,21 @@ static bool sim_tail_drop(const uint8_t* bytes) {
     return true;
 }
 
+static uint32_t sim_first_drops; // the next this many FRAG_FIRST_L the writer sends are lost
+static uint32_t sim_next_drops;  // the next this many datagrams the writer sends are lost, whatever they hold
+
 static bool sim_unit_drop(const uint8_t* bytes) {
     const uint8_t* body = NULL;
-    if (datagram_type(bytes, &body) != tt_SUBMESSAGE_TYPE_FRAG_CONT_L) {
+    uint8_t type = datagram_type(bytes, &body);
+    if (sim_next_drops != 0) {
+        sim_next_drops--;
+        return true;
+    }
+    if (type == tt_SUBMESSAGE_TYPE_FRAG_FIRST_L && sim_first_drops != 0) {
+        sim_first_drops--;
+        return true;
+    }
+    if (type != tt_SUBMESSAGE_TYPE_FRAG_CONT_L) {
         return false;
     }
     struct tt_FragContLHeader cont;
@@ -887,6 +899,8 @@ static void sim_start(uint32_t loss_per_mille) {
     sim_drop_tails = false;
     sim_tail_count = 0;
     memset(sim_unit_drops, 0, sizeof(sim_unit_drops));
+    sim_first_drops = 0;
+    sim_next_drops = 0;
     sim_drop_tail_heartbeats = false;
     sim_heartbeat_owed = false;
     sim_oversize = 0;
@@ -3049,6 +3063,224 @@ static void test_g12i_f1_an_end_of_send_answer_names_repairs_in_flight(void) {
 }
 #endif
 
+#if TT_G12K_S1
+// ---- g12k S1 (ab/wire-fp-echo-g12k; WIRE_AB_2026-12-05.md section 62): a reader keeps the units ahead of a writer's
+// first
+//
+// End to end: the writer's first sample (the reader tracks nothing of it yet) with its fragment 0 lost once. Treatment
+// (ADAPTIVE reader): the units after it are parked and taken over when the writer becomes tracked, so only fragment 0
+// is asked for and resent; the sample arrives whole. Controls: S1 off (G12K_S1_OFF) and a reader that is not ADAPTIVE,
+// each parking nothing and resending what it dropped, as before.
+static void g12k_s1_first_sample(const char* name, bool adaptive, uint16_t off, uint64_t* resent, uint64_t* held,
+                                 uint64_t* adopted) {
+    init_pair(64U * 1024U, RELIABLE_KEEP_LAST);
+    sim_start(0);
+    receiver.rate[0].adaptive = adaptive;
+    receiver.large.g12e_off = off;
+    EXPECT_TRUE(find_writer_proxy(&sub, SENDER_ID, pub.endpoint.entity_id) == NULL); // nothing of it tracked yet
+    // Matched before the writer's first sample, as on the rig: the reader is owed its match point, so the first
+    // HEARTBEAT it hears (the match Heartbeat ahead of the end-of-sample one) starts it before this sample.
+    for (int i = 0; i < tt_MAX_ACK_ENTRIES; i++) {
+        if (pub.peer_acks[i].context_id != tt_CONTEXT_ID_INVALID) {
+            pub.peer_acks[i].first_owed_seq_no = pub.seq_no + 1U;
+            pub.peer_acks[i].match_heartbeats_left = 3;
+            pub.match_heartbeat_pending = true;
+        }
+    }
+    // As on the rig (g12h r23 AUTO sample 0): the match Heartbeat's datagram ahead of the sample is lost with fragment
+    // 0, so the reader hears of the writer only at the next HEARTBEAT, after the units that followed fragment 0.
+    sim_next_drops = 1;
+    sim_first_drops = 1;
+    uint64_t resent0 = pub.retransmitted;
+    EXPECT_EQ_INT(tt_RET_OK, sim_publish(1, tt_SECOND));
+    sim_settle(1, 2 * tt_SECOND);
+    EXPECT_EQ_U32(0, sim_first_drops); // the treatment applied: fragment 0 lost once
+    EXPECT_EQ_U32(0, sim_next_drops);  // and the match Heartbeat's datagram ahead of it
+    EXPECT_EQ_INT(1, delivered_count);
+    EXPECT_EQ_INT(0, delivered_torn);
+    *resent = pub.retransmitted - resent0;
+    *held = receiver.large.g12k_s1_held;
+    *adopted = receiver.large.g12k_s1_adopted;
+    EXPECT_EQ_U32(0, receiver.large.g12k_s1_parked);
+    printf("test_large_sample: g12k S1 %s - %u units, resent %llu, parked %llu, taken over %llu\n", name,
+           tt_sample_datagrams(64U * 1024U), (unsigned long long)*resent, (unsigned long long)*held,
+           (unsigned long long)*adopted);
+    receiver.rate[0].adaptive = false;
+    receiver.large.g12e_off = 0;
+}
+
+// One continuation of (SENDER_ID, the publisher's entity) to the receiver, as the wire would bring it.
+static uint8_t g12k_payload[LARGE_CONT_PAYLOAD];
+static void g12k_cont(uint32_t sample_seq_no, uint32_t index, uint32_t count) {
+    struct tt_Header header = {.magic_value = NATIVE_MAGIC_VALUE, .version = tt_VERSION, .source = SENDER_ID};
+    struct large_fragment fragment = {
+        .header = &header,
+        .data_header = NULL,
+        .payload = g12k_payload,
+        .length = LARGE_CONT_PAYLOAD,
+        .entity_id = pub.endpoint.entity_id,
+        .seq_no = sample_seq_no + index,
+        .index = index,
+        .count = count,
+        .sender_ip = SENDER_IP,
+        .sender_port = PORT,
+        .best_effort_seen = false,
+    };
+    sim_acting = RECEIVER_ID;
+    EXPECT_TRUE(deliver_large_fragment(&receiver, &fragment));
+}
+
+// The parking itself, unit by unit: three continuations of a sample of 20 from an untracked writer are parked
+// (ADAPTIVE). Controls: the off bit, a reader that is not ADAPTIVE, a writer already tracked (a sample after its
+// first: taken as before, nothing parked), and every assembly entry busy (nothing parked, counted busy). The timeout:
+// parked units of a sample whose writer never becomes tracked are let go TT_G12K_S1_HOLD_NS later, at the next arrival.
+static void test_g12k_s1_parks_units_of_an_untracked_writer_only(void) {
+    struct {
+        const char* name;
+        bool adaptive;
+        uint16_t off;
+        bool tracked;
+        bool busy;
+        uint64_t want_held;
+        uint64_t want_busy;
+    } arms[] = {
+        {"untracked", true, 0, false, false, 3U, 0U},     {"S1 off", true, G12K_S1_OFF, false, false, 0U, 0U},
+        {"not ADAPTIVE", false, 0, false, false, 0U, 0U}, {"tracked (not its first)", true, 0, true, false, 0U, 0U},
+        {"entries busy", true, 0, false, true, 0U, 3U},
+    };
+    for (size_t a = 0; a < sizeof(arms) / sizeof(arms[0]); a++) {
+        init_pair(64U * 1024U, RELIABLE_KEEP_LAST);
+        sim_start(0);
+        receiver.rate[0].adaptive = arms[a].adaptive;
+        receiver.large.g12e_off = arms[a].off;
+        if (arms[a].tracked) {
+            bool first = false;
+            struct tt_WriterProxy* proxy = find_or_create_writer_proxy(&sub, SENDER_ID, pub.endpoint.entity_id, &first);
+            EXPECT_TRUE(proxy != NULL);
+            if (proxy != NULL) {
+                proxy->ack_seq_no = 1000U;
+                proxy_clear_received(proxy);
+            }
+        }
+        uint8_t* fill[tt_LARGE_ASSEMBLIES] = {NULL};
+        for (uint32_t i = 0; arms[a].busy && i < tt_LARGE_ASSEMBLIES; i++) {
+            fill[i] = (uint8_t*)receiver.large.acquire(receiver.large.user, 64);
+            receiver.large.assemblies[i].buffer = fill[i]; // in use by someone else
+            receiver.large.assemblies[i].sub = &sub;
+            receiver.large.assemblies[i].source = 3;
+        }
+        uint64_t held0 = receiver.large.g12k_s1_held;
+        uint64_t duplicate0 = receiver.large.duplicate;
+        uint64_t busy0 = receiver.large.g12k_s1_busy;
+        for (uint32_t index = 1; index <= 3; index++) {
+            g12k_cont(1000U, index, 20U);
+        }
+        EXPECT_EQ_U64(duplicate0, receiver.large.duplicate); // parked once each: the best-effort path never sees them
+        uint64_t held = receiver.large.g12k_s1_held - held0;
+        uint64_t busy = receiver.large.g12k_s1_busy - busy0;
+        printf("test_large_sample: g12k S1 %s - parked %llu, busy %llu, parked samples %u\n", arms[a].name,
+               (unsigned long long)held, (unsigned long long)busy, receiver.large.g12k_s1_parked);
+        EXPECT_EQ_U64(arms[a].want_held, held);
+        EXPECT_EQ_U64(arms[a].want_busy, busy);
+        EXPECT_EQ_U32(arms[a].want_held != 0 ? 1U : 0U, receiver.large.g12k_s1_parked);
+        for (uint32_t i = 0; arms[a].busy && i < tt_LARGE_ASSEMBLIES; i++) {
+            receiver.large.assemblies[i].buffer = NULL;
+            receiver.large.assemblies[i].sub = NULL;
+            receiver.large.release(receiver.large.user, fill[i]);
+        }
+        if (a == 0) {
+            // The timeout: still parked just short of it, let go at an arrival past it (another sample's, parked).
+            uint64_t expired0 = receiver.large.g12k_s1_expired;
+            test_mock_now += TT_G12K_S1_HOLD_NS - 1U;
+            g12k_cont(2000U, 1U, 20U);
+            EXPECT_EQ_U64(expired0, receiver.large.g12k_s1_expired);
+            EXPECT_EQ_U32(2U, receiver.large.g12k_s1_parked);
+            test_mock_now += 2U;
+            g12k_cont(3000U, 1U, 20U);
+            EXPECT_EQ_U64(expired0 + 1U, receiver.large.g12k_s1_expired);
+            EXPECT_EQ_U32(2U, receiver.large.g12k_s1_parked); // 2000 and 3000
+            printf("test_large_sample: g12k S1 timeout - expired %llu\n",
+                   (unsigned long long)(receiver.large.g12k_s1_expired - expired0));
+        }
+        receiver.rate[0].adaptive = false;
+        receiver.large.g12e_off = 0;
+    }
+}
+
+// Fragment 0 of (SENDER_ID, the publisher's entity)'s sample, as the wire would bring it.
+static void g12k_first(uint32_t sample_seq_no, uint32_t count) {
+    struct tt_Header header = {.magic_value = NATIVE_MAGIC_VALUE, .version = tt_VERSION, .source = SENDER_ID};
+    struct tt_DataHeader data;
+    memset(&data, 0, sizeof(data));
+    data.endpoint_id = sub.endpoint.id;
+    data.seq_no = sample_seq_no;
+    data.entity_id = pub.endpoint.entity_id;
+    struct large_fragment fragment = {
+        .header = &header,
+        .data_header = &data,
+        .payload = g12k_payload,
+        .length = LARGE_FIRST_PAYLOAD,
+        .entity_id = pub.endpoint.entity_id,
+        .seq_no = sample_seq_no,
+        .index = 0,
+        .count = count,
+        .sender_ip = SENDER_IP,
+        .sender_port = PORT,
+        .best_effort_seen = false,
+    };
+    sim_acting = RECEIVER_ID;
+    EXPECT_TRUE(deliver_large_fragment(&receiver, &fragment));
+}
+
+// The other way a writer becomes tracked: its sample's fragment 0 arrives (no HEARTBEAT before it). Units 1..3 parked
+// ahead of it are taken over with it - the watermark then stands past all four. Control: S1 off, only fragment 0
+// recorded.
+static void test_g12k_s1_fragment_0_takes_over_the_units_parked_ahead(void) {
+    for (int arm = 0; arm < 2; arm++) {
+        init_pair(64U * 1024U, RELIABLE_KEEP_LAST);
+        sim_start(0);
+        receiver.rate[0].adaptive = true;
+        receiver.large.g12e_off = arm == 0 ? 0 : G12K_S1_OFF;
+        uint64_t adopted0 = receiver.large.g12k_s1_adopted;
+        for (uint32_t index = 1; index <= 3; index++) {
+            g12k_cont(1000U, index, 20U);
+        }
+        g12k_first(1000U, 20U);
+        struct tt_WriterProxy* proxy = find_writer_proxy(&sub, SENDER_ID, pub.endpoint.entity_id);
+        EXPECT_TRUE(proxy != NULL);
+        uint32_t ack = proxy != NULL ? proxy->ack_seq_no : 0;
+        printf("test_large_sample: g12k S1 %s - fragment 0 first contact, watermark %u, taken over %llu\n",
+               arm == 0 ? "on" : "off", ack, (unsigned long long)(receiver.large.g12k_s1_adopted - adopted0));
+        EXPECT_EQ_U32(arm == 0 ? 1004U : 1001U, ack);
+        EXPECT_EQ_U64(arm == 0 ? 1U : 0U, receiver.large.g12k_s1_adopted - adopted0);
+        EXPECT_EQ_U32(0, receiver.large.g12k_s1_parked);
+        receiver.rate[0].adaptive = false;
+        receiver.large.g12e_off = 0;
+    }
+}
+
+static void test_g12k_s1_a_first_sample_keeps_the_units_ahead_of_its_lost_first(void) {
+    uint64_t resent_on = 0;
+    uint64_t held_on = 0;
+    uint64_t adopted_on = 0;
+    uint64_t resent = 0;
+    uint64_t held = 0;
+    uint64_t adopted = 0;
+    g12k_s1_first_sample("on", true, 0, &resent_on, &held_on, &adopted_on);
+    EXPECT_TRUE(held_on > 0);
+    EXPECT_EQ_U64(1, adopted_on);
+    EXPECT_EQ_U64(1, resent_on); // fragment 0 only
+    g12k_s1_first_sample("S1 off", true, G12K_S1_OFF, &resent, &held, &adopted);
+    EXPECT_EQ_U64(0, held);
+    EXPECT_EQ_U64(0, adopted);
+    EXPECT_TRUE(resent > resent_on);
+    g12k_s1_first_sample("not ADAPTIVE", false, 0, &resent, &held, &adopted);
+    EXPECT_EQ_U64(0, held);
+    EXPECT_EQ_U64(0, adopted);
+    EXPECT_TRUE(resent > resent_on);
+}
+#endif
+
 static void test_keep_last_replaces_a_sample_waiting_behind_a_send(void) {
     // Three samples published back to back while the first is still going out: the second waits behind it and the
     // third replaces it before any of it has gone. The reader sees samples 1 and 3, in order, with no gap in between -
@@ -3898,6 +4130,11 @@ int main(void) {
 #endif
 #if TT_G12E_K2 && TT_G12I_F1
     test_g12i_f1_an_end_of_send_answer_names_repairs_in_flight();
+#endif
+#if TT_G12K_S1
+    test_g12k_s1_parks_units_of_an_untracked_writer_only();
+    test_g12k_s1_a_first_sample_keeps_the_units_ahead_of_its_lost_first();
+    test_g12k_s1_fragment_0_takes_over_the_units_parked_ahead();
 #endif
     teardown_pair();
 

@@ -2875,6 +2875,30 @@ static void test_g12f_the_tail_is_chased_every_10_ms(void) {
     destroy_adaptive();
 }
 
+#if TT_G12K_LOG
+// g12k LOG (g12k_log_unsent()): a unit a reader asks for the first time that does not go at once is counted by why.
+// The link's first sample waits on its first train, so a unit past the train is not sent yet: asked for, it is counted
+// not_sent. Control: a unit of the train, already sent, asked for - resent (or paced), never counted not_sent; and the
+// same unit asked for again is not a first request.
+static void test_g12k_log_counts_a_first_request_not_resent(void) {
+    create_adaptive(tt_RATE_CONTROL_ADAPTIVE);
+    uint32_t first_seq = pub.seq_no + 1U;
+    uint8_t data[8] = {0};
+    EXPECT_EQ_INT(tt_RET_OK, tt_Publisher_publish(&pub, (struct tt_Data*)data));
+    EXPECT_EQ_U32(1, count_trains());
+    uint64_t not_sent = node.large.g12k_unsent_not_sent;
+    named_acknack(first_seq + 2U); // in the train: sent
+    EXPECT_EQ_U64(not_sent, node.large.g12k_unsent_not_sent);
+    named_acknack(first_seq + 60U); // past the train: not sent yet
+    EXPECT_EQ_U64(not_sent + 1U, node.large.g12k_unsent_not_sent);
+    printf("test_train: g12k LOG - not sent yet %llu, paced %llu, not queued %llu\n",
+           (unsigned long long)(node.large.g12k_unsent_not_sent - not_sent),
+           (unsigned long long)node.large.g12k_unsent_paced, (unsigned long long)node.large.g12k_unsent_dropped);
+    run_until_sent();
+    destroy_adaptive();
+}
+#endif
+
 #if TT_G12J_P
 // g12j P, one arm: a sample sent on a context at `rate_control` with g12e_off `off` (the B chase off, so only the end
 // HEARTBEAT and its probes name the sample early), acknowledged `ack_ms` ms after its end HEARTBEAT (0: never). Which
@@ -3447,6 +3471,9 @@ int main(void) {
     test_g12f_c4_resends_the_tail_once();
 #if TT_G12J_P
     test_g12j_the_end_heartbeat_is_probed_at_2_4_8_16_32_ms();
+#endif
+#if TT_G12K_LOG
+    test_g12k_log_counts_a_first_request_not_resent();
 #endif
     test_g12g_a1_the_first_train_is_not_waited_for_while_k1_covers_the_rest();
     test_g12g_a2_the_alone_sample_carries_the_first_train();

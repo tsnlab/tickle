@@ -474,6 +474,9 @@ struct tt_LargeAssembly {
     uint8_t source;
     bool is_native;
     bool via_data_port;
+    // ab/wire-fp-echo-g12k S1 (tickle.c): parked - units of a writer no Subscriber tracks yet, sub NULL and timestamp
+    // the time it was parked, until a RELIABLE Subscriber takes it over. In the padding at the end: no field moves.
+    bool g12k_parked;
 };
 
 // One large-sample unit resent to a reader's context and not yet seen received there (tt_LargeState.repairs, the
@@ -716,7 +719,7 @@ struct tt_LargeState {
     // Switches each off at run time, for tests of the behaviour before them: G12E_K1_OFF, _K2_OFF, _K3_OFF, and
     // ab/wire-fp-echo-g12f's G12F_A_OFF, _B_OFF, ab/wire-fp-echo-g12g's G12G_A1_OFF, _A2_OFF, and
     // ab/wire-fp-echo-g12h's G12H_A_OFF, ab/wire-fp-echo-g12i's G12I_F1_OFF, ab/wire-fp-echo-g12j's G12J_P_OFF
-    // (tickle.c).
+    // and ab/wire-fp-echo-g12k's G12K_S1_OFF (tickle.c).
     uint16_t g12e_off;
     // ab/wire-fp-echo-g12f (research, tickle.c TT_G12F_A/_B/_C4; WIRE_AB_2026-12-05.md sections 48/49), ADAPTIVE links
     // only. A: a K2 reader's retry ticks that went while the writer was still sending, which the busy-writer gate
@@ -740,6 +743,19 @@ struct tt_LargeState {
     // ab/wire-fp-echo-g12j (research, tickle.c TT_G12J_P; WIRE_AB_2026-12-05.md section 61), ADAPTIVE links only:
     // end-of-sample HEARTBEATs sent again at +2/+4/+8/+16/+32 ms while the sample stayed unacknowledged.
     uint64_t g12j_tail_probes;
+    // ab/wire-fp-echo-g12k (research, tickle.c TT_G12K_S1/_LOG; WIRE_AB_2026-12-05.md section 62). S1, ADAPTIVE
+    // contexts only: units kept in a parked assembly because no Subscriber tracked their writer yet, parked samples a
+    // RELIABLE Subscriber took over, parked samples let go after TT_G12K_S1_HOLD_NS, and units dropped for want of a
+    // free entry or a buffer; how many are parked now. LOG: units asked for the first time that did not go at once, by
+    // why.
+    uint64_t g12k_s1_held;
+    uint64_t g12k_s1_adopted;
+    uint64_t g12k_s1_expired;
+    uint64_t g12k_s1_busy;
+    uint64_t g12k_unsent_not_sent;
+    uint64_t g12k_unsent_paced;
+    uint64_t g12k_unsent_dropped;
+    uint8_t g12k_s1_parked;
     // C4 is off unless switched on: bit 1 (G12F_C4_ON, tickle.c), set by a build with TT_G12F_C4_DEFAULT=1 at context
     // creation or by the application (large_sample_bench.c: TT_G12F_C4=1).
     uint8_t g12f_on;

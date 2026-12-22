@@ -171,6 +171,26 @@ _Static_assert(sizeof(struct tt_SegmentSlot) % 4 == 0, "tt_SegmentSlot must keep
 #define TT_G12J_P_PROBES 5U
 #define TT_G12J_P_FIRST_NS (2ULL * 1000000ULL) // then doubling: +2, +4, +8, +16, +32 ms
 #define G12J_P_OFF 512U                        // tt_LargeState.g12e_off
+// ab/wire-fp-echo-g12k (research; WIRE_AB_2026-12-05.md section 62), on top of g12j, ADAPTIVE contexts only, no wire
+// change:
+// S1 - a reader keeps the units of a writer's sample that arrive before it tracks that writer. A continuation names no
+//      endpoint and was handed only to a Subscriber already tracking its writer (deliver_large_fragment()), so with the
+//      writer's first unit lost the units ahead of it were dropped, asked for and resent: M2 g12h r23 AUTO sample 0
+//      (136 ms) and g12i r23 fmtu sample 0 (124 ms), units 1-3 lost and 4-16 resent twice while the repairs the
+//      sample still needed waited behind them. Such a unit now goes into a free large assembly (never one in use),
+//      parked for TT_G12K_S1_HOLD_NS; the RELIABLE Subscriber that starts tracking the writer - at its first HEARTBEAT
+//      or its first unit - takes it over and records its units, so its first ACKNACK names only what is missing.
+// LOG - the writer logs a unit a reader asked for the first time that did not go at once, and why (not sent yet,
+//      waiting for pacing room, or that queue full and left to the reader): the M2 g12i r11 fmtu sample 0 question.
+#ifndef TT_G12K_S1
+#define TT_G12K_S1 1
+#endif
+#define TT_G12K_S1_HOLD_NS (500ULL * 1000000ULL)
+#define G12K_S1_OFF 1024U // tt_LargeState.g12e_off
+#ifndef TT_G12K_LOG
+#define TT_G12K_LOG 1
+#endif
+#define TT_G12K_LOG_LINES 200U
 #endif
 _Static_assert(offsetof(struct tt_Context, rx_buffer) % 8 == 0, "rx_buffer not 8-aligned in tt_Context");
 // What that 8-alignment is for (tickle.h, tt_Context.rx_buffer): a DATA alone in its datagram has its payload at 4 mod
@@ -14418,7 +14438,7 @@ static void large_send_end_heartbeat(struct tt_Context* node, struct tt_Publishe
                            count, 0);
 }
 
-#if TT_G12F_B || TT_G12F_C4 || TT_G12J_P
+#if TT_G12F_B || TT_G12F_C4 || TT_G12J_P || TT_G12K_S1
 // g12f: whether this context has an ADAPTIVE link (the writer's side of g12e_reader()).
 static bool g12f_adaptive(const struct tt_Context* node) {
     for (uint32_t link = 0; link < tt_MAX_LINK_COUNT; link++) {
@@ -14811,21 +14831,22 @@ enum large_resend_result { LARGE_RESEND_NOT_LARGE, LARGE_RESEND_SENT, LARGE_RESE
 // (repair_in_flight_ns()) and names it again only once its in-flight window has passed - hundreds of ms on a path whose
 // delay varies (2026-12-05, REPAIR_TIMING_128K: N4 128 KiB, a 460 ms wait). Another refusal of a unit already waiting
 // for the same reader adds nothing; one past tt_LARGE_DEFERRED_REPAIRS is left to the reader, as on any other link.
-static void large_defer_repair(struct tt_Context* node, struct tt_Publisher* pub, uint32_t seq_no,
-                               const struct tt_Peer* target, uint32_t len) {
+// 1: queued; 0: already waiting; -1: not queued (not ADAPTIVE, the queue full, or nothing could schedule it).
+static int large_defer_repair(struct tt_Context* node, struct tt_Publisher* pub, uint32_t seq_no,
+                              const struct tt_Peer* target, uint32_t len) {
     uint8_t link = pace_link(node, target->ip);
     if (!node->rate[link].adaptive) {
-        return;
+        return -1;
     }
     struct tt_LargeCursor* cursor = &pub->large_cursor;
     for (uint32_t i = 0; i < cursor->deferred_count; i++) {
         if (cursor->deferred_seq[i] == seq_no && cursor->deferred_to[i].context_id == target->context_id &&
             cursor->deferred_to[i].ip == target->ip) {
-            return;
+            return 0;
         }
     }
     if (cursor->deferred_count >= tt_LARGE_DEFERRED_REPAIRS) {
-        return;
+        return -1;
     }
     uint64_t now = tt_get_ns();
     uint32_t idx = cursor->deferred_count++;
@@ -14834,7 +14855,7 @@ static void large_defer_repair(struct tt_Context* node, struct tt_Publisher* pub
     cursor->deferred_to[idx] = *target;
     node->large.repairs_requeued++;
     if (cursor->deferred_scheduled) {
-        return;
+        return 1;
     }
     // When pace_repair_allowed() lets it go: the backlog drained to two bursts less the datagram.
     const struct tt_Pacer* pacer = &node->pacers[link];
@@ -14842,10 +14863,60 @@ static void large_defer_repair(struct tt_Context* node, struct tt_Publisher* pub
     uint64_t room = 2U * pacer->burst_ns;
     if (tt_Context_schedule(node, now + (need > room ? need - room : 0U), large_deferred_resume, pub)) {
         cursor->deferred_scheduled = true;
-    } else {
-        cursor->deferred_count--; // nothing would send it: left to the reader's next request, as before
-        node->large.repairs_requeued--;
+        return 1;
     }
+    cursor->deferred_count--; // nothing would send it: left to the reader's next request, as before
+    node->large.repairs_requeued--;
+    return -1;
+}
+
+#if tt_LARGE_SAMPLES && TT_G12K_LOG
+// g12k LOG: a unit a reader asked for, never resent to it before, that did not go at once - counted by why, and
+// logged (the first TT_G12K_LOG_LINES of the context): not sent yet (0), waiting for pacing room (1), or not queued
+// and left to the reader's next request (2).
+static void g12k_log_unsent(struct tt_Context* node, const struct tt_LargeRecord* record, uint32_t seq_no,
+                            const struct tt_Peer* target, int why) {
+    static const char* const reasons[] = {"not sent yet (the send in progress reaches it)", "waiting for pacing room",
+                                          "not queued for pacing room (left to the reader's next request)"};
+    uint64_t* counts[] = {&node->large.g12k_unsent_not_sent, &node->large.g12k_unsent_paced,
+                          &node->large.g12k_unsent_dropped};
+    (*counts[why])++;
+    uint64_t lines = node->large.g12k_unsent_not_sent + node->large.g12k_unsent_paced + node->large.g12k_unsent_dropped;
+    if (lines <= TT_G12K_LOG_LINES) {
+        TT_LOG_INFO("g12k: unit %u (%u of sample %u) asked for by context %u not resent at its first request: %s",
+                    seq_no, seq_no - record->seq_no, record->seq_no, target->context_id, reasons[why]);
+    }
+}
+
+// Whether seq_no has never been resent to target (its first request).
+static bool g12k_first_request(struct tt_Context* node, const struct tt_Publisher* pub, uint32_t seq_no,
+                               const struct tt_Peer* target) {
+    return !large_repair_is(large_repair_slot(node, seq_no), pub, seq_no, target->context_id);
+}
+
+// large_resend()'s unit not sent yet: logged when this is its first request.
+static void g12k_log_not_sent(struct tt_Context* node, const struct tt_Publisher* pub,
+                              const struct tt_LargeRecord* record, uint32_t seq_no, const struct tt_Peer* target) {
+    if (g12k_first_request(node, pub, seq_no, target)) {
+        g12k_log_unsent(node, record, seq_no, target, 0);
+    }
+}
+#endif
+
+// large_resend()'s repair that pacing refused: deferred (large_defer_repair()) and, with g12k LOG, logged when this is
+// its first request and it did not simply join the queue it already waits in.
+static void large_defer_refused(struct tt_Context* node, struct tt_Publisher* pub, const struct tt_LargeRecord* record,
+                                uint32_t seq_no, const struct tt_Peer* target, uint32_t len) {
+#if tt_LARGE_SAMPLES && TT_G12K_LOG
+    bool first_request = g12k_first_request(node, pub, seq_no, target);
+    int deferred = large_defer_repair(node, pub, seq_no, target, len);
+    if (first_request && deferred != 0) {
+        g12k_log_unsent(node, record, seq_no, target, deferred > 0 ? 1 : 2);
+    }
+#else
+    UNUSED(record);
+    (void)large_defer_repair(node, pub, seq_no, target, len); // ADAPTIVE: waits for room
+#endif
 }
 
 #if TT_G12E_K3
@@ -14884,6 +14955,9 @@ static enum large_resend_result large_resend(struct tt_Context* node, struct tt_
     const struct tt_LargeCursor* cursor = &pub->large_cursor;
     if (!record->sent && !(cursor->active && cursor->seq_no == record->seq_no &&
                            (cursor->next_dest > 0 || index < cursor->next_index))) {
+#if tt_LARGE_SAMPLES && TT_G12K_LOG
+        g12k_log_not_sent(node, pub, record, seq_no, target);
+#endif
         return LARGE_RESEND_SENT;
     }
 #if tt_LARGE_SHM
@@ -14917,7 +14991,7 @@ static enum large_resend_result large_resend(struct tt_Context* node, struct tt_
     struct tx_datagram dgram = {framing + skip, framing_length - skip,
                                 record->buffer + tt_LARGE_CDR_OFFSET + large_offset(index), length};
     if (__builtin_expect(node->pacing, 0) && !pace_repair_allowed(node, target, framing_length - skip + length)) {
-        large_defer_repair(node, pub, seq_no, target, framing_length - skip + length); // ADAPTIVE: waits for room
+        large_defer_refused(node, pub, record, seq_no, target, framing_length - skip + length); // ADAPTIVE: waits
         return LARGE_RESEND_SENT; // not gone: sent when the bucket has room, or left to the reader's next request
     }
     node->tx_seq_span = 1;
@@ -23043,6 +23117,12 @@ static void large_assembly_free(struct tt_Context* node, struct tt_LargeAssembly
     }
     assembly->buffer = NULL;
     assembly->sub = NULL;
+#if tt_LARGE_SAMPLES && TT_G12K_S1
+    if (assembly->g12k_parked) {
+        assembly->g12k_parked = false;
+        node->large.g12k_s1_parked--;
+    }
+#endif
 #if LARGE_DIRECT
     if (node->large.direct == assembly && large_direct_withdraw(node)) {
         // The polling thread may be reading into it right now: it gives it back after (large_direct_release_parked()).
@@ -23090,12 +23170,98 @@ static struct tt_LargeAssembly* large_assembly_find(struct tt_Context* node, con
     for (uint32_t i = 0; i < tt_LARGE_ASSEMBLIES; i++) {
         struct tt_LargeAssembly* assembly = &node->large.assemblies[i];
         if (assembly->buffer != NULL && assembly->sub == sub && assembly->source == source &&
-            assembly->entity_id == entity_id && assembly->seq_no == seq_no) {
+            assembly->entity_id == entity_id && assembly->seq_no == seq_no && !assembly->g12k_parked) {
             return assembly;
         }
     }
     return NULL;
 }
+
+#if tt_LARGE_SAMPLES && TT_G12K_S1
+static void g12k_s1_record(struct tt_WriterProxy* proxy, const struct tt_LargeAssembly* assembly);
+
+// g12k S1: the parked assemblies of (source, entity_id) go to `sub`, which has just started tracking that writer
+// (proxy). Each unit they hold at or past its watermark is recorded, the watermark absorbing what then follows it; a
+// sample wholly behind the watermark is freed. The caller drains. How many were taken.
+static uint32_t g12k_s1_take(struct tt_Context* node, struct tt_Subscriber* sub, struct tt_WriterProxy* proxy,
+                             uint8_t source, uint32_t entity_id) {
+    uint32_t taken = 0;
+    for (uint32_t i = 0; i < tt_LARGE_ASSEMBLIES && node->large.g12k_s1_parked != 0; i++) {
+        struct tt_LargeAssembly* assembly = &node->large.assemblies[i];
+        if (assembly->buffer == NULL || !assembly->g12k_parked || assembly->source != source ||
+            assembly->entity_id != entity_id) {
+            continue;
+        }
+        assembly->g12k_parked = false;
+        node->large.g12k_s1_parked--;
+        if (proxy != NULL && seq_delta(assembly->seq_no + assembly->frag_count, proxy->ack_seq_no) <= 0) {
+            large_assembly_free(node, assembly); // behind the watermark: never asked for
+            continue;
+        }
+        assembly->sub = sub;
+        assembly->timestamp = 0; // from fragment 0, once it lands
+        assembly->claimed = node->large.clock++;
+        sub->large_held++;
+        node->large.g12k_s1_adopted++;
+        taken++;
+        if (proxy == NULL) {
+            continue; // fragment 0's own arrival records them (g12k_s1_record())
+        }
+        g12k_s1_record(proxy, assembly);
+    }
+    return taken;
+}
+
+// g12k S1, at a writer's first unit (no proxy yet): its parked samples go to sub (recorded once fragment 0 makes the
+// proxy, g12k_s1_record_taken()). Whether any did.
+static bool g12k_s1_take_at_first_unit(struct tt_Context* node, struct tt_Subscriber* sub,
+                                       const struct tt_WriterProxy* proxy, uint8_t source, uint32_t entity_id) {
+    return proxy == NULL && node->large.g12k_s1_parked != 0 && g12k_s1_take(node, sub, NULL, source, entity_id) != 0;
+}
+
+// g12k S1, after fragment 0 made the proxy: the samples taken over with it (`adopted`) recorded - every one of that
+// writer's held for sub that is not behind the first-contact baseline; those behind it are freed (never asked for).
+// `current` is fragment 0's own.
+static void g12k_s1_record_taken(struct tt_Context* node, const struct tt_Subscriber* sub, struct tt_WriterProxy* proxy,
+                                 const struct tt_LargeAssembly* current, bool adopted) {
+    for (uint32_t i = 0; adopted && i < tt_LARGE_ASSEMBLIES; i++) {
+        struct tt_LargeAssembly* held = &node->large.assemblies[i];
+        if (held->buffer == NULL || held->sub != sub || held->source != current->source ||
+            held->entity_id != current->entity_id) {
+            continue;
+        }
+        if (held != current && seq_delta(held->seq_no + held->frag_count, proxy->ack_seq_no) <= 0) {
+            large_assembly_free(node, held);
+            continue;
+        }
+        g12k_s1_record(proxy, held);
+    }
+}
+
+// g12k S1: the units an adopted assembly holds, recorded at proxy (at or past its watermark, inside its window), and
+// the watermark moved over every unit recorded right after it.
+static void g12k_s1_record(struct tt_WriterProxy* proxy, const struct tt_LargeAssembly* assembly) {
+    for (uint32_t index = 0; index < assembly->frag_count; index++) {
+        uint32_t seq_no = assembly->seq_no + index;
+        if (!large_has_landed(assembly, index) || seq_delta(seq_no, proxy->ack_seq_no) < 0) {
+            continue;
+        }
+        uint32_t offset = seq_no - proxy->ack_seq_no;
+        if (offset < proxy_window_bits(proxy)) {
+            proxy_mark_received(proxy, offset);
+        }
+    }
+    bool moved = false;
+    while (bitmap_lowest_bit_set(proxy->received_bitmap)) {
+        proxy_shift_received_one(proxy);
+        proxy->ack_seq_no++;
+        moved = true;
+    }
+    if (moved) {
+        proxy->retry = 0;
+    }
+}
+#endif
 
 // Every assembly a writer's samples were being put together in, for one RELIABLE Subscriber (and, when that writer is
 // gone, the best-effort ones): abandoned with the writer (release_reorder_slots_for_writer()).
@@ -25293,6 +25459,13 @@ static void inform_subscriber_of_heartbeat(struct tt_Context* node, struct tt_En
         proxy_move_ack(proxy, sub->durable ? ctx->first_available_seq_no : ctx->last_seq_no + 1);
         proxy_clear_received(proxy);
         reorder_place_pivot(sub, proxy, proxy->ack_seq_no); // reorder_writer_slot()
+#if tt_LARGE_SAMPLES
+#if TT_G12K_S1
+        if (node->large.g12k_s1_parked != 0 && !TT_ORDERING_DISABLED) {
+            (void)g12k_s1_take(node, sub, proxy, ctx->header->source, ctx->entity_id); // drained below
+        }
+#endif
+#endif
     } else {
         advance_past_unavailable(proxy, ctx->first_available_seq_no);
     }
@@ -26779,6 +26952,9 @@ static void large_accept_reliable(struct tt_Context* node, struct tt_Subscriber*
         }
     }
     uint32_t sample_seq_no = fragment->seq_no - fragment->index;
+#if tt_LARGE_SAMPLES && TT_G12K_S1
+    bool adopted = g12k_s1_take_at_first_unit(node, sub, proxy, source, fragment->entity_id);
+#endif
     struct tt_LargeAssembly* assembly = large_assembly_find(node, sub, source, fragment->entity_id, sample_seq_no);
     if (assembly == NULL) {
         assembly = large_assembly_claim(node, sub, proxy, source, fragment->entity_id, sample_seq_no, fragment->count,
@@ -26806,6 +26982,9 @@ static void large_accept_reliable(struct tt_Context* node, struct tt_Subscriber*
         large_assembly_abandon(node, assembly); // no tracking to order it by: the writer table is full
         return;
     }
+#if tt_LARGE_SAMPLES && TT_G12K_S1
+    g12k_s1_record_taken(node, sub, proxy, assembly, adopted);
+#endif
     if (recorded) {
         note_large_arrival(node, proxy, rx_now(node)); // the poll's reading: no clock read per unit
         drain_reorder(node, sub, proxy);
@@ -26947,6 +27126,87 @@ static void large_accept_best_effort(struct tt_Context* node, struct large_fragm
     }
 }
 
+#if tt_LARGE_SAMPLES && TT_G12K_S1
+// g12k S1: whether this context has a RELIABLE Subscriber that orders what it takes (a parked unit's possible owner).
+static bool g12k_s1_any_reliable(const struct tt_Context* node) {
+    for (uint32_t i = 0; i < node->endpoint_count; i++) {
+        const struct tt_Endpoint* endpoint = node->endpoints[i];
+        if (endpoint != NULL && endpoint->kind == tt_KIND_TOPIC_SUBSCRIBER &&
+            ((const struct tt_Subscriber*)endpoint)->reliable && !TT_ORDERING_DISABLED) {
+            return true;
+        }
+    }
+    return false;
+}
+
+// g12k S1: parked samples held TT_G12K_S1_HOLD_NS or longer are let go (their writer never became tracked).
+static void g12k_s1_expire(struct tt_Context* node, uint64_t now) {
+    for (uint32_t i = 0; i < tt_LARGE_ASSEMBLIES && node->large.g12k_s1_parked != 0; i++) {
+        struct tt_LargeAssembly* assembly = &node->large.assemblies[i];
+        if (assembly->buffer != NULL && assembly->g12k_parked && now - assembly->timestamp >= TT_G12K_S1_HOLD_NS) {
+            large_assembly_free(node, assembly);
+            node->large.g12k_s1_expired++;
+        }
+    }
+}
+
+// g12k S1: a continuation no Subscriber tracks the writer of, on a context with no best-effort Subscriber (so it would
+// be dropped): kept in a parked assembly of its sample - a free entry only, never one in use - until a RELIABLE
+// Subscriber starts tracking the writer (g12k_s1_take()) or TT_G12K_S1_HOLD_NS pass. ADAPTIVE contexts only.
+static void g12k_s1_park(struct tt_Context* node, const struct large_fragment* fragment) {
+    if ((node->large.g12e_off & G12K_S1_OFF) != 0 || !g12f_adaptive(node) || !g12k_s1_any_reliable(node)) {
+        return;
+    }
+    uint64_t now = tt_get_ns();
+    g12k_s1_expire(node, now);
+    uint8_t source = fragment->header->source;
+    uint32_t sample_seq_no = fragment->seq_no - fragment->index;
+    struct tt_LargeAssembly* assembly = NULL;
+    struct tt_LargeAssembly* free_entry = NULL;
+    for (uint32_t i = 0; i < tt_LARGE_ASSEMBLIES; i++) {
+        struct tt_LargeAssembly* candidate = &node->large.assemblies[i];
+        if (candidate->buffer == NULL) {
+            free_entry = free_entry != NULL ? free_entry : candidate;
+        } else if (candidate->g12k_parked && candidate->source == source &&
+                   candidate->entity_id == fragment->entity_id && candidate->seq_no == sample_seq_no) {
+            assembly = candidate;
+        }
+    }
+    if (assembly == NULL) {
+        uint32_t capacity = (uint32_t)tt_LARGE_CDR_OFFSET + (fragment->count * LARGE_CONT_PAYLOAD);
+        uint8_t* buffer = free_entry != NULL && node->large.acquire != NULL
+                              ? (uint8_t*)node->large.acquire(node->large.user, capacity)
+                              : NULL;
+        if (buffer == NULL) {
+            node->large.g12k_s1_busy++; // no free entry, or no buffer: dropped, as before
+            return;
+        }
+        assembly = free_entry;
+        memset(assembly->landed, 0,
+               (((size_t)fragment->count + LARGE_WORD_BITS - 1U) / LARGE_WORD_BITS) * sizeof(uint64_t));
+        assembly->buffer = buffer;
+        assembly->sub = NULL;
+        assembly->timestamp = now; // when it was parked, until a Subscriber takes it
+        assembly->capacity = capacity;
+        assembly->entity_id = fragment->entity_id;
+        assembly->seq_no = sample_seq_no;
+        assembly->endpoint_id = 0;
+        assembly->received = 0;
+        assembly->last_length = 0;
+        assembly->claimed = node->large.clock++;
+        assembly->frag_count = (uint16_t)fragment->count;
+        assembly->source = source;
+        assembly->is_native = true;
+        assembly->via_data_port = false;
+        assembly->g12k_parked = true;
+        node->large.g12k_s1_parked++;
+    }
+    if (assembly->frag_count == fragment->count && large_place(node, assembly, fragment) > 0) {
+        node->large.g12k_s1_held++;
+    }
+}
+#endif
+
 // A run's continuation units (index > 0), routed once a run where deliver_large_fragment() routes each unit. Every
 // Subscriber tracking the writer and compatible with it: a RELIABLE one takes the run whole (large_accept_run()) or,
 // when that cannot, a unit at a time; a best-effort one marks the run for the shared assembly. The best-effort assembly
@@ -27012,6 +27272,11 @@ static bool large_run_batched(struct tt_Context* node, struct tt_Header* header,
         if (best_effort_seen || large_assembly_find(node, NULL, header->source, entity_id, seq_no - index) != NULL) {
             large_accept_best_effort(node, &unit);
         }
+#if tt_LARGE_SAMPLES && TT_G12K_S1
+        else if (!tracked && !any_best_effort) {
+            g12k_s1_park(node, &unit);
+        }
+#endif
         unit.payload += unit.length;
         unit.index++;
         unit.seq_no++;
@@ -27066,6 +27331,11 @@ static bool deliver_large_fragment(struct tt_Context* node, struct large_fragmen
             }
         }
         fragment->best_effort_seen = fragment->best_effort_seen || (!tracked && any_best_effort);
+#if tt_LARGE_SAMPLES && TT_G12K_S1
+        if (!tracked && !any_best_effort) {
+            g12k_s1_park(node, fragment);
+        }
+#endif
     }
     if (fragment->best_effort_seen || large_assembly_find(node, NULL, fragment->header->source, fragment->entity_id,
                                                           fragment->seq_no - fragment->index) != NULL) {
@@ -31146,7 +31416,8 @@ static tt_ret_t node_destroy_locked(struct tt_Context* node) {
         "send_writable=%lu discovery_replies_skipped=%lu resend_held=%lu repairs_requeued=%lu requeued_sent=%lu"
         " k1_free_bytes=%lu k1_free_datagrams=%lu k2_resends=%lu k2_reasks=%lu k3_data_copies=%lu k3_nack_copies=%lu"
         " g12f_a_ungated=%lu g12f_b_chases=%lu g12f_c4_resends=%lu g12g_a1_unheld=%lu g12g_a2_trains=%lu"
-        " g12h_a_seeds=%lu g12i_f1_answers=%lu g12j_tail_probes=%lu",
+        " g12h_a_seeds=%lu g12i_f1_answers=%lu g12j_tail_probes=%lu g12k_s1_held=%lu g12k_s1_adopted=%lu"
+        " g12k_s1_expired=%lu g12k_s1_busy=%lu g12k_unsent_not_sent=%lu g12k_unsent_paced=%lu g12k_unsent_dropped=%lu",
         node->id, (unsigned long)node->large.published, (unsigned long)node->large.reassembled,
         (unsigned long)node->large.abandoned, (unsigned long)node->large.no_buffer, (unsigned long)node->large.dropped,
         (unsigned long)node->large.duplicate, (unsigned long)node->large.tail_abandoned,
@@ -31161,7 +31432,10 @@ static tt_ret_t node_destroy_locked(struct tt_Context* node) {
         (unsigned long)node->large.g12f_b_chases, (unsigned long)node->large.g12f_c4_resends,
         (unsigned long)node->large.g12g_a1_unheld, (unsigned long)node->large.g12g_a2_trains,
         (unsigned long)node->large.g12h_a_seeds, (unsigned long)node->large.g12i_f1_answers,
-        (unsigned long)node->large.g12j_tail_probes);
+        (unsigned long)node->large.g12j_tail_probes, (unsigned long)node->large.g12k_s1_held,
+        (unsigned long)node->large.g12k_s1_adopted, (unsigned long)node->large.g12k_s1_expired,
+        (unsigned long)node->large.g12k_s1_busy, (unsigned long)node->large.g12k_unsent_not_sent,
+        (unsigned long)node->large.g12k_unsent_paced, (unsigned long)node->large.g12k_unsent_dropped);
     large_release_assemblies(node); // every sample still being put together: its buffer back to the caller
 #if tt_LARGE_SHM
     TT_LOG_INFO("Node %u large_ref: sent=%lu received=%lu refused=%lu dropped=%lu region_full=%lu", node->id,
