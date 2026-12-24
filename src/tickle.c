@@ -191,6 +191,23 @@ _Static_assert(sizeof(struct tt_SegmentSlot) % 4 == 0, "tt_SegmentSlot must keep
 #define TT_G12K_LOG 1
 #endif
 #define TT_G12K_LOG_LINES 200U
+// ab/wire-fp-echo-g12m (research; WIRE_AB_2026-12-05.md section 68), on top of g12k, ADAPTIVE links only, no wire
+// change, both in the estimator (pacing_adaptive.h), each switched on per link by g12m_sync():
+// T - a round with fewer than AP_LOSS_MIN_UNITS originals (a sample's tail of repairs) is no loss signal to the drop
+//     guard's repair share (ap_g12m_share_counts()).
+// F - while a train is fresh and nothing shows a queue, the guards take the rate no lower than AP_G12M_F_PCT (75 %) of
+//     it, not AP_TRAIN_FLOOR_PCT's 25 % (ap_g12m_floor_bps()).
+// Off bits 8192 and 16384: 2048 and 4096 stay for section 66's g12l.
+#ifndef TT_G12M_T
+#define TT_G12M_T 1
+#endif
+#ifndef TT_G12M_F
+#define TT_G12M_F 1
+#endif
+#define G12M_T_OFF 8192U  // tt_LargeState.g12e_off
+#define G12M_F_OFF 16384U // tt_LargeState.g12e_off
+_Static_assert((uint16_t)(G12M_T_OFF | G12M_F_OFF) == (G12M_T_OFF | G12M_F_OFF),
+               "g12e_off is too narrow for g12m's bits");
 #endif
 _Static_assert(offsetof(struct tt_Context, rx_buffer) % 8 == 0, "rx_buffer not 8-aligned in tt_Context");
 // What that 8-alignment is for (tickle.h, tt_Context.rx_buffer): a DATA alone in its datagram has its payload at 4 mod
@@ -4073,6 +4090,23 @@ static void pace_apply_rate(struct tt_Pacer* pacer, uint64_t bps) {
 }
 
 // The estimator's rate to the bucket, when it has moved.
+#if tt_LARGE_SAMPLES
+// g12m (research, tickle.c TT_G12M_T / TT_G12M_F): switches T and F on in the link's estimator, each unless its off
+// bit is set - before every reader report the estimator reads, so a test's run-time switch takes at the next one.
+static void g12m_sync(const struct tt_Context* node, struct tt_RateControl* rate) {
+#if TT_G12M_T
+    rate->ap.g12m_t = (node->large.g12e_off & G12M_T_OFF) == 0;
+#endif
+#if TT_G12M_F
+    rate->ap.g12m_f = (node->large.g12e_off & G12M_F_OFF) == 0;
+#endif
+#if !TT_G12M_T && !TT_G12M_F
+    UNUSED(node);
+    UNUSED(rate);
+#endif
+}
+#endif
+
 static void rate_sync(struct tt_Context* node, uint8_t link) {
     struct tt_RateControl* rate = &node->rate[link];
     if (rate->ap.rate_bps != rate->applied_bps) {
@@ -4177,6 +4211,7 @@ static void rate_acknack(struct tt_Context* node, uint32_t ip, uint8_t source, s
     if (!rate->adaptive) {
         return;
     }
+    g12m_sync(node, rate);
     uint64_t now = tt_get_ns();
     if (source < tt_MAX_CONTEXT_IDS) {
         ap_note_announce_rtt(&rate->ap, node->announce_rtt_ns[source]); // the idle path: a floor for RTprop
@@ -25118,6 +25153,7 @@ static void answer_discovery_request(struct tt_Context* node, uint8_t source, ui
 static void rate_measure_apply(struct tt_Context* node, uint8_t link, struct tt_RateControl* rate,
                                struct tt_Header* header, const struct tt_AckNackMeasure* block) {
     uint64_t now = tt_get_ns();
+    g12m_sync(node, rate);
     rate->measure_blocks++;
     uint16_t q_8us = rd16(header, block->q_floor_8us);
     uint64_t q_ns = q_8us == tt_ACKNACK_MEASURE_NONE ? UINT64_MAX : (uint64_t)q_8us * MEASURE_UNIT_NS;
@@ -31436,6 +31472,17 @@ static tt_ret_t node_destroy_locked(struct tt_Context* node) {
         (unsigned long)node->large.g12k_s1_adopted, (unsigned long)node->large.g12k_s1_expired,
         (unsigned long)node->large.g12k_s1_busy, (unsigned long)node->large.g12k_unsent_not_sent,
         (unsigned long)node->large.g12k_unsent_paced, (unsigned long)node->large.g12k_unsent_dropped);
+    // g12m (research, WIRE_AB_2026-12-05.md section 68): per ADAPTIVE link, the drop-guard repair-share trips T left
+    // out and the guard cuts F held - in the log, which the rig's harness bench (its own large_sample_bench.c) does not
+    // replace.
+    for (uint32_t link = 0; link < tt_MAX_LINK_COUNT; link++) {
+        if (node->rate[link].adaptive) {
+            TT_LOG_INFO("Node %u link %u g12m: g12m_t=%u g12m_f=%u g12m_tail_skips=%lu g12m_floor_holds=%lu", node->id,
+                        (unsigned)link, (unsigned)node->rate[link].ap.g12m_t, (unsigned)node->rate[link].ap.g12m_f,
+                        (unsigned long)node->rate[link].ap.g12m_tail_skips,
+                        (unsigned long)node->rate[link].ap.g12m_floor_holds);
+        }
+    }
     large_release_assemblies(node); // every sample still being put together: its buffer back to the caller
 #if tt_LARGE_SHM
     TT_LOG_INFO("Node %u large_ref: sent=%lu received=%lu refused=%lu dropped=%lu region_full=%lu", node->id,

@@ -718,8 +718,9 @@ struct tt_LargeState {
     uint64_t k3_nack_copies;
     // Switches each off at run time, for tests of the behaviour before them: G12E_K1_OFF, _K2_OFF, _K3_OFF, and
     // ab/wire-fp-echo-g12f's G12F_A_OFF, _B_OFF, ab/wire-fp-echo-g12g's G12G_A1_OFF, _A2_OFF, and
-    // ab/wire-fp-echo-g12h's G12H_A_OFF, ab/wire-fp-echo-g12i's G12I_F1_OFF, ab/wire-fp-echo-g12j's G12J_P_OFF
-    // and ab/wire-fp-echo-g12k's G12K_S1_OFF (tickle.c).
+    // ab/wire-fp-echo-g12h's G12H_A_OFF, ab/wire-fp-echo-g12i's G12I_F1_OFF, ab/wire-fp-echo-g12j's G12J_P_OFF,
+    // ab/wire-fp-echo-g12k's G12K_S1_OFF and ab/wire-fp-echo-g12m's G12M_T_OFF, _F_OFF (tickle.c; 8192 and 16384,
+    // which 16 bits hold).
     uint16_t g12e_off;
     // ab/wire-fp-echo-g12f (research, tickle.c TT_G12F_A/_B/_C4; WIRE_AB_2026-12-05.md sections 48/49), ADAPTIVE links
     // only. A: a K2 reader's retry ticks that went while the writer was still sending, which the busy-writer gate

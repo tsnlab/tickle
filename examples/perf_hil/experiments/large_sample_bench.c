@@ -336,6 +336,11 @@ static void print_discovery(const struct tt_Context* node) {
         (unsigned long long)rate->measure_stamped, (unsigned long long)rate->ap.m_trips,
         (unsigned long long)rate->ap.m_floor_holds, (unsigned long long)rate->ap.m_probes,
         (unsigned long long)rate->ap.m_hb_skips);
+#if defined(tt_LARGE_SAMPLES) && tt_LARGE_SAMPLES
+    // g12m (research, WIRE_AB_2026-12-05.md section 68): drop-guard repair-share trips T left out, guard cuts F held.
+    printf(" g12m_tail_skips=%llu g12m_floor_holds=%llu", (unsigned long long)rate->ap.g12m_tail_skips,
+           (unsigned long long)rate->ap.g12m_floor_holds);
+#endif
 }
 
 static void print_large(const struct tt_Context* node) {

@@ -160,6 +160,8 @@
 #define AP_UP_KEEP_READINGS 2U       // the climb (ap_measure_up()): readings that kept up before its first step
 #define AP_UP_HOLD_RTPROPS 2U        // a step holds against the round's rate this many RTprop and two readings' spans
 #define AP_UP_DEEP_CUT_DIV 4U        // the climb only after a deep cut: BtlBw under where it began over this
+// g12m (research, WIRE_AB_2026-12-05.md section 68; the caller switches each on, tickle.c TT_G12M_T / TT_G12M_F):
+#define AP_G12M_F_PCT 75U // F: while a train is fresh and nothing shows a queue, the guards keep this share of it
 #define AP_RTT_OUTLIER_X \
     16U // and so is one above this many times the estimate, once there are three (a queue of a few times the path
         // is the signal the queue guard reads and stays)
@@ -296,6 +298,14 @@ struct ap_pacer {
     uint64_t m_up_at_ns;
     uint64_t m_q_at_ns;
     uint64_t m_up_steps;
+    // g12m (research, WIRE_AB_2026-12-05.md section 68), set by the caller (tickle.c g12m_sync()). T: a round that sent
+    // fewer than AP_LOSS_MIN_UNITS originals - a sample's tail of repairs - is no loss signal to the drop guard's
+    // repair share. F: while a train is fresh and nothing shows a queue, the guards take the rate no lower than
+    // AP_G12M_F_PCT of it (ap_g12m_floor_bps()). Counters: repair-share trips T left out, and guard cuts F held.
+    bool g12m_t;
+    bool g12m_f;
+    uint64_t g12m_tail_skips;
+    uint64_t g12m_floor_holds;
 #endif
     uint64_t m_hb_until_ns;   // ... allowed over the receiver queue target until then: the sample has gone and a round
                               // trip more
@@ -442,6 +452,23 @@ static inline uint64_t ap_queue_target_ns(const struct ap_pacer* ctl) {
     return ap_max_u64(target_ns, 2U * ap_report_resolution_ns(ctl));
 }
 
+#if defined(tt_LARGE_SAMPLES) && tt_LARGE_SAMPLES
+// g12m F's floor (research, WIRE_AB_2026-12-05.md section 68): AP_G12M_F_PCT of what the fresh train said the link
+// carries, on AP_TRAIN_FLOOR_PCT's base (never more than a round delivered after the train), while nothing shows a
+// queue - no receiver queue over its target (the sample's own head allowance is in that target already), no drain, no
+// writer-side round trip over its target. On M2 and N4 the guards' cuts after a burst of GE loss (a sample's tail of
+// repairs, a lost train) left the rate at a third to a half of the link for whole samples: 79 % of g12k's M2 time over
+// 118 ms and about 60 % of N4's over 200 ms. A link that got slower builds a queue, which lifts the floor, and its next
+// train lowers the estimate at once. 0: no floor.
+static inline uint64_t ap_g12m_floor_bps(const struct ap_pacer* ctl) {
+    if (!ctl->g12m_f || ctl->train_delivered_bps == 0 || ctl->round_end_ns >= ctl->train_fresh_until_ns ||
+        ctl->m_queue || ctl->draining || ctl->queue_over != 0) {
+        return 0;
+    }
+    return ap_min_u64(ctl->train_est_bps, ctl->train_delivered_bps) * AP_G12M_F_PCT / AP_PERCENT;
+}
+#endif
+
 static inline uint64_t ap_clamp_rate(const struct ap_pacer* ctl, uint64_t rate) {
     uint64_t floor_bps = ctl->min_bps;
     if (ctl->state == AP_ANCHOR) {
@@ -456,6 +483,9 @@ static inline uint64_t ap_clamp_rate(const struct ap_pacer* ctl, uint64_t rate) 
         floor_bps = ap_max_u64(floor_bps, ap_min_u64(ctl->train_est_bps, ctl->train_delivered_bps) *
                                               AP_TRAIN_FLOOR_PCT / AP_PERCENT);
     }
+#if defined(tt_LARGE_SAMPLES) && tt_LARGE_SAMPLES
+    floor_bps = ap_max_u64(floor_bps, ap_g12m_floor_bps(ctl)); // g12m F
+#endif
     return ap_min_u64(ap_max_u64(rate, floor_bps), ctl->cap_bps);
 }
 
@@ -687,6 +717,31 @@ struct ap_round {
     bool quiet;          // it held a quiet stretch: more than AP_MAX_ROUND_RTTS round trips
 };
 
+#if defined(tt_LARGE_SAMPLES) && tt_LARGE_SAMPLES
+// g12m T (research, WIRE_AB_2026-12-05.md section 68): whether the drop guard's repair share counts this round. The
+// last round of any sample with a loss is mostly repairs - the sample's tail, a few originals - and tripped the guard
+// once a sample: BtlBw halved, and carried into the next sample unless its train was answered (g12k r21 adm: 31 -> 25
+// -> 20 -> 10 Mbit/s over three M2 samples, 15 drop trips in 15 samples). A round that sent at least AP_LOSS_MIN_UNITS
+// originals still counts; the low-delivery test and the queue guards are unchanged.
+static inline bool ap_g12m_share_counts(struct ap_pacer* ctl) {
+    if (!ctl->g12m_t || ctl->units_sent - ctl->round_units0 >= AP_LOSS_MIN_UNITS) {
+        return true;
+    }
+    ctl->g12m_tail_skips++;
+    return false;
+}
+
+// g12m F: a guard cut stops at the floor (never above `bandwidth`, the estimate it cuts from).
+static inline uint64_t ap_g12m_hold(struct ap_pacer* ctl, uint64_t lowered, uint64_t bandwidth) {
+    uint64_t floor_bps = ap_min_u64(ap_g12m_floor_bps(ctl), bandwidth);
+    if (floor_bps <= lowered) {
+        return lowered;
+    }
+    ctl->g12m_floor_holds++;
+    return floor_bps;
+}
+#endif
+
 // The rate-drop guard: most of what was sent was a repair, or the link delivers under half of what it did, twice.
 // Returns the BtlBw to go on with: the round's own sample after a trip - at least a quarter of what it was, so that one
 // noisy round cannot take the estimate to nothing - else `bandwidth`.
@@ -696,6 +751,9 @@ static inline uint64_t ap_drop_guard(struct ap_pacer* ctl, const struct ap_round
         return bandwidth;
     }
     bool drop = ctl->round_repair * AP_PERCENT > ctl->round_sent * AP_DROP_REPAIR_PCT && ctl->state == AP_CRUISE;
+#if defined(tt_LARGE_SAMPLES) && tt_LARGE_SAMPLES
+    drop = drop && ap_g12m_share_counts(ctl);
+#endif
     bool start_cut = false;
     if (ctl->state == AP_START && ctl->round_repair * AP_PERCENT > ctl->round_sent * AP_START_DROP_REPAIR_PCT &&
         ctl->rate_bps > 2U * round->sample_bps && round->sample_bps != 0 && ctl->round_repair >= AP_MIN_SAMPLE_BYTES) {
@@ -734,6 +792,7 @@ static inline uint64_t ap_drop_guard(struct ap_pacer* ctl, const struct ap_round
         }
     }
 #if defined(tt_LARGE_SAMPLES) && tt_LARGE_SAMPLES
+    lowered = ap_g12m_hold(ctl, lowered, bandwidth);
     if (lowered < bandwidth) {
         ap_note_cut(ctl, bandwidth, false);
     }
