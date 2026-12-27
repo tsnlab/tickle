@@ -340,6 +340,9 @@ static void print_discovery(const struct tt_Context* node) {
     // g12m (research, WIRE_AB_2026-12-05.md section 68): drop-guard repair-share trips T left out, guard cuts F held.
     printf(" g12m_tail_skips=%llu g12m_floor_holds=%llu", (unsigned long long)rate->ap.g12m_tail_skips,
            (unsigned long long)rate->ap.g12m_floor_holds);
+    // g12n (section 85): tail rounds T skipped with g12n on, and kept because the link got slower.
+    printf(" g12n_skips=%llu g12n_kept=%llu", (unsigned long long)rate->ap.g12n_skips,
+           (unsigned long long)rate->ap.g12n_kept);
 #endif
 }
 

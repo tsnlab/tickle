@@ -162,6 +162,12 @@
 #define AP_UP_DEEP_CUT_DIV 4U        // the climb only after a deep cut: BtlBw under where it began over this
 // g12m (research, WIRE_AB_2026-12-05.md section 68; the caller switches each on, tickle.c TT_G12M_T / TT_G12M_F):
 #define AP_G12M_F_PCT 75U // F: while a train is fresh and nothing shows a queue, the guards keep this share of it
+// g12n (research, WIRE_AB_2026-12-05.md sections 83/85; tickle.c TT_G12N): T skips a tail round only while nothing
+// shows the link got slower - a receiver-timed rate from this round or the one before, or a fresh train, under this
+// share of BtlBw keeps the cut. P6's step reads 4 / 30 = 13 %; a steady lossy link reads well above half (a 20 ms
+// reading loses at most the netem test's longest 17-loss run, about 6 ms at 30 Mbit/s: 70 %); half is the drop guard's
+// own low-delivery line.
+#define AP_G12N_DROP_PCT 50U
 #define AP_RTT_OUTLIER_X \
     16U // and so is one above this many times the estimate, once there are three (a queue of a few times the path
         // is the signal the queue guard reads and stays)
@@ -306,6 +312,15 @@ struct ap_pacer {
     bool g12m_f;
     uint64_t g12m_tail_skips;
     uint64_t g12m_floor_holds;
+    // g12n (research, WIRE_AB_2026-12-05.md section 85; tickle.c g12m_sync()): with T, a tail round still counts when
+    // the link shows it got slower (ap_g12n_capacity_fell()). The newest receiver-timed rate taken while the writer
+    // sent at least that (rule A's reading) and when; counters: tail rounds T skipped with g12n on, and kept for a
+    // capacity fall.
+    bool g12n;
+    uint64_t g12n_rx_bps;
+    uint64_t g12n_rx_at_ns;
+    uint64_t g12n_skips;
+    uint64_t g12n_kept;
 #endif
     uint64_t m_hb_until_ns;   // ... allowed over the receiver queue target until then: the sample has gone and a round
                               // trip more
@@ -723,11 +738,34 @@ struct ap_round {
 // once a sample: BtlBw halved, and carried into the next sample unless its train was answered (g12k r21 adm: 31 -> 25
 // -> 20 -> 10 Mbit/s over three M2 samples, 15 drop trips in 15 samples). A round that sent at least AP_LOSS_MIN_UNITS
 // originals still counts; the low-delivery test and the queue guards are unchanged.
-static inline bool ap_g12m_share_counts(struct ap_pacer* ctl) {
+// g12n (research, WIRE_AB_2026-12-05.md sections 83/85): whether this window shows the link got slower - rule A's
+// newest receiver-timed rate, taken in this round or the one before, or a fresh train's estimate, under
+// AP_G12N_DROP_PCT of `bandwidth` (BtlBw, a max filter that has not yet let go of the faster link). On P6 T's skip held
+// the rate into the 4 Mbit/s step: the step's sample +189 ms (adm) and the recovery samples +3.4 ms (fmtu), the fmtu
+// p50 +1 ms at x30.
+static inline bool ap_g12n_capacity_fell(const struct ap_pacer* ctl, uint64_t bandwidth) {
+    if (bandwidth == 0) {
+        return false;
+    }
+    uint64_t line = bandwidth * AP_G12N_DROP_PCT; // compared against rate * AP_PERCENT
+    bool rx_fresh = ctl->g12n_rx_at_ns != 0 && ctl->g12n_rx_at_ns + ctl->prev_round_ns >= ctl->round_start_ns;
+    if (rx_fresh && ctl->g12n_rx_bps * AP_PERCENT < line) {
+        return true;
+    }
+    return ctl->train_est_bps != 0 && ctl->round_end_ns < ctl->train_fresh_until_ns &&
+           ctl->train_est_bps * AP_PERCENT < line;
+}
+
+static inline bool ap_g12m_share_counts(struct ap_pacer* ctl, uint64_t bandwidth) {
     if (!ctl->g12m_t || ctl->units_sent - ctl->round_units0 >= AP_LOSS_MIN_UNITS) {
         return true;
     }
+    if (ctl->g12n && ap_g12n_capacity_fell(ctl, bandwidth)) {
+        ctl->g12n_kept++; // g12n: a tail round on a link that got slower is a loss signal after all
+        return true;
+    }
     ctl->g12m_tail_skips++;
+    ctl->g12n_skips += ctl->g12n ? 1U : 0U;
     return false;
 }
 
@@ -752,7 +790,7 @@ static inline uint64_t ap_drop_guard(struct ap_pacer* ctl, const struct ap_round
     }
     bool drop = ctl->round_repair * AP_PERCENT > ctl->round_sent * AP_DROP_REPAIR_PCT && ctl->state == AP_CRUISE;
 #if defined(tt_LARGE_SAMPLES) && tt_LARGE_SAMPLES
-    drop = drop && ap_g12m_share_counts(ctl);
+    drop = drop && ap_g12m_share_counts(ctl, bandwidth);
 #endif
     bool start_cut = false;
     if (ctl->state == AP_START && ctl->round_repair * AP_PERCENT > ctl->round_sent * AP_START_DROP_REPAIR_PCT &&
@@ -1697,6 +1735,10 @@ static inline void ap_note_measure(struct ap_pacer* ctl, uint64_t now, uint64_t 
         ctl->m_last_rx_bps = rx_bps;
         if (ctl->rate_bps * AP_PERCENT >= rx_bps * AP_MEASURE_FLOOR_PCT) {
             ctl->m_floor_bps = rx_bps; // rule A: the link carried this while the writer sent at least that
+#if defined(tt_LARGE_SAMPLES) && tt_LARGE_SAMPLES
+            ctl->g12n_rx_bps = rx_bps; // g12n: the same reading, and when
+            ctl->g12n_rx_at_ns = now;
+#endif
         }
         ctl->m_acc_bits = 0;
         ctl->m_acc_span_ns = 0;

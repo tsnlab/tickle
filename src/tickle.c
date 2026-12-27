@@ -208,6 +208,16 @@ _Static_assert(sizeof(struct tt_SegmentSlot) % 4 == 0, "tt_SegmentSlot must keep
 #define G12M_F_OFF 16384U // tt_LargeState.g12e_off
 _Static_assert((uint16_t)(G12M_T_OFF | G12M_F_OFF) == (G12M_T_OFF | G12M_F_OFF),
                "g12e_off is too narrow for g12m's bits");
+// ab/wire-fp-echo-g12n (research; WIRE_AB_2026-12-05.md sections 83/85), on top of g12m T, ADAPTIVE links only, no wire
+// change: T skips a sample's tail round only while the window shows no capacity fall - rule A's receiver-timed rate
+// from this round or the one before, or a fresh train, under AP_G12N_DROP_PCT (50 %) of BtlBw keeps the cut
+// (ap_g12n_capacity_fell()). It acts only with T on. Off bit 32768, the last of the 16.
+#ifndef TT_G12N
+#define TT_G12N 1
+#endif
+#define G12N_OFF 32768U // tt_LargeState.g12e_off
+_Static_assert((uint16_t)(G12M_T_OFF | G12M_F_OFF | G12N_OFF) == (G12M_T_OFF | G12M_F_OFF | G12N_OFF),
+               "g12e_off is too narrow for g12n's bit");
 #endif
 _Static_assert(offsetof(struct tt_Context, rx_buffer) % 8 == 0, "rx_buffer not 8-aligned in tt_Context");
 // What that 8-alignment is for (tickle.h, tt_Context.rx_buffer): a DATA alone in its datagram has its payload at 4 mod
@@ -4100,7 +4110,10 @@ static void g12m_sync(const struct tt_Context* node, struct tt_RateControl* rate
 #if TT_G12M_F
     rate->ap.g12m_f = (node->large.g12e_off & G12M_F_OFF) == 0;
 #endif
-#if !TT_G12M_T && !TT_G12M_F
+#if TT_G12N
+    rate->ap.g12n = (node->large.g12e_off & G12N_OFF) == 0;
+#endif
+#if !TT_G12M_T && !TT_G12M_F && !TT_G12N
     UNUSED(node);
     UNUSED(rate);
 #endif
@@ -31481,6 +31494,10 @@ static tt_ret_t node_destroy_locked(struct tt_Context* node) {
                         (unsigned)link, (unsigned)node->rate[link].ap.g12m_t, (unsigned)node->rate[link].ap.g12m_f,
                         (unsigned long)node->rate[link].ap.g12m_tail_skips,
                         (unsigned long)node->rate[link].ap.g12m_floor_holds);
+            // g12n: its own line, so a reader of the g12m line is not thrown by new fields
+            TT_LOG_INFO("Node %u link %u g12n: g12n=%u g12n_skips=%lu g12n_kept=%lu", node->id, (unsigned)link,
+                        (unsigned)node->rate[link].ap.g12n, (unsigned long)node->rate[link].ap.g12n_skips,
+                        (unsigned long)node->rate[link].ap.g12n_kept);
         }
     }
     large_release_assemblies(node); // every sample still being put together: its buffer back to the caller

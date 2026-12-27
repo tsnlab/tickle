@@ -3492,7 +3492,76 @@ static void test_g12m_f_the_guards_keep_three_quarters_of_a_fresh_train(void) {
 }
 #endif
 
+#if TT_G12M_T && TT_G12N
+// g12n (WIRE_AB_2026-12-05.md section 85): g12m T's tail round (5 originals, mostly repairs) on a CRUISE pacer at 30
+// Mbit/s, with g12n on or off, a rule-A reading of `rx_bps` (0: none) and a train of `train_bps` (0: none) - the
+// reading taken in the round and the train fresh at its end (`fresh`), or the reading a second before it and the train
+// gone stale.
+static uint64_t g12n_round(struct ap_pacer* ap, bool n_on, uint64_t rx_bps, bool fresh, uint64_t train_bps,
+                           uint32_t originals) {
+    uint64_t now = 20U * tt_SECOND;
+    measure_cruise(ap, now, 30U * MBIT, 30U * MBIT);
+    ap->g12m_t = true;
+    ap->g12n = n_on;
+    if (rx_bps != 0) {
+        measure_block(ap, fresh ? now + (10U * MS_NS) : now - tt_SECOND, UINT64_MAX, rx_bps, 100U);
+    }
+    if (train_bps != 0) {
+        ap->train_est_bps = train_bps;
+        ap->train_fresh_until_ns = fresh ? now + AP_TRAIN_FRESH_NS : now + (50U * MS_NS);
+    }
+    ap->units_sent = ap->round_units0 + originals;
+    ap->round_sent = 40000U;
+    ap->round_repair = 30000U;
+    ap->round_end_ns = now + (50U * MS_NS);
+    struct ap_round round = {.sample_bps = 2U * MBIT, .app_limited = true};
+    return ap_drop_guard(ap, &round, ap_btlbw_bps(ap));
+}
+
+static void test_g12n_a_tail_round_on_a_slower_link_keeps_the_cut(void) {
+    struct ap_pacer ap;
+    // P6's step: the receiver timed 4 Mbit/s of BtlBw's 30 this round - the cut is kept (BtlBw halved)
+    EXPECT_EQ_U64(15U * MBIT, g12n_round(&ap, true, 4U * MBIT, true, 0, 5U));
+    EXPECT_EQ_U64(4U * MBIT, ap.g12n_rx_bps);
+    EXPECT_EQ_U64(1, ap.g12n_kept);
+    EXPECT_EQ_U64(0, ap.g12m_tail_skips);
+    EXPECT_EQ_U64(0, ap.g12n_skips);
+    // a steady link: 25 Mbit/s timed, over half of BtlBw - T's skip as before
+    EXPECT_EQ_U64(30U * MBIT, g12n_round(&ap, true, 25U * MBIT, true, 0, 5U));
+    EXPECT_EQ_U64(0, ap.g12n_kept);
+    EXPECT_EQ_U64(1, ap.g12m_tail_skips);
+    EXPECT_EQ_U64(1, ap.g12n_skips);
+    // just under the line (14 of 30, under 50 %) keeps the cut; just over (16) does not
+    EXPECT_EQ_U64(15U * MBIT, g12n_round(&ap, true, 14U * MBIT, true, 0, 5U));
+    EXPECT_EQ_U64(1, ap.g12n_kept);
+    EXPECT_EQ_U64(30U * MBIT, g12n_round(&ap, true, 16U * MBIT, true, 0, 5U));
+    EXPECT_EQ_U64(1, ap.g12n_skips);
+    // a slow reading from a second ago is not this window's: skipped
+    EXPECT_EQ_U64(30U * MBIT, g12n_round(&ap, true, 4U * MBIT, false, 0, 5U));
+    EXPECT_EQ_U64(0, ap.g12n_kept);
+    EXPECT_EQ_U64(1, ap.g12n_skips);
+    // a fresh train that read 4 Mbit/s keeps the cut; an old one does not
+    EXPECT_EQ_U64(15U * MBIT, g12n_round(&ap, true, 0, true, 4U * MBIT, 5U));
+    EXPECT_EQ_U64(1, ap.g12n_kept);
+    EXPECT_EQ_U64(30U * MBIT, g12n_round(&ap, true, 0, false, 4U * MBIT, 5U));
+    EXPECT_EQ_U64(0, ap.g12n_kept);
+    EXPECT_EQ_U64(1, ap.g12n_skips);
+    // g12n off: g12m T alone skips it whatever the reading, and g12n counts nothing
+    EXPECT_EQ_U64(30U * MBIT, g12n_round(&ap, false, 4U * MBIT, true, 0, 5U));
+    EXPECT_EQ_U64(1, ap.g12m_tail_skips);
+    EXPECT_EQ_U64(0, ap.g12n_kept);
+    EXPECT_EQ_U64(0, ap.g12n_skips);
+    // a full round (AP_LOSS_MIN_UNITS originals) trips as before - rule A holds the cut at the 25 Mbit/s the receiver
+    // timed - and g12n is not asked
+    EXPECT_EQ_U64(25U * MBIT, g12n_round(&ap, true, 25U * MBIT, true, 0, AP_LOSS_MIN_UNITS));
+    EXPECT_EQ_U64(0, ap.g12n_kept);
+    EXPECT_EQ_U64(0, ap.g12n_skips);
+    EXPECT_EQ_U64(1, ap.drop_trips);
+}
+#endif
+
 #if TT_G12M_T || TT_G12M_F
+static bool g12n_seen; // g12m_report(): g12n's switch at the report
 // g12m's switches reach the link's estimator at a reader's report, each unless its off bit is set.
 static void g12m_report(uint16_t off, bool* t_on, bool* f_on) {
     create_adaptive(tt_RATE_CONTROL_ADAPTIVE);
@@ -3507,6 +3576,7 @@ static void g12m_report(uint16_t off, bool* t_on, bool* f_on) {
     }
     *t_on = node.rate[0].ap.g12m_t;
     *f_on = node.rate[0].ap.g12m_f;
+    g12n_seen = node.rate[0].ap.g12n;
     destroy_adaptive();
 }
 
@@ -3521,6 +3591,17 @@ static void test_g12m_switches_follow_the_off_bits(void) {
     EXPECT_TRUE(t_on == (TT_G12M_T != 0) && !f_on);
     g12m_report(G12M_T_OFF | G12M_F_OFF, &t_on, &f_on);
     EXPECT_TRUE(!t_on && !f_on);
+#if TT_G12N
+    // g12n's bit: on unless G12N_OFF, and it moves neither T nor F
+    g12m_report(0, &t_on, &f_on);
+    EXPECT_TRUE(g12n_seen);
+    g12m_report(G12N_OFF, &t_on, &f_on);
+    EXPECT_TRUE(!g12n_seen && t_on == (TT_G12M_T != 0) && f_on == (TT_G12M_F != 0));
+    EXPECT_EQ_U64(G12N_OFF, (uint16_t)G12N_OFF);
+    EXPECT_EQ_U64(0, G12N_OFF & (G12M_T_OFF | G12M_F_OFF | G12E_K1_OFF | G12E_K2_OFF | G12E_K3_OFF | G12F_A_OFF |
+                                 G12F_B_OFF | G12G_A1_OFF | G12G_A2_OFF | G12H_A_OFF | G12I_F1_OFF | G12J_P_OFF |
+                                 G12K_S1_OFF | 2048U | 4096U));
+#endif
     // the bits fit the 16-bit word and touch no other switch
     EXPECT_EQ_U64(G12M_T_OFF | G12M_F_OFF, (uint16_t)(G12M_T_OFF | G12M_F_OFF));
     EXPECT_EQ_U64(0, (G12M_T_OFF | G12M_F_OFF) &
@@ -3629,6 +3710,9 @@ int main(void) {
 #endif
 #if TT_G12M_F
     test_g12m_f_the_guards_keep_three_quarters_of_a_fresh_train();
+#endif
+#if TT_G12M_T && TT_G12N
+    test_g12n_a_tail_round_on_a_slower_link_keeps_the_cut();
 #endif
 #if TT_G12M_T || TT_G12M_F
     test_g12m_switches_follow_the_off_bits();
