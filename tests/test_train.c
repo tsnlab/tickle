@@ -3529,6 +3529,136 @@ static void test_g12m_switches_follow_the_off_bits(void) {
 }
 #endif
 
+#if TT_G12P_A || TT_G12P_B
+// g12p (WIRE_AB_2026-12-05.md section 87): a CRUISE pacer at 30 Mbit/s on a link that fell to 4 Mbit/s, the readers'
+// blocks every 60 ms; the writer sent `sent_bps` over each block's time.
+static void g12p_reading(struct ap_pacer* ap, uint64_t* now, uint64_t rx_bps, uint64_t sent_bps, uint64_t q_ms) {
+    *now += 60U * MS_NS;
+    ap->m_sent_bytes += sent_bps * 60U / 1000U / 8U;
+    measure_block(ap, *now, q_ms, rx_bps, 60U);
+}
+
+static void g12p_cruise(struct ap_pacer* ap, uint64_t* now, bool a_on, bool b_on) {
+    *now = 20U * tt_SECOND;
+    measure_cruise(ap, *now, 30U * MBIT, 30U * MBIT);
+    ap->g12p_a = a_on;
+    ap->g12p_b = b_on;
+    g12p_reading(ap, now, 28U * MBIT, 30U * MBIT, UINT64_MAX); // the first reading: A's baseline
+}
+
+static void test_g12p_a_a_fall_is_cut_within_two_readings(void) {
+    struct ap_pacer ap;
+    uint64_t now = 0;
+    // two readings at 4 Mbit/s while the writer sent 30: BtlBw and the rate go to 4 at the second, mid-round
+    g12p_cruise(&ap, &now, true, false);
+    g12p_reading(&ap, &now, 4U * MBIT, 30U * MBIT, UINT64_MAX);
+    EXPECT_EQ_U64(30U * MBIT, ap_btlbw_bps(&ap));
+    EXPECT_EQ_U64(0, ap.g12p_a_cuts);
+    g12p_reading(&ap, &now, 4U * MBIT, 30U * MBIT, UINT64_MAX);
+    EXPECT_EQ_U64(4U * MBIT, ap_btlbw_bps(&ap));
+    EXPECT_EQ_U64(4U * MBIT, ap.rate_bps);
+    EXPECT_EQ_U64(1, ap.g12p_a_cuts);
+    EXPECT_EQ_U64(now + AP_G12P_REPAIR_NS, ap.g12p_fall_until_ns); // B's window opens
+    // A off: nothing until the round's end
+    g12p_cruise(&ap, &now, false, false);
+    g12p_reading(&ap, &now, 4U * MBIT, 30U * MBIT, UINT64_MAX);
+    g12p_reading(&ap, &now, 4U * MBIT, 30U * MBIT, UINT64_MAX);
+    EXPECT_EQ_U64(30U * MBIT, ap_btlbw_bps(&ap));
+    EXPECT_EQ_U64(0, ap.g12p_a_cuts);
+    // the writer paused (sent under twice the reading): the reading is the writer's, not the link's
+    g12p_cruise(&ap, &now, true, false);
+    g12p_reading(&ap, &now, 4U * MBIT, 6U * MBIT, UINT64_MAX);
+    g12p_reading(&ap, &now, 4U * MBIT, 6U * MBIT, UINT64_MAX);
+    EXPECT_EQ_U64(30U * MBIT, ap_btlbw_bps(&ap));
+    // one low reading between two that kept up, or readings at 60 % of BtlBw (a lossy link): no cut
+    g12p_cruise(&ap, &now, true, false);
+    g12p_reading(&ap, &now, 4U * MBIT, 30U * MBIT, UINT64_MAX);
+    g12p_reading(&ap, &now, 25U * MBIT, 30U * MBIT, UINT64_MAX);
+    g12p_reading(&ap, &now, 4U * MBIT, 30U * MBIT, UINT64_MAX);
+    g12p_reading(&ap, &now, 18U * MBIT, 30U * MBIT, UINT64_MAX);
+    g12p_reading(&ap, &now, 18U * MBIT, 30U * MBIT, UINT64_MAX);
+    EXPECT_EQ_U64(30U * MBIT, ap_btlbw_bps(&ap));
+    EXPECT_EQ_U64(0, ap.g12p_a_cuts);
+    // START is not CRUISE: A waits for the search to end
+    g12p_cruise(&ap, &now, true, false);
+    ap.state = AP_START;
+    g12p_reading(&ap, &now, 4U * MBIT, 30U * MBIT, UINT64_MAX);
+    g12p_reading(&ap, &now, 4U * MBIT, 30U * MBIT, UINT64_MAX);
+    EXPECT_EQ_U64(0, ap.g12p_a_cuts);
+}
+
+static void test_g12p_b_a_drain_after_a_fall_paces_at_the_measured_rate(void) {
+    struct ap_pacer ap;
+    uint64_t now = 0;
+    // after A's cut to 4 Mbit/s the receiver's queue (the fall's) trips the guard: B paces the drain at 4, not 3
+    g12p_cruise(&ap, &now, true, true);
+    g12p_reading(&ap, &now, 4U * MBIT, 30U * MBIT, UINT64_MAX);
+    g12p_reading(&ap, &now, 4U * MBIT, 30U * MBIT, UINT64_MAX);
+    g12p_reading(&ap, &now, 4U * MBIT, 4U * MBIT, 60U);
+    g12p_reading(&ap, &now, 4U * MBIT, 4U * MBIT, 60U);
+    EXPECT_TRUE(ap.draining);
+    EXPECT_EQ_U64(4U * MBIT, ap.rate_bps);
+    EXPECT_TRUE(ap.g12p_b_holds >= 1U);
+    // B off: the drain runs at 0.75 x BtlBw
+    g12p_cruise(&ap, &now, true, false);
+    g12p_reading(&ap, &now, 4U * MBIT, 30U * MBIT, UINT64_MAX);
+    g12p_reading(&ap, &now, 4U * MBIT, 30U * MBIT, UINT64_MAX);
+    g12p_reading(&ap, &now, 4U * MBIT, 4U * MBIT, 60U);
+    g12p_reading(&ap, &now, 4U * MBIT, 4U * MBIT, 60U);
+    EXPECT_EQ_U64(3U * MBIT, ap.rate_bps);
+    EXPECT_EQ_U64(0, ap.g12p_b_holds);
+    // B on, but the window has closed: 0.75 x BtlBw
+    g12p_cruise(&ap, &now, true, true);
+    g12p_reading(&ap, &now, 4U * MBIT, 30U * MBIT, UINT64_MAX);
+    g12p_reading(&ap, &now, 4U * MBIT, 30U * MBIT, UINT64_MAX);
+    now += AP_G12P_REPAIR_NS;
+    g12p_reading(&ap, &now, 4U * MBIT, 4U * MBIT, 60U);
+    g12p_reading(&ap, &now, 4U * MBIT, 4U * MBIT, 60U);
+    EXPECT_EQ_U64(3U * MBIT, ap.rate_bps);
+    EXPECT_EQ_U64(0, ap.g12p_b_holds);
+    // B on with no fall (a probe's drain on a steady link): 0.75 x BtlBw, B never asked to hold
+    g12p_cruise(&ap, &now, false, true);
+    g12p_reading(&ap, &now, 28U * MBIT, 30U * MBIT, 60U);
+    g12p_reading(&ap, &now, 28U * MBIT, 30U * MBIT, 60U);
+    EXPECT_TRUE(ap.draining);
+    EXPECT_EQ_U64(21U * MBIT, ap.rate_bps);
+    EXPECT_EQ_U64(0, ap.g12p_b_holds);
+}
+
+// g12p's switches reach the link's estimator at a reader's report, each unless its off bit is set.
+static void g12p_report(uint32_t off, bool* a_on, bool* b_on) {
+    create_adaptive(tt_RATE_CONTROL_ADAPTIVE);
+    node.large.g12e_off = off;
+    sample_len = 128U * 1024U;
+    publish_and_send();
+    struct tt_PeerAck* ack = find_peer_ack(&pub, PEER_ID, PEER_ENTITY);
+    EXPECT_TRUE(ack != NULL);
+    if (ack != NULL) {
+        rate_acknack(&node, PEER_IP, PEER_ID, ack, ack->train_seq + 1U, ack->train_seq + 1U, 0U);
+    }
+    *a_on = node.rate[0].ap.g12p_a;
+    *b_on = node.rate[0].ap.g12p_b;
+    destroy_adaptive();
+}
+
+static void test_g12p_switches_follow_the_off_bits(void) {
+    bool a_on = false;
+    bool b_on = false;
+    g12p_report(0, &a_on, &b_on);
+    EXPECT_TRUE(a_on == (TT_G12P_A != 0) && b_on == (TT_G12P_B != 0));
+    g12p_report(G12P_A_OFF, &a_on, &b_on);
+    EXPECT_TRUE(!a_on && b_on == (TT_G12P_B != 0));
+    g12p_report(G12P_B_OFF, &a_on, &b_on);
+    EXPECT_TRUE(a_on == (TT_G12P_A != 0) && !b_on);
+    g12p_report(G12P_A_OFF | G12P_B_OFF | G12M_T_OFF, &a_on, &b_on);
+    EXPECT_TRUE(!a_on && !b_on && !node.rate[0].ap.g12m_t);
+    // the bits touch no other switch
+    EXPECT_EQ_U64(0, (G12P_A_OFF | G12P_B_OFF) & (G12E_K1_OFF | G12E_K2_OFF | G12E_K3_OFF | G12F_A_OFF | G12F_B_OFF |
+                                                  G12G_A1_OFF | G12G_A2_OFF | G12H_A_OFF | G12I_F1_OFF | G12J_P_OFF |
+                                                  G12K_S1_OFF | 2048U | 4096U | G12M_T_OFF | G12M_F_OFF | 32768U));
+}
+#endif
+
 int main(void) {
     tt_current_log_level = TT_LOG_NONE;
     test_first_sample_sets_the_rate();
@@ -3632,6 +3762,11 @@ int main(void) {
 #endif
 #if TT_G12M_T || TT_G12M_F
     test_g12m_switches_follow_the_off_bits();
+#endif
+#if TT_G12P_A || TT_G12P_B
+    test_g12p_a_a_fall_is_cut_within_two_readings();
+    test_g12p_b_a_drain_after_a_fall_paces_at_the_measured_rate();
+    test_g12p_switches_follow_the_off_bits();
 #endif
     if (test_failures != 0) {
         printf("test_train: %d check(s) failed\n", test_failures);

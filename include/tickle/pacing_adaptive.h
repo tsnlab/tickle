@@ -162,6 +162,16 @@
 #define AP_UP_DEEP_CUT_DIV 4U        // the climb only after a deep cut: BtlBw under where it began over this
 // g12m (research, WIRE_AB_2026-12-05.md section 68; the caller switches each on, tickle.c TT_G12M_T / TT_G12M_F):
 #define AP_G12M_F_PCT 75U // F: while a train is fresh and nothing shows a queue, the guards keep this share of it
+// g12p (research, WIRE_AB_2026-12-05.md section 87). A: a receiver-timed rate under AP_G12P_FALL_PCT of BtlBw while the
+// writer sent at least AP_G12P_SENT_X times it, AP_G12P_READINGS readings in a row, is a fall of the link: BtlBw and
+// the rate go to that reading at once, not at the round's end (P6: no round ended for about 2 s after 30 -> 4 Mbit/s).
+// B: for AP_G12P_REPAIR_NS after a cut to under AP_G12P_FALL_PCT of where it was, a drain paces at the receiver's
+// measured rate, not 0.75 x BtlBw (P6: the repairs ran at 3 Mbit/s on a 4 Mbit/s link).
+#define AP_G12P_FALL_PCT 50U
+#define AP_G12P_SENT_X 2U
+#define AP_G12P_READINGS 2U
+#define AP_G12P_MIN_DIV 16U // A's cut goes no lower than BtlBw over this
+#define AP_G12P_REPAIR_NS 2000000000ULL
 #define AP_RTT_OUTLIER_X \
     16U // and so is one above this many times the estimate, once there are three (a queue of a few times the path
         // is the signal the queue guard reads and stays)
@@ -306,6 +316,16 @@ struct ap_pacer {
     bool g12m_f;
     uint64_t g12m_tail_skips;
     uint64_t g12m_floor_holds;
+    // g12p (research, set by tickle.c g12p_sync()): A, the time-bounded reaction (ap_g12p_reading()); B, a drain after
+    // a fall paced at the measured rate (ap_g12p_repair_rate()). Counters: A's cuts, B's raised rates.
+    bool g12p_a;
+    bool g12p_b;
+    uint32_t g12p_low;   // A: low readings in a row
+    uint64_t g12p_at_ns; // A: the last reading, and what the writer had sent by then
+    uint64_t g12p_sent0;
+    uint64_t g12p_fall_until_ns; // B: a cut to under AP_G12P_FALL_PCT holds the measured pace until then
+    uint64_t g12p_a_cuts;
+    uint64_t g12p_b_holds;
 #endif
     uint64_t m_hb_until_ns;   // ... allowed over the receiver queue target until then: the sample has gone and a round
                               // trip more
@@ -630,6 +650,58 @@ static inline void ap_note_cut(struct ap_pacer* ctl, uint64_t from_bps, bool que
         ctl->m_up_kept = 0;
     }
 }
+
+// g12p: a guard cut BtlBw from `from_bps` to `to_bps` at `now`; a fall to under AP_G12P_FALL_PCT opens B's window.
+static inline void ap_g12p_note_fall(struct ap_pacer* ctl, uint64_t now, uint64_t from_bps, uint64_t to_bps) {
+    if (from_bps != 0 && to_bps * AP_PERCENT < from_bps * AP_G12P_FALL_PCT) {
+        ctl->g12p_fall_until_ns = now + AP_G12P_REPAIR_NS;
+    }
+}
+
+// g12p B: the drain rate `rate` at `now`, raised to the receiver's measured rate (never over `bandwidth`) inside a
+// fall's window - the queue the fall built is the link's own, and a drain under the link leaves the sample's repairs
+// waiting on a link with room.
+static inline uint64_t ap_g12p_repair_rate(struct ap_pacer* ctl, uint64_t now, uint64_t rate, uint64_t bandwidth) {
+    if (!ctl->g12p_b || now >= ctl->g12p_fall_until_ns || !ap_measure_active(ctl, now) || ctl->m_last_rx_bps == 0) {
+        return rate;
+    }
+    uint64_t measured = ap_min_u64(ctl->m_last_rx_bps, bandwidth);
+    if (measured <= rate) {
+        return rate;
+    }
+    ctl->g12p_b_holds++;
+    return measured;
+}
+
+// g12p A: a receiver-timed reading `rx_bps` at `now`. Two in a row under AP_G12P_FALL_PCT of BtlBw while the writer
+// sent at least AP_G12P_SENT_X times the reading (it was not the writer that paused) cut BtlBw and the rate to it.
+static inline void ap_g12p_reading(struct ap_pacer* ctl, uint64_t now, uint64_t rx_bps) {
+    uint64_t span = now - ctl->g12p_at_ns;
+    uint64_t sent = ctl->m_sent_bytes - ctl->g12p_sent0;
+    bool first = ctl->g12p_at_ns == 0;
+    ctl->g12p_at_ns = now;
+    ctl->g12p_sent0 = ctl->m_sent_bytes;
+    uint64_t bandwidth = ap_btlbw_bps(ctl);
+    if (!ctl->g12p_a || first || span == 0 || ctl->state != AP_CRUISE || bandwidth == 0) {
+        ctl->g12p_low = 0;
+        return;
+    }
+    uint64_t sent_bps = (sent * AP_BITS_PER_BYTE * AP_NS_PER_SECOND) / span;
+    bool low = rx_bps * AP_PERCENT < bandwidth * AP_G12P_FALL_PCT && sent_bps >= rx_bps * AP_G12P_SENT_X;
+    ctl->g12p_low = low ? ctl->g12p_low + 1U : 0U;
+    if (ctl->g12p_low < AP_G12P_READINGS) {
+        return;
+    }
+    ctl->g12p_low = 0;
+    uint64_t target = ap_max_u64(rx_bps, bandwidth / AP_G12P_MIN_DIV);
+    ap_note_cut(ctl, bandwidth, true);
+    ap_filter_reset(&ctl->bw, target, ctl->rounds);
+    ap_g12p_note_fall(ctl, now, bandwidth, target);
+    ctl->phase = AP_PH_CRUISE;
+    ctl->rounds_since_probe = 0;
+    ctl->rate_bps = ap_clamp_rate(ctl, target);
+    ctl->g12p_a_cuts++;
+}
 #endif
 
 static inline void ap_note_send(struct ap_pacer* ctl, uint64_t now, uint64_t bytes, bool repair) {
@@ -804,6 +876,9 @@ static inline uint64_t ap_drop_guard(struct ap_pacer* ctl, const struct ap_round
         // CRUISE still go lower on a link that is.
         lowered = ap_max_u64(lowered, ap_min_u64(ap_start_rate_bps(ctl) / AP_START_CUT_FLOOR_DIV, ctl->cap_bps));
     }
+#if defined(tt_LARGE_SAMPLES) && tt_LARGE_SAMPLES
+    ap_g12p_note_fall(ctl, ctl->round_end_ns, bandwidth, lowered);
+#endif
     ap_filter_reset(&ctl->bw, lowered, ctl->rounds);
     ctl->low_rounds = 0;
     ctl->phase = AP_PH_CRUISE;
@@ -1018,6 +1093,9 @@ static inline void ap_cruise_round(struct ap_pacer* ctl, const struct ap_round* 
     uint64_t rate = bandwidth;
     if (ctl->draining || ctl->phase == AP_PH_DRAIN) {
         rate = bandwidth * AP_DRAIN_GAIN_PCT / AP_PERCENT;
+#if defined(tt_LARGE_SAMPLES) && tt_LARGE_SAMPLES
+        rate = ap_g12p_repair_rate(ctl, ctl->round_end_ns, rate, bandwidth);
+#endif
     } else if (ctl->phase == AP_PH_PROBE) {
         rate = bandwidth * ctl->probe_gain_pct / AP_PERCENT;
     }
@@ -1087,11 +1165,16 @@ static inline void ap_queue_guard(struct ap_pacer* ctl, uint64_t now) {
         target = again ? ap_max_u64(target, ap_min_u64(ctl->drain_floor_bps, bandwidth)) : target;
 #if defined(tt_LARGE_SAMPLES) && tt_LARGE_SAMPLES
         ap_note_cut(ctl, bandwidth, true);
+        ap_g12p_note_fall(ctl, now, bandwidth, target);
 #endif
         ap_filter_reset(&ctl->bw, target, ctl->rounds);
         bandwidth = ap_btlbw_bps(ctl);
     }
-    ctl->rate_bps = ap_clamp_rate(ctl, (bandwidth != 0 ? bandwidth : ctl->rate_bps) * AP_DRAIN_GAIN_PCT / AP_PERCENT);
+    uint64_t drain = (bandwidth != 0 ? bandwidth : ctl->rate_bps) * AP_DRAIN_GAIN_PCT / AP_PERCENT;
+#if defined(tt_LARGE_SAMPLES) && tt_LARGE_SAMPLES
+    drain = ap_g12p_repair_rate(ctl, now, drain, bandwidth != 0 ? bandwidth : ctl->rate_bps);
+#endif
+    ctl->rate_bps = ap_clamp_rate(ctl, drain);
     ctl->rounds_since_probe = 0;
 }
 
@@ -1550,6 +1633,7 @@ static inline void ap_measure_trip(struct ap_pacer* ctl) {
         target = again ? ap_max_u64(target, ap_min_u64(ctl->drain_floor_bps, bandwidth)) : target;
 #if defined(tt_LARGE_SAMPLES) && tt_LARGE_SAMPLES
         ap_note_cut(ctl, bandwidth, true);
+        ap_g12p_note_fall(ctl, ctl->m_last_ns, bandwidth, target);
 #endif
         ap_filter_reset(&ctl->bw, target, ctl->rounds);
         bandwidth = ap_btlbw_bps(ctl);
@@ -1557,7 +1641,11 @@ static inline void ap_measure_trip(struct ap_pacer* ctl) {
 #if defined(tt_LARGE_SAMPLES) && tt_LARGE_SAMPLES
     ap_note_cut(ctl, 0, true); // a receiver queue ends a climb, a cut or not
 #endif
-    ctl->rate_bps = ap_clamp_rate(ctl, (bandwidth != 0 ? bandwidth : ctl->rate_bps) * AP_DRAIN_GAIN_PCT / AP_PERCENT);
+    uint64_t drain = (bandwidth != 0 ? bandwidth : ctl->rate_bps) * AP_DRAIN_GAIN_PCT / AP_PERCENT;
+#if defined(tt_LARGE_SAMPLES) && tt_LARGE_SAMPLES
+    drain = ap_g12p_repair_rate(ctl, ctl->m_last_ns, drain, bandwidth != 0 ? bandwidth : ctl->rate_bps);
+#endif
+    ctl->rate_bps = ap_clamp_rate(ctl, drain);
     ctl->rounds_since_probe = 0;
 }
 
@@ -1702,6 +1790,7 @@ static inline void ap_note_measure(struct ap_pacer* ctl, uint64_t now, uint64_t 
         ctl->m_acc_span_ns = 0;
         ctl->m_acc_units = 0;
 #if defined(tt_LARGE_SAMPLES) && tt_LARGE_SAMPLES
+        ap_g12p_reading(ctl, now, rx_bps);
         ap_measure_up(ctl, now, rx_bps);
 #endif
     }

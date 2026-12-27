@@ -208,6 +208,22 @@ _Static_assert(sizeof(struct tt_SegmentSlot) % 4 == 0, "tt_SegmentSlot must keep
 #define G12M_F_OFF 16384U // tt_LargeState.g12e_off
 _Static_assert((uint16_t)(G12M_T_OFF | G12M_F_OFF) == (G12M_T_OFF | G12M_F_OFF),
                "g12e_off is too narrow for g12m's bits");
+// ab/wire-fp-echo-g12p (research; WIRE_AB_2026-12-05.md section 87), on top of g12m T, ADAPTIVE links only, no wire
+// change, both in the estimator (pacing_adaptive.h), each switched on per link by g12p_sync():
+// A - a time-bounded reaction: two receiver-timed readings in a row under half of BtlBw, while the writer sent at least
+//     twice the reading, cut BtlBw and the rate to the reading at once (ap_g12p_reading()).
+// B - for 2 s after a cut to under half of BtlBw, a drain paces at the receiver's measured rate, not 0.75 x BtlBw
+//     (ap_g12p_repair_rate()).
+// Off bits 65536 and 131072 (g12e_off is 32 bits wide from this branch; 2048 / 4096 stay for section 66's g12l, 32768
+// is g12n's).
+#ifndef TT_G12P_A
+#define TT_G12P_A 1
+#endif
+#ifndef TT_G12P_B
+#define TT_G12P_B 1
+#endif
+#define G12P_A_OFF 65536U  // tt_LargeState.g12e_off
+#define G12P_B_OFF 131072U // tt_LargeState.g12e_off
 #endif
 _Static_assert(offsetof(struct tt_Context, rx_buffer) % 8 == 0, "rx_buffer not 8-aligned in tt_Context");
 // What that 8-alignment is for (tickle.h, tt_Context.rx_buffer): a DATA alone in its datagram has its payload at 4 mod
@@ -4100,7 +4116,13 @@ static void g12m_sync(const struct tt_Context* node, struct tt_RateControl* rate
 #if TT_G12M_F
     rate->ap.g12m_f = (node->large.g12e_off & G12M_F_OFF) == 0;
 #endif
-#if !TT_G12M_T && !TT_G12M_F
+#if TT_G12P_A
+    rate->ap.g12p_a = (node->large.g12e_off & G12P_A_OFF) == 0;
+#endif
+#if TT_G12P_B
+    rate->ap.g12p_b = (node->large.g12e_off & G12P_B_OFF) == 0;
+#endif
+#if !TT_G12M_T && !TT_G12M_F && !TT_G12P_A && !TT_G12P_B
     UNUSED(node);
     UNUSED(rate);
 #endif
@@ -31481,6 +31503,10 @@ static tt_ret_t node_destroy_locked(struct tt_Context* node) {
                         (unsigned)link, (unsigned)node->rate[link].ap.g12m_t, (unsigned)node->rate[link].ap.g12m_f,
                         (unsigned long)node->rate[link].ap.g12m_tail_skips,
                         (unsigned long)node->rate[link].ap.g12m_floor_holds);
+            TT_LOG_INFO("Node %u link %u g12p: g12p_a=%u g12p_b=%u g12p_a_cuts=%lu g12p_b_holds=%lu", node->id,
+                        (unsigned)link, (unsigned)node->rate[link].ap.g12p_a, (unsigned)node->rate[link].ap.g12p_b,
+                        (unsigned long)node->rate[link].ap.g12p_a_cuts,
+                        (unsigned long)node->rate[link].ap.g12p_b_holds);
         }
     }
     large_release_assemblies(node); // every sample still being put together: its buffer back to the caller
