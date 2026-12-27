@@ -224,7 +224,9 @@ run_one() { # run_one <cell> <arm> <round> <fw> <copy> <idx>
             NETEM_BASE=$NETEM rate_step_driver "$dir/$run" &
             steppid=$!
         fi
-        cli "sudo -n ip netns exec $NS_NEAR timeout -k 5 $((DUR + 80)) $near" >"$dir/$run.near" 2>&1
+        # stderr joins stdout on the Pi: the near file is one stream of whole lines (the bench writes a line at
+        # a time). Over ssh the two streams were two channels, merged here at packet edges.
+        cli "sudo -n ip netns exec $NS_NEAR timeout -k 5 $((DUR + 80)) $near 2>&1" >"$dir/$run.near" 2>&1
         [ -n "$steppid" ] && kill "$steppid" 2>/dev/null
         srv "touch $RD/$id.stop"
         for i in $(seq 1 40); do srv "[ -d /proc/$fpid ]" || break; sleep 0.5; done

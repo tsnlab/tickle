@@ -920,6 +920,11 @@ static void print_repair_reveal(const struct tt_Context* node) {
 
 // NOLINTBEGIN(readability-function-cognitive-complexity) -- the bench's option and mode switch
 int main(int argc, char** argv) {
+    // One write per line on both streams: a run's stdout (RSTATS, RESULT) and stderr (the library's log) reach the
+    // harness in one file, and a block-buffered stdout flushed mid-line between two log writes - the g12m counter line
+    // read "g12m_floor_holds=092us=0" (WIRE_AB_2026-12-05.md section 78). Output only: the node does not depend on it.
+    setvbuf(stdout, NULL, _IOLBF, 0);
+    setvbuf(stderr, NULL, _IOLBF, 0);
     struct options opts;
     if (!parse_options(argc, argv, &opts)) {
         fprintf(stderr,
