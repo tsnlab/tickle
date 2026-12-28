@@ -809,7 +809,7 @@ static void create_adaptive_on(uint8_t profile, uint8_t rate_control, uint8_t fr
     test_mock_send_hook = capture;
     // The tests before ab/wire-fp-echo-g12e see the behaviour they were written for; its own switch them back on.
     node.large.g12e_off = G12E_K1_OFF | G12E_K2_OFF | G12E_K3_OFF | G12F_A_OFF | G12F_B_OFF | G12G_A1_OFF |
-                          G12G_A2_OFF | G12H_A_OFF | G12I_F1_OFF | G12J_P_OFF;
+                          G12G_A2_OFF | G12H_A_OFF | G12I_F1_OFF | G12J_P_OFF | G12Q_OFF;
 }
 
 static void create_adaptive_with(uint8_t rate_control, uint8_t fragmentation) {
@@ -2696,7 +2696,7 @@ static void test_g12e_the_first_sends_go_unpaced(void) {
 // it is held as before. Mutants: K2 gone; no gap; on any link.
 static void test_g12e_the_writer_answers_without_a_hold(void) {
     create_adaptive(tt_RATE_CONTROL_ADAPTIVE);
-    node.large.g12e_off = G12E_K1_OFF | G12E_K3_OFF;
+    node.large.g12e_off = G12E_K1_OFF | G12E_K3_OFF | G12Q_OFF; // K2 as it was: g12q waits for the 500 ms srtt
     uint32_t first_seq = pub.seq_no + 1U;
     publish_and_send();
     node.pacers[0].until_ns = test_mock_now;
@@ -2740,7 +2740,7 @@ static void test_g12e_the_writer_answers_without_a_hold(void) {
 // its age; the age taken from the last resend instead of the first.
 static void test_g12e_a_stalled_resend_goes_as_copies(void) {
     create_adaptive(tt_RATE_CONTROL_ADAPTIVE);
-    node.large.g12e_off = G12E_K1_OFF;
+    node.large.g12e_off = G12E_K1_OFF | G12Q_OFF; // K3 as it was
     uint32_t first_seq = pub.seq_no + 1U;
     publish_and_send();
     node.pacers[0].until_ns = test_mock_now;
@@ -2764,7 +2764,7 @@ static void test_g12e_a_stalled_resend_goes_as_copies(void) {
     EXPECT_EQ_U64(TT_G12E_K3_DATA_COPIES - 1U, node.large.k3_data_copies);
     destroy_adaptive();
     create_adaptive(tt_RATE_CONTROL_ADAPTIVE); // switched off: once
-    node.large.g12e_off = G12E_K1_OFF | G12E_K3_OFF;
+    node.large.g12e_off = G12E_K1_OFF | G12E_K3_OFF | G12Q_OFF;
     first_seq = pub.seq_no + 1U;
     publish_and_send();
     node.pacers[0].until_ns = test_mock_now;
@@ -2776,6 +2776,142 @@ static void test_g12e_a_stalled_resend_goes_as_copies(void) {
     named_acknack(unit);
     EXPECT_EQ_U32(1, count_fragments_from(mark));
     EXPECT_EQ_U64(0, node.large.k3_data_copies);
+    destroy_adaptive();
+}
+
+// g12q (g12q_k2_wait()): with the reader's repair round trip at 100 ms, K2 answers a request for a resent unit only
+// once 100 ms have passed since its last resend - earlier requests are held and counted in g12q_held - then at once,
+// with no back-off. An srtt under TT_G12E_K2_GAP leaves the gap as it was (held, not counted). Switched off, the gap
+// alone. Mutants: g12q gone; the wait from the first resend; g12q_held counting the gap's own holds.
+static void test_g12q_k2_waits_for_the_repair_round_trip(void) {
+    create_adaptive(tt_RATE_CONTROL_ADAPTIVE);
+    node.large.g12e_off = G12E_K1_OFF | G12E_K3_OFF;
+    uint32_t first_seq = pub.seq_no + 1U;
+    publish_and_send();
+    node.pacers[0].until_ns = test_mock_now;
+    struct tt_PeerAck* ack = find_peer_ack(&pub, PEER_ID, PEER_ENTITY);
+    EXPECT_TRUE(ack != NULL);
+    ack->repair_srtt_ns = 100U * (uint32_t)MS_NS;
+    ack->repair_rack_rtt_ns = 0;
+    ack->repair_min_arrived_ns = 0;
+    uint32_t unit = first_seq + 30U;
+    uint32_t mark = sent_n;
+    named_acknack(unit); // its first resend
+    EXPECT_EQ_U32(1, count_fragments_from(mark));
+    uint64_t steps[] = {20U * MS_NS, 50U * MS_NS}; // 20 and 70 ms after it: held by g12q
+    for (uint32_t i = 0; i < 2U; i++) {
+        test_mock_now += steps[i];
+        node.pacers[0].until_ns = test_mock_now;
+        mark = sent_n;
+        named_acknack(unit);
+        EXPECT_EQ_U32(0, count_fragments_from(mark));
+        EXPECT_EQ_U64(i + 1U, node.large.g12q_held);
+    }
+    EXPECT_EQ_U64(0, node.large.k2_resends);
+    test_mock_now += 40U * MS_NS; // 110 ms: answered
+    node.pacers[0].until_ns = test_mock_now;
+    mark = sent_n;
+    named_acknack(unit);
+    EXPECT_EQ_U32(1, count_fragments_from(mark));
+    EXPECT_EQ_U64(1, node.large.k2_resends);
+    test_mock_now += 20U * MS_NS; // the wait runs from that last resend: held again
+    node.pacers[0].until_ns = test_mock_now;
+    mark = sent_n;
+    named_acknack(unit);
+    EXPECT_EQ_U32(0, count_fragments_from(mark));
+    EXPECT_EQ_U64(3, node.large.g12q_held);
+    // An srtt under the gap: the gap as it was, its holds not g12q's.
+    ack->repair_srtt_ns = 2U * (uint32_t)MS_NS;
+    test_mock_now += 90U * MS_NS;
+    node.pacers[0].until_ns = test_mock_now;
+    named_acknack(unit); // answered (past both)
+    test_mock_now += 4U * MS_NS;
+    node.pacers[0].until_ns = test_mock_now;
+    mark = sent_n;
+    named_acknack(unit);
+    EXPECT_EQ_U32(0, count_fragments_from(mark));
+    EXPECT_EQ_U64(3, node.large.g12q_held);
+    // Switched off: the gap alone, whatever the srtt.
+    node.large.g12e_off |= G12Q_OFF;
+    ack->repair_srtt_ns = 100U * (uint32_t)MS_NS;
+    test_mock_now += 10U * MS_NS;
+    node.pacers[0].until_ns = test_mock_now;
+    mark = sent_n;
+    named_acknack(unit);
+    EXPECT_EQ_U32(1, count_fragments_from(mark));
+    EXPECT_EQ_U64(3, node.large.g12q_held);
+    destroy_adaptive();
+}
+
+// g12q (large_k3_stalled()): with the reader's repair round trip (100 ms) above RTprop (10 ms), a resend is stalled -
+// K3's copies - only from 100 ms after the first resend; between RTprop and that it is not, and counted in g12q_held.
+// Without the ACKNACK's order (a deferred repair) or switched off, RTprop as before. And end to end with K2: the
+// request answered at 110 ms goes as TT_G12E_K3_DATA_COPIES copies. Mutants: g12q gone; the srtt taken where it is
+// below RTprop; the age from the last resend.
+static void test_g12q_k3_waits_for_the_repair_round_trip(void) {
+    create_adaptive(tt_RATE_CONTROL_ADAPTIVE);
+    node.large.g12e_off = G12E_K1_OFF;
+    uint32_t first_seq = pub.seq_no + 1U;
+    publish_and_send();
+    node.pacers[0].until_ns = test_mock_now;
+    uint64_t rtprop = ap_rtprop_ns(&node.rate[0].ap);
+    EXPECT_TRUE(rtprop > 8U * MS_NS && rtprop <= 16U * MS_NS);
+    struct tt_PeerAck* ack = find_peer_ack(&pub, PEER_ID, PEER_ENTITY);
+    EXPECT_TRUE(ack != NULL);
+    ack->repair_srtt_ns = 100U * (uint32_t)MS_NS;
+    ack->repair_rack_rtt_ns = 0;
+    ack->repair_min_arrived_ns = 0;
+    uint32_t unit = first_seq + 30U;
+    uint32_t mark = sent_n;
+    named_acknack(unit); // its first resend
+    EXPECT_EQ_U32(1, count_fragments_from(mark));
+    struct large_order order = {.active = true,
+                                .adaptive = true,
+                                .srtt = (uint32_t)((100U * MS_NS) >> LARGE_REPAIR_SHIFT)};
+    node.large.acknack_order = &order;
+    test_mock_now += rtprop + (6U * MS_NS); // past RTprop, not the srtt
+    uint64_t held = node.large.g12q_held;
+    EXPECT_TRUE(!large_k3_stalled(&node, &pub, unit, &repair_peer));
+    EXPECT_EQ_U64(held + 1U, node.large.g12q_held);
+    node.large.g12e_off |= G12Q_OFF; // switched off: RTprop
+    EXPECT_TRUE(large_k3_stalled(&node, &pub, unit, &repair_peer));
+    node.large.g12e_off &= ~G12Q_OFF;
+    node.large.acknack_order = NULL; // no order: RTprop
+    EXPECT_TRUE(large_k3_stalled(&node, &pub, unit, &repair_peer));
+    node.large.acknack_order = &order;
+    order.srtt = (uint32_t)((5U * MS_NS) >> LARGE_REPAIR_SHIFT); // srtt under RTprop: RTprop
+    EXPECT_TRUE(large_k3_stalled(&node, &pub, unit, &repair_peer));
+    order.srtt = (uint32_t)((100U * MS_NS) >> LARGE_REPAIR_SHIFT);
+    test_mock_now += 100U * MS_NS; // past the srtt
+    EXPECT_TRUE(large_k3_stalled(&node, &pub, unit, &repair_peer));
+    node.large.acknack_order = NULL;
+    EXPECT_EQ_U64(held + 1U, node.large.g12q_held);
+    destroy_adaptive();
+    // End to end: K2 holds the requests inside the srtt; the one past it goes as K3's copies.
+    create_adaptive(tt_RATE_CONTROL_ADAPTIVE);
+    node.large.g12e_off = G12E_K1_OFF;
+    first_seq = pub.seq_no + 1U;
+    publish_and_send();
+    node.pacers[0].until_ns = test_mock_now;
+    ack = find_peer_ack(&pub, PEER_ID, PEER_ENTITY);
+    EXPECT_TRUE(ack != NULL);
+    ack->repair_srtt_ns = 100U * (uint32_t)MS_NS;
+    ack->repair_rack_rtt_ns = 0;
+    ack->repair_min_arrived_ns = 0;
+    unit = first_seq + 30U;
+    named_acknack(unit);
+    test_mock_now += 16U * MS_NS; // K3 alone would copy here; K2 with g12q holds it
+    node.pacers[0].until_ns = test_mock_now;
+    mark = sent_n;
+    named_acknack(unit);
+    EXPECT_EQ_U32(0, count_fragments_from(mark));
+    EXPECT_EQ_U64(0, node.large.k3_data_copies);
+    test_mock_now += 94U * MS_NS; // 110 ms
+    node.pacers[0].until_ns = test_mock_now;
+    mark = sent_n;
+    named_acknack(unit);
+    EXPECT_EQ_U32(TT_G12E_K3_DATA_COPIES, count_fragments_from(mark));
+    EXPECT_EQ_U64(TT_G12E_K3_DATA_COPIES - 1U, node.large.k3_data_copies);
     destroy_adaptive();
 }
 
@@ -3610,6 +3746,8 @@ int main(void) {
     test_g12e_the_first_sends_go_unpaced();
     test_g12e_the_writer_answers_without_a_hold();
     test_g12e_a_stalled_resend_goes_as_copies();
+    test_g12q_k2_waits_for_the_repair_round_trip();
+    test_g12q_k3_waits_for_the_repair_round_trip();
     test_g12e_the_reader_asks_again_every_10_ms();
     test_g12f_the_tail_is_chased_every_10_ms();
     test_g12f_c4_resends_the_tail_once();

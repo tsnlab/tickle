@@ -208,6 +208,19 @@ _Static_assert(sizeof(struct tt_SegmentSlot) % 4 == 0, "tt_SegmentSlot must keep
 #define G12M_F_OFF 16384U // tt_LargeState.g12e_off
 _Static_assert((uint16_t)(G12M_T_OFF | G12M_F_OFF) == (G12M_T_OFF | G12M_F_OFF),
                "g12e_off is too narrow for g12m's bits");
+// ab/wire-fp-echo-g12q (research; WIRE_AB_2026-12-05.md section 91), on top of g12m T, ADAPTIVE links only, no wire
+// change: K2's answer and K3's copies wait for the reader's repair round trip as well. On P6's 4 Mbit/s step each
+// repair sits behind about 300 ms of queue while K2's reader asks every 10 ms and K3 counts one RTprop (11 ms): the
+// units the burst lost went 2 to 62 times each, 150-430 extra frames a sample (20-55 %), and S1 spent 12-17 % of each
+// sample the same way. With g12q a request for a unit already resent is answered once max(TT_G12E_K2_GAP, srtt) has
+// passed since its last resend (g12q_k2_wait()), and K3 counts a resend stalled from max(RTprop, srtt) after the first
+// (g12q_k3_wait()); srtt is the reader's smoothed repair round trip (tt_PeerAck.repair_srtt_ns, large_order_times()).
+// Off bit 262144 (g12e_off is 32 bits wide from this branch; 2048 / 4096 stay for section 66's g12l, 32768 is g12n's,
+// 65536 / 131072 g12p's).
+#ifndef TT_G12Q
+#define TT_G12Q 1
+#endif
+#define G12Q_OFF 262144U // tt_LargeState.g12e_off
 #endif
 _Static_assert(offsetof(struct tt_Context, rx_buffer) % 8 == 0, "rx_buffer not 8-aligned in tt_Context");
 // What that 8-alignment is for (tickle.h, tt_Context.rx_buffer): a DATA alone in its datagram has its payload at 4 mod
@@ -12609,6 +12622,8 @@ struct large_order {
     // ADAPTIVE (G2): how long a named unit is held at most since its resend - RTprop and the ack chase's cap (the same
     // units; 0: no bound).
     uint32_t named_bound;
+    // g12q: the reader's smoothed repair round trip (tt_PeerAck.repair_srtt_ns, the same units; 0: not measured yet).
+    uint32_t srtt;
 };
 
 // The bit positions (from the ACKNACK's seq_no) of its lowest and highest request; false when it names nothing.
@@ -12712,6 +12727,7 @@ static void large_order_progress(struct tt_PeerAck* ack, uint32_t now, struct la
 
 // The two times an ACKNACK from this reader is read against: the repair timeout and RACK's time rule.
 static void large_order_times(const struct tt_PeerAck* ack, struct large_order* order) {
+    order->srtt = (uint32_t)((uint64_t)ack->repair_srtt_ns >> LARGE_REPAIR_SHIFT);
     if (ack->repair_srtt_ns != 0) {
         // RACK-TLP's probe timeout (RFC 8985, 7.2): twice the time a repair takes to be shown arrived
         order->timeout = (uint32_t)(((uint64_t)ack->repair_srtt_ns * 2U) >> LARGE_REPAIR_SHIFT) + 1U;
@@ -12905,18 +12921,36 @@ static bool large_progressed_since(const struct large_order* order, const struct
 }
 
 #if TT_G12E_K2
+// g12q: how long after a unit's last resend K2 answers a request for it again (tt_get_ns() >> 10 units):
+// TT_G12E_K2_GAP, or the reader's repair round trip where that is longer - a resend younger than that may still be in
+// the path's queue.
+static uint32_t g12q_k2_wait(const struct tt_Context* node, const struct large_order* order) {
+#if TT_G12Q
+    if ((node->large.g12e_off & G12Q_OFF) == 0 && order->srtt > TT_G12E_K2_GAP) {
+        return order->srtt;
+    }
+#else
+    UNUSED(node);
+    UNUSED(order);
+#endif
+    return TT_G12E_K2_GAP;
+}
+
 // K2, for large_resend_due(): on an ADAPTIVE link a unit already resent is answered (1) unless a resend went within
 // TT_G12E_K2_GAP (0) - the reader asks at its own 10 ms cadence, and the ACKNACKs one event draws (several within a
-// millisecond) are one request. Counted either way (k2_resends, resend_held). -1: K2 does not apply.
+// millisecond) are one request - or, with g12q, within the reader's repair round trip (g12q_k2_wait(); counted in
+// g12q_held as well). Counted either way (k2_resends, resend_held). -1: K2 does not apply.
 static int g12e_resend_due(struct tt_Context* node, const struct large_order* order,
                            const struct tt_LargeRepair* slot) {
     if (!order->adaptive || (node->large.g12e_off & G12E_K2_OFF) != 0) {
         return -1;
     }
-    if ((uint32_t)(tt_get_ns() >> LARGE_REPAIR_SHIFT) - slot->resent_at >= TT_G12E_K2_GAP) {
+    uint32_t age = (uint32_t)(tt_get_ns() >> LARGE_REPAIR_SHIFT) - slot->resent_at;
+    if (age >= g12q_k2_wait(node, order)) {
         node->large.k2_resends++;
         return 1;
     }
+    node->large.g12q_held += age >= TT_G12E_K2_GAP ? 1U : 0U; // held by g12q alone
     node->large.resend_held++;
     return 0;
 }
@@ -14966,7 +15000,21 @@ static bool large_k3_stalled(struct tt_Context* node, const struct tt_Publisher*
         return false;
     }
     uint32_t rtprop = (uint32_t)(ap_rtprop_ns(&rate->ap) >> LARGE_REPAIR_SHIFT);
-    return (uint32_t)(tt_get_ns() >> LARGE_REPAIR_SHIFT) - slot->first_at >= rtprop;
+    uint32_t age = (uint32_t)(tt_get_ns() >> LARGE_REPAIR_SHIFT) - slot->first_at;
+#if TT_G12Q
+    // g12q: stalled only once the reader's repair round trip has passed too - before that the first resend may still
+    // be in the path's queue. The srtt is the ACKNACK's being answered (tt_LargeState.acknack_order); none, RTprop
+    // alone.
+    const struct large_order* order = node->large.acknack_order;
+    if ((node->large.g12e_off & G12Q_OFF) == 0 && order != NULL && order->srtt > rtprop) {
+        if (age >= rtprop && age < order->srtt) {
+            node->large.g12q_held++; // K3's copies held by g12q alone
+            return false;
+        }
+        return age >= order->srtt;
+    }
+#endif
+    return age >= rtprop;
 }
 #endif
 
@@ -31453,7 +31501,8 @@ static tt_ret_t node_destroy_locked(struct tt_Context* node) {
         " k1_free_bytes=%lu k1_free_datagrams=%lu k2_resends=%lu k2_reasks=%lu k3_data_copies=%lu k3_nack_copies=%lu"
         " g12f_a_ungated=%lu g12f_b_chases=%lu g12f_c4_resends=%lu g12g_a1_unheld=%lu g12g_a2_trains=%lu"
         " g12h_a_seeds=%lu g12i_f1_answers=%lu g12j_tail_probes=%lu g12k_s1_held=%lu g12k_s1_adopted=%lu"
-        " g12k_s1_expired=%lu g12k_s1_busy=%lu g12k_unsent_not_sent=%lu g12k_unsent_paced=%lu g12k_unsent_dropped=%lu",
+        " g12k_s1_expired=%lu g12k_s1_busy=%lu g12k_unsent_not_sent=%lu g12k_unsent_paced=%lu g12k_unsent_dropped=%lu"
+        " g12q_held=%lu",
         node->id, (unsigned long)node->large.published, (unsigned long)node->large.reassembled,
         (unsigned long)node->large.abandoned, (unsigned long)node->large.no_buffer, (unsigned long)node->large.dropped,
         (unsigned long)node->large.duplicate, (unsigned long)node->large.tail_abandoned,
@@ -31471,7 +31520,8 @@ static tt_ret_t node_destroy_locked(struct tt_Context* node) {
         (unsigned long)node->large.g12j_tail_probes, (unsigned long)node->large.g12k_s1_held,
         (unsigned long)node->large.g12k_s1_adopted, (unsigned long)node->large.g12k_s1_expired,
         (unsigned long)node->large.g12k_s1_busy, (unsigned long)node->large.g12k_unsent_not_sent,
-        (unsigned long)node->large.g12k_unsent_paced, (unsigned long)node->large.g12k_unsent_dropped);
+        (unsigned long)node->large.g12k_unsent_paced, (unsigned long)node->large.g12k_unsent_dropped,
+        (unsigned long)node->large.g12q_held);
     // g12m (research, WIRE_AB_2026-12-05.md section 68): per ADAPTIVE link, the drop-guard repair-share trips T left
     // out and the guard cuts F held - in the log, which the rig's harness bench (its own large_sample_bench.c) does not
     // replace.
