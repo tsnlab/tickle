@@ -809,7 +809,7 @@ static void create_adaptive_on(uint8_t profile, uint8_t rate_control, uint8_t fr
     test_mock_send_hook = capture;
     // The tests before ab/wire-fp-echo-g12e see the behaviour they were written for; its own switch them back on.
     node.large.g12e_off = G12E_K1_OFF | G12E_K2_OFF | G12E_K3_OFF | G12F_A_OFF | G12F_B_OFF | G12G_A1_OFF |
-                          G12G_A2_OFF | G12H_A_OFF | G12I_F1_OFF | G12J_P_OFF | G12Q_OFF;
+                          G12G_A2_OFF | G12H_A_OFF | G12I_F1_OFF | G12J_P_OFF | G12Q_OFF | G12R_OFF;
 }
 
 static void create_adaptive_with(uint8_t rate_control, uint8_t fragmentation) {
@@ -3308,7 +3308,9 @@ struct g12h_arm {
 static struct g12h_run g12h_two_samples(struct g12h_arm arm) {
     struct g12h_run run = {0};
     create_adaptive(tt_RATE_CONTROL_ADAPTIVE);
-    node.large.g12e_off = G12E_K2_OFF | G12E_K3_OFF | G12F_A_OFF | G12F_B_OFF | G12G_A2_OFF | arm.off;
+    // g12r off: sample 1 follows the idle of the test's clock, and the cap would wait for reports the test does not
+    // send
+    node.large.g12e_off = G12E_K2_OFF | G12E_K3_OFF | G12F_A_OFF | G12F_B_OFF | G12G_A2_OFF | G12R_OFF | arm.off;
     sample_len = 128U * 1024U;
     node.rate[0].ap.m_last_rx_bps = arm.early ? arm.rx_bps : 0U;
     publish_and_send();
@@ -3665,6 +3667,140 @@ static void test_g12m_switches_follow_the_off_bits(void) {
 }
 #endif
 
+#if TT_G12R
+// g12r (WIRE_AB_2026-12-05.md sections 94 / 95): a CRUISE pacer at 30 Mbit/s on a 41 ms path, every unit sent answered,
+// whose last data datagram left at `now`; the readers' repair srtt 100 ms.
+static void g12r_idle_pacer(struct ap_pacer* ap, uint64_t now, bool on) {
+    measure_cruise(ap, now, 30U * MBIT, 30U * MBIT);
+    ap->g12r = on;
+    ap->g12r_srtt_ns = 100U * MS_NS;
+    ap->units_sent = 500U;
+    ap->held_units = 500U;
+    ap->mark_units = 500U;
+    ap->delivered = 500ULL * 1538ULL;
+    ap->round_delivered = ap->delivered;
+    ap->g12r_last_data_ns = now;
+}
+
+// The cap in units of a rate on the 41 ms path, 1538-byte units.
+static uint32_t g12r_cap_of(uint64_t rate_bps) {
+    return (uint32_t)(((rate_bps / 8U) * (41U * MS_NS) / tt_SECOND) / 1538U);
+}
+
+// Mutants: the idle from the last original only (a repair not data); max(RTprop, srtt) as RTprop alone or as srtt
+// alone; the rate not lowered to the last sample; the cap from BtlBw x 2 RTprop; the cap kept past its round, or ended
+// by a report that ends no round; no expiry.
+static void test_g12r_caps_the_first_train_after_an_idle(void) {
+    struct ap_pacer ap;
+    uint64_t now = 20U * tt_SECOND;
+    uint64_t t = now + (500U * MS_NS);
+    uint32_t cap = g12r_cap_of(30U * MBIT); // 99 units
+    // an idle of 500 ms, over max(RTprop 41 ms, srtt 100 ms): the train's first original begins the cap
+    g12r_idle_pacer(&ap, now, true);
+    ap_note_data_sent(&ap, t, 1538U, 1U);
+    ap_g12r_note_original(&ap, t);
+    EXPECT_EQ_U64(1, ap.g12r_restart_caps);
+    EXPECT_EQ_U64(cap, ap.g12r_cap_units);
+    EXPECT_EQ_U64(cap - 1U, ap_g12r_room(&ap, t));
+    EXPECT_EQ_U64(30U * MBIT, ap_rate_bps(&ap));
+    EXPECT_EQ_U64(t, ap.round_start_ns); // the round begins with the train
+    // full: nothing more goes until a report frees room
+    ap.units_sent += cap - 1U;
+    EXPECT_EQ_U64(0, ap_g12r_room(&ap, t + MS_NS));
+    // a report of 10 units, too soon and too small for a round's end: room for those 10
+    ap_on_feedback(&ap, t + (5U * MS_NS), 510U, 510U);
+    EXPECT_EQ_U64(cap, ap.g12r_cap_units);
+    EXPECT_EQ_U64(10, ap_g12r_room(&ap, t + (5U * MS_NS)));
+    // a report past RTprop with a sample's worth delivered ends the round begun with the train: the cap is over
+    ap_on_feedback(&ap, t + (50U * MS_NS), 560U, 560U);
+    EXPECT_EQ_U64(0, ap.g12r_cap_units);
+    EXPECT_EQ_U64(UINT32_MAX, ap_g12r_room(&ap, t + (50U * MS_NS)));
+    // the last delivery-rate sample under BtlBw: the rate and the cap are its
+    g12r_idle_pacer(&ap, now, true);
+    ap.g12r_last_bps = 20U * MBIT;
+    ap_g12r_note_original(&ap, t);
+    EXPECT_EQ_U64(20U * MBIT, ap_rate_bps(&ap));
+    EXPECT_EQ_U64(g12r_cap_of(20U * MBIT), ap.g12r_cap_units);
+    // ... and above it: BtlBw
+    g12r_idle_pacer(&ap, now, true);
+    ap.g12r_last_bps = 40U * MBIT;
+    ap_g12r_note_original(&ap, t);
+    EXPECT_EQ_U64(cap, ap.g12r_cap_units);
+    // a cap no report ends lets go after AP_STALL_NS
+    EXPECT_EQ_U64(cap, ap_g12r_room(&ap, t + AP_STALL_NS - 1U));
+    EXPECT_EQ_U64(UINT32_MAX, ap_g12r_room(&ap, t + AP_STALL_NS));
+    // an idle of srtt (100 ms) or less: no cap
+    g12r_idle_pacer(&ap, now, true);
+    ap_g12r_note_original(&ap, now + (100U * MS_NS));
+    EXPECT_EQ_U64(0, ap.g12r_restart_caps);
+    EXPECT_EQ_U64(UINT32_MAX, ap_g12r_room(&ap, now + (100U * MS_NS)));
+    // srtt under RTprop: RTprop is the bar - 41 ms no cap, 42 ms a cap
+    g12r_idle_pacer(&ap, now, true);
+    ap.g12r_srtt_ns = 0;
+    ap_g12r_note_original(&ap, now + (41U * MS_NS));
+    EXPECT_EQ_U64(0, ap.g12r_restart_caps);
+    ap_g12r_note_original(&ap, now + (83U * MS_NS));
+    EXPECT_EQ_U64(1, ap.g12r_restart_caps);
+    // a repair is data: an original 500 ms after the last but 50 ms after a repair is no new train
+    g12r_idle_pacer(&ap, now, true);
+    ap_g12r_note_repair(&ap, now + (450U * MS_NS));
+    ap_g12r_note_original(&ap, t);
+    EXPECT_EQ_U64(0, ap.g12r_restart_caps);
+    // off, a believed prior (ANCHOR), or no BtlBw: no cap
+    g12r_idle_pacer(&ap, now, false);
+    ap_g12r_note_original(&ap, t);
+    EXPECT_EQ_U64(0, ap.g12r_restart_caps);
+    g12r_idle_pacer(&ap, now, true);
+    ap.state = AP_ANCHOR;
+    ap_g12r_note_original(&ap, t);
+    EXPECT_EQ_U64(0, ap.g12r_restart_caps);
+    g12r_idle_pacer(&ap, now, true);
+    ap_filter_reset(&ap.bw, 0, ap.rounds);
+    ap_g12r_note_original(&ap, t);
+    EXPECT_EQ_U64(0, ap.g12r_restart_caps);
+    // the sample a cap starts from: a full round's, not an idle or application-limited one's
+    struct ap_round full = {.sample_bps = 25U * MBIT};
+    struct ap_round limited = {.sample_bps = 1U * MBIT, .app_limited = true};
+    struct ap_round idle = {.sample_bps = 1U * MBIT, .idle = true};
+    ap_g12r_round_end(&ap, &full);
+    ap_g12r_round_end(&ap, &limited);
+    ap_g12r_round_end(&ap, &idle);
+    EXPECT_EQ_U64(25U * MBIT, ap.g12r_last_bps);
+}
+
+// g12r's switch and the srtt reach the link's estimator at a reader's report; the switch unless its off bit is set.
+static void g12r_report(uint32_t off, bool* on, uint64_t* srtt) {
+    create_adaptive(tt_RATE_CONTROL_ADAPTIVE);
+    node.large.g12e_off = off;
+    sample_len = 128U * 1024U;
+    publish_and_send();
+    struct tt_PeerAck* ack = find_peer_ack(&pub, PEER_ID, PEER_ENTITY);
+    EXPECT_TRUE(ack != NULL);
+    EXPECT_TRUE(!node.rate[0].ap.g12r); // nothing switched before a report
+    if (ack != NULL) {
+        ack->repair_srtt_ns = 77U * MS_NS;
+        rate_acknack(&node, PEER_IP, PEER_ID, ack, ack->train_seq + 1U, ack->train_seq + 1U, 0U);
+    }
+    *on = node.rate[0].ap.g12r;
+    *srtt = node.rate[0].ap.g12r_srtt_ns;
+    destroy_adaptive();
+}
+
+static void test_g12r_switch_follows_its_off_bit(void) {
+    bool on = false;
+    uint64_t srtt = 0;
+    g12r_report(0, &on, &srtt);
+    EXPECT_TRUE(on);
+    EXPECT_EQ_U64(77U * MS_NS, srtt);
+    g12r_report(G12R_OFF, &on, &srtt);
+    EXPECT_TRUE(!on);
+    // the bit touches no other switch
+    EXPECT_EQ_U64(0, G12R_OFF & (G12E_K1_OFF | G12E_K2_OFF | G12E_K3_OFF | G12F_A_OFF | G12F_B_OFF | G12G_A1_OFF |
+                                 G12G_A2_OFF | G12H_A_OFF | G12I_F1_OFF | G12J_P_OFF | G12K_S1_OFF | G12M_T_OFF |
+                                 G12M_F_OFF | G12Q_OFF | 2048U | 4096U | 32768U | 65536U | 131072U));
+}
+#endif
+
 int main(void) {
     tt_current_log_level = TT_LOG_NONE;
     test_first_sample_sets_the_rate();
@@ -3770,6 +3906,10 @@ int main(void) {
 #endif
 #if TT_G12M_T || TT_G12M_F
     test_g12m_switches_follow_the_off_bits();
+#endif
+#if TT_G12R
+    test_g12r_caps_the_first_train_after_an_idle();
+    test_g12r_switch_follows_its_off_bit();
 #endif
     if (test_failures != 0) {
         printf("test_train: %d check(s) failed\n", test_failures);

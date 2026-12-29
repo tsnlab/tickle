@@ -221,6 +221,17 @@ _Static_assert((uint16_t)(G12M_T_OFF | G12M_F_OFF) == (G12M_T_OFF | G12M_F_OFF),
 #define TT_G12Q 1
 #endif
 #define G12Q_OFF 262144U // tt_LargeState.g12e_off
+// ab/wire-fp-echo-g12r (research; WIRE_AB_2026-12-05.md sections 94 / 95), on top of g12q, ADAPTIVE links only, no
+// wire change: the first train after an idle longer than max(RTprop, srtt) is paced at min(BtlBw, the last
+// delivery-rate sample) and holds at most that rate x RTprop in flight until a round that began with it has ended
+// (pacing_adaptive.h ap_g12r_note_original() / ap_g12r_room(); the send cursor waits in large_paced_count()). On P6's
+// step to 4 Mbit/s the restart sent 90-331 units at the remembered 30 Mbit/s before its first round ended, and most of
+// the dip sample's 61-213 lost originals were in that burst. Off bit 524288.
+#ifndef TT_G12R
+#define TT_G12R 1
+#endif
+#define G12R_OFF 524288U                     // tt_LargeState.g12e_off
+#define G12R_POLL_NS (1ULL * tt_MILLISECOND) // a capped send cursor looks again this soon (a report frees room)
 #endif
 _Static_assert(offsetof(struct tt_Context, rx_buffer) % 8 == 0, "rx_buffer not 8-aligned in tt_Context");
 // What that 8-alignment is for (tickle.h, tt_Context.rx_buffer): a DATA alone in its datagram has its payload at 4 mod
@@ -4113,7 +4124,10 @@ static void g12m_sync(const struct tt_Context* node, struct tt_RateControl* rate
 #if TT_G12M_F
     rate->ap.g12m_f = (node->large.g12e_off & G12M_F_OFF) == 0;
 #endif
-#if !TT_G12M_T && !TT_G12M_F
+#if TT_G12R
+    rate->ap.g12r = (node->large.g12e_off & G12R_OFF) == 0; // g12r, in the same place
+#endif
+#if !TT_G12M_T && !TT_G12M_F && !TT_G12R
     UNUSED(node);
     UNUSED(rate);
 #endif
@@ -4131,6 +4145,7 @@ static void rate_sync(struct tt_Context* node, uint8_t link) {
 // A datagram of `wire` bytes on the wire left on an adaptive link at `now`.
 static void rate_note_send(struct tt_Context* node, uint8_t link, uint64_t now, uint32_t wire) {
     struct tt_RateControl* rate = &node->rate[link];
+    bool original = false;
     if (wire >= rate->unit_wire / 2U) { // a data datagram: the HEARTBEATs and ACKNACKs are not
         if (rate->repair_next) {
             rate->repair_next = false; // pace_repair_allowed() just let one go: a repair is not a new unit
@@ -4139,9 +4154,21 @@ static void rate_note_send(struct tt_Context* node, uint8_t link, uint64_t now, 
             // time is a round trip sample's start.
             uint32_t units = (wire + (rate->unit_wire / 2U)) / rate->unit_wire;
             ap_note_data_sent(&rate->ap, now, wire, units);
+            original = true;
         }
+#if tt_LARGE_SAMPLES && TT_G12R
+        if (!original) {
+            ap_g12r_note_repair(&rate->ap, now);
+        }
+#endif
     }
     ap_note_send(&rate->ap, now, wire, false);
+#if tt_LARGE_SAMPLES && TT_G12R
+    if (original) {
+        ap_g12r_note_original(&rate->ap, now); // after the idle restart, which it narrows
+    }
+#endif
+    (void)original;
     rate_sync(node, link);
 }
 
@@ -4225,6 +4252,9 @@ static void rate_acknack(struct tt_Context* node, uint32_t ip, uint8_t source, s
         return;
     }
     g12m_sync(node, rate);
+#if TT_G12R
+    rate->ap.g12r_srtt_ns = ack->repair_srtt_ns; // g12r: the idle a train's cap needs
+#endif
     uint64_t now = tt_get_ns();
     if (source < tt_MAX_CONTEXT_IDS) {
         ap_note_announce_rtt(&rate->ap, node->announce_rtt_ns[source]); // the idle path: a floor for RTprop
@@ -13815,6 +13845,21 @@ static uint32_t large_paced_count(struct tt_Context* node, struct tt_Publisher* 
     if (__builtin_expect(adaptive->adaptive, 0)) {
         rate_arm_solicit(node, pub, adaptive, tt_get_ns());
     }
+#if TT_G12R
+    if (__builtin_expect(adaptive->adaptive, 0)) {
+        // g12r: the first train after an idle holds at most its cap in flight until its first round has ended
+        uint32_t room = ap_g12r_room(&adaptive->ap, tt_get_ns());
+        if (room == 0) {
+            cursor->pace_at_ns = tt_get_ns() + G12R_POLL_NS;
+            if (!large_encode_through(pub, record, record->cdr_len)) {
+                cursor->pace_at_ns = 0;
+                *failed = true;
+            }
+            return 0;
+        }
+        want = want < room ? want : room;
+    }
+#endif
     uint32_t fit = pace_units(node, &cursor->dests[cursor->next_dest], len, want, &cursor->pace_at_ns);
     if (fit == 0 && !large_encode_through(pub, record, record->cdr_len)) {
         cursor->pace_at_ns = 0;
@@ -31531,6 +31576,8 @@ static tt_ret_t node_destroy_locked(struct tt_Context* node) {
                         (unsigned)link, (unsigned)node->rate[link].ap.g12m_t, (unsigned)node->rate[link].ap.g12m_f,
                         (unsigned long)node->rate[link].ap.g12m_tail_skips,
                         (unsigned long)node->rate[link].ap.g12m_floor_holds);
+            TT_LOG_INFO("Node %u link %u g12r: g12r=%u g12r_restart_caps=%lu", node->id, (unsigned)link,
+                        (unsigned)node->rate[link].ap.g12r, (unsigned long)node->rate[link].ap.g12r_restart_caps);
         }
     }
     large_release_assemblies(node); // every sample still being put together: its buffer back to the caller

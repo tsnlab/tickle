@@ -306,6 +306,17 @@ struct ap_pacer {
     bool g12m_f;
     uint64_t g12m_tail_skips;
     uint64_t g12m_floor_holds;
+    // g12r (research, WIRE_AB_2026-12-05.md section 94), switched on by the caller (tickle.c g12m_sync()): the first
+    // train after an idle longer than max(RTprop, srtt) is paced at min(BtlBw, the last delivery-rate sample) and holds
+    // at most that rate x RTprop in flight until a round that began with it has ended (ap_g12r_note_original(),
+    // ap_g12r_room()). srtt is the readers' repair round trip as the link's latest report gave it.
+    bool g12r;
+    uint64_t g12r_srtt_ns;  // the latest report's repair srtt (0: none)
+    uint64_t g12r_last_bps; // the last round's delivery rate that was neither idle nor application-limited (0: none)
+    uint64_t g12r_last_data_ns; // when a data datagram (an original or a repair) last left (0: never)
+    uint64_t g12r_from_ns;      // when the running cap began
+    uint32_t g12r_cap_units;    // the units in flight the cap allows (0: no cap)
+    uint64_t g12r_restart_caps; // counter: caps begun
 #endif
     uint64_t m_hb_until_ns;   // ... allowed over the receiver queue target until then: the sample has gone and a round
                               // trip more
@@ -708,6 +719,53 @@ static inline void ap_note_unit_sent(struct ap_pacer* ctl, uint64_t now) {
     ctl->units_sent++;
 }
 
+#if defined(tt_LARGE_SAMPLES) && tt_LARGE_SAMPLES
+#define AP_G12R_MIN_UNITS 2U // g12r: the least a cap lets be in flight
+
+// g12r (research, WIRE_AB_2026-12-05.md section 94): an original data datagram leaves at `now`. After an idle longer
+// than max(RTprop, srtt) - no data datagram at all - it is the first of a new train: the rate goes no higher than
+// min(BtlBw, the last delivery-rate sample), and the train holds at most that rate x RTprop in flight
+// (ap_g12r_room()) until a round that began here has ended. On P6's step to 4 Mbit/s the idle restart sent 90-331
+// units at the remembered 30 Mbit/s in its first round (97-121 ms, the reports held by the queue it built), and 69-98 %
+// of the dip sample's lost originals were in that round in 20 of 24 runs (section 95's offline check). The round is
+// begun again here, so the first round's sample is the new train's.
+static inline void ap_g12r_note_original(struct ap_pacer* ctl, uint64_t now) {
+    uint64_t last = ctl->g12r_last_data_ns;
+    ctl->g12r_last_data_ns = now;
+    if (!ctl->g12r || last == 0 || ctl->state == AP_ANCHOR || ctl->unit_bytes == 0) {
+        return;
+    }
+    uint64_t bandwidth = ap_btlbw_bps(ctl);
+    uint64_t rtprop = ap_rtprop_ns(ctl);
+    if (bandwidth == 0 || now - last <= ap_max_u64(rtprop, ctl->g12r_srtt_ns)) {
+        return;
+    }
+    uint64_t rate = ctl->g12r_last_bps != 0 ? ap_min_u64(bandwidth, ctl->g12r_last_bps) : bandwidth;
+    ctl->rate_bps = ap_min_u64(ctl->rate_bps, rate);
+    uint64_t units = ((rate / AP_BITS_PER_BYTE) * rtprop / AP_NS_PER_SECOND) / ctl->unit_bytes;
+    ctl->g12r_cap_units = (uint32_t)ap_max_u64(ap_min_u64(units, UINT32_MAX), AP_G12R_MIN_UNITS);
+    ctl->g12r_from_ns = now;
+    ap_round_begin(ctl, now);
+    ctl->g12r_restart_caps++;
+}
+
+// g12r: a repair's data datagram left at `now` (data, for the idle that ap_g12r_note_original() measures).
+static inline void ap_g12r_note_repair(struct ap_pacer* ctl, uint64_t now) {
+    ctl->g12r_last_data_ns = now;
+}
+
+// g12r: how many more units the running cap lets go now; UINT32_MAX with no cap. A cap with no report for AP_STALL_NS
+// lets go: the path is the stall check's then.
+static inline uint32_t ap_g12r_room(const struct ap_pacer* ctl, uint64_t now) {
+    if (ctl->g12r_cap_units == 0 || now - ctl->g12r_from_ns >= AP_STALL_NS) {
+        return UINT32_MAX;
+    }
+    uint64_t in_flight = ctl->units_sent > ctl->held_units ? ctl->units_sent - ctl->held_units : 0;
+    return in_flight >= ctl->g12r_cap_units ? 0U : (uint32_t)(ctl->g12r_cap_units - in_flight);
+}
+
+#endif
+
 // One finished round, as the estimator reads it.
 struct ap_round {
     uint64_t sample_bps; // delivered over the round, bits per second
@@ -716,6 +774,18 @@ struct ap_round {
     bool big;            // it delivered a whole sample at once: AP_BIG_ROUND_BYTES or more
     bool quiet;          // it held a quiet stretch: more than AP_MAX_ROUND_RTTS round trips
 };
+
+#if defined(tt_LARGE_SAMPLES) && tt_LARGE_SAMPLES
+// g12r, at a round's end: the delivery-rate sample a cap starts from, and the cap's end - a round that began with it.
+static inline void ap_g12r_round_end(struct ap_pacer* ctl, const struct ap_round* round) {
+    if (!round->idle && !round->app_limited && round->sample_bps != 0) {
+        ctl->g12r_last_bps = round->sample_bps;
+    }
+    if (ctl->g12r_cap_units != 0 && ctl->round_start_ns >= ctl->g12r_from_ns) {
+        ctl->g12r_cap_units = 0;
+    }
+}
+#endif
 
 #if defined(tt_LARGE_SAMPLES) && tt_LARGE_SAMPLES
 // g12m T (research, WIRE_AB_2026-12-05.md section 68): whether the drop guard's repair share counts this round. The
@@ -1406,6 +1476,9 @@ static inline void ap_end_round(struct ap_pacer* ctl, uint64_t now) {
                        round.sample_bps * AP_PERCENT >= ctl->rate_bps * AP_MEASURE_KEEP_PCT;
         ctl->m_quiet_rounds = kept_up ? ctl->m_quiet_rounds + 1U : 0U;
     }
+#if defined(tt_LARGE_SAMPLES) && tt_LARGE_SAMPLES
+    ap_g12r_round_end(ctl, &round); // g12r
+#endif
     uint64_t bandwidth = ap_btlbw_bps(ctl);
     ctl->samples++;
     bool quiet = round.quiet; // a gap between samples
