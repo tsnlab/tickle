@@ -1627,3 +1627,18 @@ Tests (g12r, test_train.c):
   - The sample a cap starts from is a full round's, not an idle or application-limited round's.
 - `test_g12r_switch_follows_its_off_bit`: the switch and the srtt reach the link's estimator at a report; `G12R_OFF` switches it off and touches no other bit.
 - The tests before g12r run with g12r off (`create_adaptive()`, and g12h A's, whose second sample follows an idle with no report sent).
+
+**g12s, K2 and K3 wait for the repair timeout** (research, ab/wire-fp-echo-g12s on g12r `d1df23c7`; ADAPTIVE links only; no wire change; `tickle.c`; compile-time `TT_G12S`, default 1 in this branch; runtime bit `G12S_OFF` 1048576; counter `g12s_held` in the node's large log line). The diag94 runs on P6 (WIRE_AB_2026-12-05.md section 96) measured the dip. Successive copies of a lost unit passed the tap a median 242 ms apart (p90 313), the 4 Mbit/s queue's delay. Meanwhile the reader's repair srtt, which g12q waits, was a median 144 ms, and the repair timeout (RACK's 2 x srtt, `large_order.timeout`) a median 288 ms. About two thirds of the 130 leftover copies were K2's single answers, one third K3's sets. In two of the three dips over 3 s the srtt stayed at 18-34 ms throughout: no repair was timed. g12s: K2 answers a request for a unit already resent, and K3 counts a resend stalled, only once `large_order.g12s_wait` has passed as well (`g12s_wait_of()`, set by `large_order_adaptive()`). That wait is the repair timeout. Where the srtt has not moved for longer than its own value (`tt_PeerAck.g12s_srtt_at`, set where a repair is timed in `large_order_arrived()`), it is the link's newest round trip sample instead (`ap_pacer.recent_rtt`; with none, the timeout). It is never shorter than g12q's wait. Requests and K3 copy sets held only because of it are counted in `g12s_held`; g12q's own holds stay in `g12q_held`.
+
+Tests (g12s, test_train.c):
+- `test_g12s_wait_is_the_repair_timeout_or_the_newest_round_trip`:
+  - srtt 100 ms moved half an srtt ago: the 200 ms timeout;
+  - not moved for longer than the srtt: the newest round trip (300 ms); stale with no sample: the timeout;
+  - switched off, or no srtt: none.
+- `test_g12s_k2_waits_for_the_repair_timeout` (a request every 10 ms):
+  - fresh srtt: answered at 200 ms; the holds at 100-190 ms in `g12s_held`, those at 10-90 ms in `g12q_held`;
+  - stale srtt: answered at 300 ms;
+  - switched off: g12q's 100 ms.
+- `test_g12s_k3_waits_for_the_repair_timeout`: srtt 100 ms, wait 200 ms - not stalled at 150 ms (counted in `g12s_held`, not `g12q_held`), stalled with no g12s wait, and stalled at 210 ms.
+- The repair tests before g12s run with g12s off: their srtt is set by hand, never timed, so stale to g12s.
+

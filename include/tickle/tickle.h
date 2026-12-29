@@ -759,6 +759,7 @@ struct tt_LargeState {
     // ab/wire-fp-echo-g12q (research, tickle.c TT_G12Q): K2 answers and K3 copy sets held only because the reader's
     // repair round trip had not passed since the unit's last (K2) or first (K3) resend.
     uint64_t g12q_held;
+    uint64_t g12s_held; // g12s (research): K2 requests and K3 copy sets held by the repair timeout alone
     uint8_t g12k_s1_parked;
     // C4 is off unless switched on: bit 1 (G12F_C4_ON, tickle.c), set by a build with TT_G12F_C4_DEFAULT=1 at context
     // creation or by the application (large_sample_bench.c: TT_G12F_C4=1).
@@ -3346,6 +3347,7 @@ struct tt_PeerAck {
     // large unit's one resend to the first ACKNACK of this reader's that showed it arrived. 0: none timed yet.
     uint32_t repair_srtt_ns;
     uint32_t repair_rttvar_ns;
+    uint32_t g12s_srtt_at; // g12s (research): when repair_srtt_ns last moved (tt_get_ns() >> 10; 0: never)
     // RFC 8985's RACK.rtt to this reader: the round trip of the most recently resent repair (the latest serial, Karn:
     // resent once) shown arrived, and that serial; repair_min_rtt_ns the least such round trip seen (reo_wnd's
     // min_RTT). 0: none timed yet.
