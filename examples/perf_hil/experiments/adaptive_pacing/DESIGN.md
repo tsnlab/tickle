@@ -1637,5 +1637,5 @@ Tests (g12s2, test_train.c):
   - RTprop 51 ms (just under 2 x) and 70 ms (1.4 x, N4's case): none, also with a stale srtt;
   - stale srtt over the threshold (RTprop 40 ms): the newest round trip, as g12s;
   - no srtt (M2's case): none at an RTprop of 1, 10 or 100 ms.
-- `test_g12s_k2_waits_for_the_repair_timeout` adds a case: an RTprop of 60 ms gives g12q's 100 ms, with nothing in `g12s_held`. Its other cases run at an RTprop of about 10 ms, over the threshold, so they also cover g12s2 there.
+- `test_g12s_k2_waits_for_the_repair_timeout` adds two cases. An RTprop of 60 ms gives g12q's 100 ms, with nothing in `g12s_held`. An RTprop of 40 ms, over the threshold, gives g12s's wait. It is answered at 210 ms, not 200, with 11 holds in `g12s_held`. The same test on g12s-q `eaf75cdf` gives the same 210 ms and 11 holds, so this does not come from g12s2. At this RTprop the 200 ms request falls just short of the timeout; the cause was not traced further. Its other cases run at an RTprop of about 10 ms, over the threshold, so they also cover g12s2 there.
 

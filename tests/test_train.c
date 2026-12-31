@@ -3765,6 +3765,10 @@ static void test_g12s_k2_waits_for_the_repair_timeout(void) {
     // g12s2: an srtt of 100 ms is under 2 x a 60 ms RTprop - no queue on the path: g12q's srtt, nothing held by g12s
     g12s_k2_case(0, false, 60U, 100U, &s_held, &q_held);
     EXPECT_EQ_U64(0, s_held);
+    // 2 x 40 ms is under the srtt: g12s's wait. Answered at 210 ms, not 200, the same on g12s-q eaf75cdf (not g12s2's):
+    // the 200 ms request still falls just short of the timeout at this RTprop.
+    g12s_k2_case(0, false, 40U, 210U, &s_held, &q_held);
+    EXPECT_EQ_U64(11, s_held);
 }
 
 // g12s2 (g12s_wait_of(), WIRE_AB_2026-12-05.md section 117): g12s's wait only where the srtt is at least 2 x the link's
