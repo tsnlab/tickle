@@ -1629,3 +1629,13 @@ Tests (g12s, test_train.c):
 - `test_g12s_k3_waits_for_the_repair_timeout`: srtt 100 ms, wait 200 ms - not stalled at 150 ms (counted in `g12s_held`, not `g12q_held`), stalled with no g12s wait, and stalled at 210 ms.
 - The repair tests before g12s run with g12s off: their srtt is set by hand, never timed, so stale to g12s.
 
+**g12s2, g12s only where the path holds a queue** (research, ab/wire-fp-echo-g12s2 on g12s-q `eaf75cdf`; ADAPTIVE links only; no wire change; `tickle.c`, `g12s_wait_of()` only; no new switch: `TT_G12S` and `G12S_OFF` cover it). A hold trace (WIRE_AB_2026-12-05.md sections 115 and 117) logged the srtt and the link's RTprop (`ap_rtprop_ns()`) at every g12s hold. On N4 the holds came at an srtt / RTprop of 1.3-1.7. There the longer wait mostly delayed a resend that was needed after all, and the tail rose. On P6 they came at about 10 (2-3 in the dip), on S1 at 5.1, all at 2 or more. There it kept the extra copies off the queue. On M2 the srtt was never measured, so g12s did not act. g12s2 therefore gives g12s's wait only where the reader's srtt is at least 2 x the link's RTprop. Below that it returns none, and g12q's wait stands. In the traced runs a threshold of 2 removed 112 of N4's 117 delayed resends and kept 1659 of P6's 1755 saved copies and all 757 of S1's. A threshold of 3 would lose P6's dip and some of S1's.
+
+Tests (g12s2, test_train.c):
+- `test_g12s2_long_wait_only_with_a_queue` (srtt 100 ms, RTprop set as the seed with no sample):
+  - RTprop 10 ms (10 x) and 50 ms (exactly 2 x): the timeout;
+  - RTprop 51 ms (just under 2 x) and 70 ms (1.4 x, N4's case): none, also with a stale srtt;
+  - stale srtt over the threshold (RTprop 40 ms): the newest round trip, as g12s;
+  - no srtt (M2's case): none at an RTprop of 1, 10 or 100 ms.
+- `test_g12s_k2_waits_for_the_repair_timeout` adds a case: an RTprop of 60 ms gives g12q's 100 ms, with nothing in `g12s_held`. Its other cases run at an RTprop of about 10 ms, over the threshold, so they also cover g12s2 there.
+

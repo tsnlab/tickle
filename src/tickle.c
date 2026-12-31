@@ -12763,10 +12763,16 @@ static void large_order_times(const struct tt_PeerAck* ack, struct large_order* 
 #if TT_G12S
 // g12s: K2's and K3's wait to this reader (tt_get_ns() >> 10 units; 0: none): the repair timeout (RACK's 2 x srtt),
 // or, where the srtt has not moved for longer than its own value, the link's newest round trip sample (0 when the
-// pacer has none: the timeout).
+// pacer has none: the timeout). g12s2 (WIRE_AB_2026-12-05.md sections 115 / 117): only where the path holds a queue,
+// the srtt at least twice the link's RTprop - below that g12q's wait stands (0). The hold trace put N4's holds at an
+// srtt / RTprop of 1.3-1.7, where the timeout mostly delayed a resend that was needed after all, and P6's and S1's at 2
+// and over, where it kept the extra copies off the queue. Threshold 2 removes 112 of N4's 117 such delays and keeps
+// 95 % of P6's and all of S1's saved copies.
 static uint32_t g12s_wait_of(const struct tt_Context* node, const struct ap_pacer* pacer, const struct tt_PeerAck* ack,
                              const struct large_order* order) {
-    if ((node->large.g12e_off & G12S_OFF) != 0 || ack->repair_srtt_ns == 0) {
+    const uint64_t queue_x = 2U; // g12s2: srtt >= queue_x x RTprop
+    if ((node->large.g12e_off & G12S_OFF) != 0 || ack->repair_srtt_ns == 0 ||
+        (uint64_t)ack->repair_srtt_ns < queue_x * ap_rtprop_ns(pacer)) {
         return 0;
     }
     uint32_t now = (uint32_t)(tt_get_ns() >> LARGE_REPAIR_SHIFT);
