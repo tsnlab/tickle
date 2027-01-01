@@ -12638,6 +12638,12 @@ struct large_order {
     // g12s: how long K2 and K3 wait since a resend (the same units; 0: g12s does not apply) - the repair timeout, or
     // with a stale srtt the link's newest round trip sample (large_order_adaptive(), g12s_wait_of()).
     uint32_t g12s_wait;
+#ifdef TT_HOLD_TRACE
+    // hold trace (section 118): the link's RTprop when g12s_wait was decided (same units), and the side of g12s2's
+    // threshold it fell on - A srtt >= 2 x RTprop, B below, Z no srtt, O g12s off, - not ADAPTIVE
+    uint32_t ht_rtprop;
+    char ht_side;
+#endif
 };
 
 // The bit positions (from the ACKNACK's seq_no) of its lowest and highest request; false when it names nothing.
@@ -12808,6 +12814,20 @@ static void large_order_adaptive(struct tt_Context* node, const struct tt_Peer* 
 #if TT_G12S
     order->g12s_wait =
         order->adaptive ? g12s_wait_of(node, &node->rate[pace_link(node, target->ip)].ap, ack, order) : 0;
+#ifdef TT_HOLD_TRACE
+    { // g12s3: g12s_wait_of()'s decision - N under G12S_MIN_SAMPLES srtt samples; A over 2 x RTprop on the srtt itself;
+      // M over it only on the newest round trip (a stale srtt, max(srtt, newest)); B under it
+        uint64_t ht_rtprop_ns = ap_rtprop_ns(&node->rate[pace_link(node, target->ip)].ap);
+        order->ht_rtprop = (uint32_t)(ht_rtprop_ns >> LARGE_REPAIR_SHIFT);
+        order->ht_side = !order->adaptive                                     ? '-'
+                         : (node->large.g12e_off & G12S_OFF) != 0             ? 'O'
+                         : ack->repair_srtt_ns == 0                           ? 'Z'
+                         : ack->g12s_srtt_n < G12S_MIN_SAMPLES                ? 'N'
+                         : order->g12s_wait == 0                              ? 'B'
+                         : (uint64_t)ack->repair_srtt_ns >= 2U * ht_rtprop_ns ? 'A'
+                                                                              : 'M';
+    }
+#endif
 #endif
     if (order->adaptive) {
         uint64_t bound = ap_rtprop_ns(&node->rate[pace_link(node, target->ip)].ap) + tt_LARGE_ACK_CHASE_MAX_NS;
@@ -15096,6 +15116,167 @@ static bool large_k3_stalled(struct tt_Context* node, const struct tt_Publisher*
 }
 #endif
 
+#ifdef TT_HOLD_TRACE
+// Diagnostic build only (-DTT_HOLD_TRACE; WIRE_AB_2026-12-05.md section 115): every K2 / K3 decision on a resend to a
+// reader on an ADAPTIVE link, each large sample's seq_nos when it is committed, and each resend sent or deferred by the
+// pacer - in memory while the context runs, written to stderr by tt_Context_destroy(), so the run itself makes no
+// extra system call. Instrumentation only: it reads the counters the decisions already keep (a K2 / K3 outcome is the
+// counter that moved) and recomputes nothing the decision uses. Times tt_get_ns(), the clock large_trace's LAT lines
+// use; waits and ages tt_get_ns() >> LARGE_REPAIR_SHIFT (~us).
+#define HOLDTRACE_EVENTS 262144U
+struct holdtrace_event {
+    uint64_t t_ns;
+    uint32_t seq_no;
+    uint32_t sample; // the record's first seq_no ('P': its datagram count)
+    uint32_t age;    // K2: since the unit's last resend; K3: since its first (UINT32_MAX: no slot)
+    uint32_t base;   // g12q's wait (K2: max(GAP, srtt); K3: max(RTprop, srtt))
+    uint32_t g12s;   // g12s's wait (0: none)
+    uint32_t srtt;
+    uint32_t timeout;
+    uint32_t rtprop;
+    char kind;    // P committed, 2 K2, 3 K3, X resend sent, D resend deferred by the pacer
+    char outcome; // K2: S g12s held, Q g12q held, H held (other), R resent (K2), r / h other rule; K3: S, Q, T stalled,
+                  // F
+    char base_by; // G TT_G12E_K2_GAP, q srtt (K2), p RTprop (K3)
+    char g12s_by; // T repair timeout (2 x srtt), N newest round trip (stale srtt), - none
+    char side;    // g12s2 / g12s3: the order's threshold side (large_order.ht_side; ? no order)
+    uint32_t ortp; // g12s2: the RTprop its g12s wait was decided on (large_order.ht_rtprop)
+};
+static struct holdtrace_event holdtrace[HOLDTRACE_EVENTS];
+static uint32_t holdtrace_n;
+static uint32_t holdtrace_lost;
+static uint64_t holdtrace_k2_resends, holdtrace_resend_held, holdtrace_g12q_held;
+#if TT_G12S
+static uint64_t holdtrace_g12s_held;
+#endif
+
+static struct holdtrace_event* holdtrace_add(char kind, uint32_t seq_no, uint32_t sample) {
+    if (holdtrace_n >= HOLDTRACE_EVENTS) {
+        holdtrace_lost++;
+        return NULL;
+    }
+    struct holdtrace_event* e = &holdtrace[holdtrace_n++];
+    memset(e, 0, sizeof(*e));
+    e->t_ns = tt_get_ns();
+    e->kind = kind;
+    e->seq_no = seq_no;
+    e->sample = sample;
+    e->age = UINT32_MAX;
+    e->outcome = '-';
+    e->base_by = '-';
+    e->g12s_by = '-';
+    return e;
+}
+
+static void holdtrace_snap(const struct tt_Context* node) {
+    holdtrace_k2_resends = node->large.k2_resends;
+    holdtrace_resend_held = node->large.resend_held;
+    holdtrace_g12q_held = node->large.g12q_held;
+#if TT_G12S
+    holdtrace_g12s_held = node->large.g12s_held;
+#endif
+}
+
+static bool holdtrace_g12s_moved(const struct tt_Context* node) {
+#if TT_G12S
+    return node->large.g12s_held != holdtrace_g12s_held;
+#else
+    UNUSED(node);
+    return false;
+#endif
+}
+
+static void holdtrace_order(struct tt_Context* node, const struct tt_Peer* target, struct holdtrace_event* e) {
+    const struct large_order* order = node->large.acknack_order;
+    e->rtprop = (uint32_t)(ap_rtprop_ns(&node->rate[pace_link(node, target->ip)].ap) >> LARGE_REPAIR_SHIFT);
+    e->side = '?';
+    if (order == NULL) {
+        return;
+    }
+#if TT_G12S
+    e->side = order->ht_side;
+    e->ortp = order->ht_rtprop;
+#endif
+    e->srtt = order->srtt;
+    e->timeout = order->timeout;
+#if TT_G12S
+    e->g12s = order->g12s_wait;
+    e->g12s_by = order->g12s_wait == 0 ? '-' : (order->g12s_wait == order->timeout ? 'T' : 'N');
+#endif
+}
+
+#if TT_G12E_K2
+static void holdtrace_k2(struct tt_Context* node, const struct tt_Publisher* pub, const struct tt_LargeRecord* record,
+                         uint32_t seq_no, const struct tt_Peer* target, bool due) {
+    const struct large_order* order = node->large.acknack_order;
+    if (order == NULL || !order->adaptive) {
+        return;
+    }
+    struct holdtrace_event* e = holdtrace_add('2', seq_no, record->seq_no);
+    if (e == NULL) {
+        return;
+    }
+    const struct tt_LargeRepair* slot = large_repair_slot(node, seq_no);
+    if (order->active && large_repair_is(slot, pub, seq_no, target->context_id) && slot->left_out == 0) {
+        e->age = (uint32_t)(e->t_ns >> LARGE_REPAIR_SHIFT) - slot->resent_at;
+    }
+    holdtrace_order(node, target, e);
+    e->base = g12q_k2_wait(node, order);
+    e->base_by = e->base == TT_G12E_K2_GAP ? 'G' : 'q';
+    if (holdtrace_g12s_moved(node)) {
+        e->outcome = 'S';
+    } else if (node->large.g12q_held != holdtrace_g12q_held) {
+        e->outcome = 'Q';
+    } else if (node->large.k2_resends != holdtrace_k2_resends) {
+        e->outcome = 'R';
+    } else if (node->large.resend_held != holdtrace_resend_held) {
+        e->outcome = 'H';
+    } else {
+        e->outcome = due ? 'r' : 'h';
+    }
+}
+#endif
+
+#if TT_G12E_K3
+static void holdtrace_k3(struct tt_Context* node, const struct tt_Publisher* pub, const struct tt_LargeRecord* record,
+                         uint32_t seq_no, const struct tt_Peer* target, bool stalled) {
+    const struct tt_LargeRepair* slot = large_repair_slot(node, seq_no);
+    if (!node->rate[pace_link(node, target->ip)].adaptive || !large_repair_is(slot, pub, seq_no, target->context_id) ||
+        slot->left_out != 0 || slot->resends == 0) {
+        return; // large_k3_stalled() did not apply
+    }
+    struct holdtrace_event* e = holdtrace_add('3', seq_no, record->seq_no);
+    if (e == NULL) {
+        return;
+    }
+    e->age = (uint32_t)(e->t_ns >> LARGE_REPAIR_SHIFT) - slot->first_at;
+    holdtrace_order(node, target, e);
+    e->base = e->rtprop;
+    e->base_by = 'p';
+    if (node->large.acknack_order != NULL && node->large.acknack_order->srtt > e->rtprop) {
+        e->base = node->large.acknack_order->srtt;
+        e->base_by = 'q';
+    }
+    e->outcome = holdtrace_g12s_moved(node)                     ? 'S'
+                 : node->large.g12q_held != holdtrace_g12q_held ? 'Q'
+                 : stalled                                      ? 'T'
+                                                                : 'F';
+}
+#endif
+
+static void holdtrace_dump(const struct tt_Context* node) {
+    for (uint32_t i = 0; i < holdtrace_n; i++) {
+        const struct holdtrace_event* e = &holdtrace[i];
+        fprintf(stderr,
+                "HOLDTRACE t_ns=%llu k=%c o=%c seq=%u s=%u age=%u base=%c%u g12s=%c%u srtt=%u to=%u rtp=%u side=%c "
+                "ortp=%u\n",
+                (unsigned long long)e->t_ns, e->kind, e->outcome, e->seq_no, e->sample, e->age, e->base_by, e->base,
+                e->g12s_by, e->g12s, e->srtt, e->timeout, e->rtprop, e->side ? e->side : '.', e->ortp);
+    }
+    fprintf(stderr, "HOLDTRACE_END node=%u events=%u lost=%u\n", node->id, holdtrace_n, holdtrace_lost);
+}
+#endif
+
 // Resends the one datagram of a large sample a reader asked for, addressed to it, straight from the record's buffer.
 // A datagram not yet sent the first time is left to the send in progress.
 static enum large_resend_result large_resend(struct tt_Context* node, struct tt_Publisher* pub, uint32_t seq_no,
@@ -15137,12 +15318,25 @@ static enum large_resend_result large_resend(struct tt_Context* node, struct tt_
         record->ref_resent = node->large_ref.acknack_serial - 1U; // not taken after all: its datagrams go below
     }
 #endif
+#ifdef TT_HOLD_TRACE
+    holdtrace_snap(node);
+#endif
 #if TT_G12E_K3
     bool stalled = large_k3_stalled(node, pub, seq_no, target);
+#ifdef TT_HOLD_TRACE
+    holdtrace_k3(node, pub, record, seq_no, target, stalled);
+    holdtrace_snap(node);
+#endif
 #endif
     if (!large_resend_due(node, pub, seq_no, target, node->large.acknack_order)) {
+#if defined(TT_HOLD_TRACE) && TT_G12E_K2
+        holdtrace_k2(node, pub, record, seq_no, target, false);
+#endif
         return LARGE_RESEND_SENT; // its last resend is not yet shown lost: on its way, or the reader asks again
     }
+#if defined(TT_HOLD_TRACE) && TT_G12E_K2
+    holdtrace_k2(node, pub, record, seq_no, target, true);
+#endif
     uint32_t length = large_length(index, record->cdr_len);
     uint8_t framing[LARGE_FRAMING_MAX];
     uint32_t skip = 0;
@@ -15152,6 +15346,9 @@ static enum large_resend_result large_resend(struct tt_Context* node, struct tt_
     struct tx_datagram dgram = {framing + skip, framing_length - skip,
                                 record->buffer + tt_LARGE_CDR_OFFSET + large_offset(index), length};
     if (__builtin_expect(node->pacing, 0) && !pace_repair_allowed(node, target, framing_length - skip + length)) {
+#ifdef TT_HOLD_TRACE
+        (void)holdtrace_add('D', seq_no, record->seq_no);
+#endif
         large_defer_refused(node, pub, record, seq_no, target, framing_length - skip + length); // ADAPTIVE: waits
         return LARGE_RESEND_SENT; // not gone: sent when the bucket has room, or left to the reader's next request
     }
@@ -15162,6 +15359,9 @@ static enum large_resend_result large_resend(struct tt_Context* node, struct tt_
         return LARGE_RESEND_SENT;
     }
     large_note_resent(node, pub, record, seq_no, target);
+#ifdef TT_HOLD_TRACE
+    (void)holdtrace_add('X', seq_no, record->seq_no);
+#endif
     if (__builtin_expect(node->pacing, 0)) {
         rate_note_resent(node, target, record, index);
     }
@@ -15341,6 +15541,9 @@ static void large_commit(struct tt_Context* node, struct tt_Publisher* pub, stru
     pub->large[(pub->large_head + pub->large_count) % tt_LARGE_RETAINED] = sample;
     pub->large_count++;
     pub->seq_no += sample.count;
+#ifdef TT_HOLD_TRACE
+    (void)holdtrace_add('P', sample.seq_no, sample.count);
+#endif
     if (!publisher_unmatched(pub)) {
         idle_heartbeat_note_publish(pub, tt_get_ns());
     }
@@ -31572,6 +31775,9 @@ static tt_ret_t node_destroy_locked(struct tt_Context* node) {
     lend_forget_all(node); // before the segment is unmapped: a later release must find nothing to write to
 #endif
 #if tt_LARGE_SAMPLES
+#ifdef TT_HOLD_TRACE
+    holdtrace_dump(node);
+#endif
     TT_LOG_INFO(
         "Node %u large: published=%lu reassembled=%lu abandoned=%lu no_buffer=%lu dropped=%lu duplicate=%lu "
         "tail_abandoned=%lu window_too_small=%lu send_waits=%lu encoded_by_range=%lu encode_failed=%lu "
