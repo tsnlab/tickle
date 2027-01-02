@@ -3675,7 +3675,7 @@ static void test_g12s_wait_is_the_repair_timeout_or_the_newest_round_trip(void) 
     create_adaptive(tt_RATE_CONTROL_ADAPTIVE);
     node.large.g12e_off = G12E_K1_OFF;
     struct ap_pacer* ap = &node.rate[0].ap;
-    struct tt_PeerAck ack = {.repair_srtt_ns = 100U * (uint32_t)MS_NS};
+    struct tt_PeerAck ack = {.repair_srtt_ns = 100U * (uint32_t)MS_NS, .g12s_srtt_n = G12S_MIN_SAMPLES};
     struct large_order order = {.adaptive = true};
     large_order_times(&ack, &order);
     uint32_t now = (uint32_t)(tt_get_ns() >> LARGE_REPAIR_SHIFT);
@@ -3703,8 +3703,8 @@ static void test_g12s_wait_is_the_repair_timeout_or_the_newest_round_trip(void) 
 // held between 100 and 200 ms counted in g12s_held, not g12q_held - then answered. With a stale srtt the newest round
 // trip (300 ms) instead. Switched off: g12q's 100 ms. Mutants: g12s gone; its holds counted as g12q's; the wait not
 // from the last resend.
-static void g12s_k2_case(uint32_t off, bool stale, uint64_t rtprop_ms, uint64_t answer_ms, uint64_t* g12s_held,
-                         uint64_t* g12q_held) {
+static void g12s_k2_case(uint32_t off, bool stale, uint64_t rtprop_ms, uint8_t samples, uint64_t answer_ms,
+                         uint64_t* g12s_held, uint64_t* g12q_held) {
     create_adaptive(tt_RATE_CONTROL_ADAPTIVE);
     if (rtprop_ms != 0) { // g12s2: the link's RTprop is this (the seed, no sample; ap_rtprop_ns())
         for (uint32_t idx = 0; idx < AP_BUCKETS; idx++) {
@@ -3726,6 +3726,7 @@ static void g12s_k2_case(uint32_t off, bool stale, uint64_t rtprop_ms, uint64_t 
     node.rate[0].ap.recent_rtt[0] = 300U * MS_NS;
     node.rate[0].ap.recent_n = 1U;
     ack->repair_srtt_ns = 100U * (uint32_t)MS_NS;
+    ack->g12s_srtt_n = samples; // g12s3: how many round trips the srtt holds
     ack->repair_rack_rtt_ns = 0;
     ack->repair_min_arrived_ns = 0;
     uint32_t unit = first_seq + 30U;
@@ -3755,20 +3756,24 @@ static void g12s_k2_case(uint32_t off, bool stale, uint64_t rtprop_ms, uint64_t 
 static void test_g12s_k2_waits_for_the_repair_timeout(void) {
     uint64_t s_held = 0;
     uint64_t q_held = 0;
-    g12s_k2_case(0, false, 0, 200U, &s_held, &q_held); // fresh srtt: the 200 ms timeout (RTprop about 10 ms: g12s2 too)
-    EXPECT_EQ_U64(10, s_held);                         // 100..190 ms
-    EXPECT_EQ_U64(9, q_held);                          // 10..90 ms (the gap's own first hold not counted)
-    g12s_k2_case(0, true, 0, 300U, &s_held, &q_held);  // stale srtt: the newest round trip, 300 ms
+    g12s_k2_case(0, false, 0, G12S_MIN_SAMPLES, 200U, &s_held,
+                 &q_held);     // fresh srtt: the 200 ms timeout (RTprop about 10 ms: g12s2 too)
+    EXPECT_EQ_U64(10, s_held); // 100..190 ms
+    EXPECT_EQ_U64(9, q_held);  // 10..90 ms (the gap's own first hold not counted)
+    g12s_k2_case(0, true, 0, G12S_MIN_SAMPLES, 300U, &s_held, &q_held); // stale srtt: the newest round trip, 300 ms
     EXPECT_EQ_U64(20, s_held);
-    g12s_k2_case(G12S_OFF, false, 0, 100U, &s_held, &q_held); // off: g12q's srtt
+    g12s_k2_case(G12S_OFF, false, 0, G12S_MIN_SAMPLES, 100U, &s_held, &q_held); // off: g12q's srtt
     EXPECT_EQ_U64(0, s_held);
     // g12s2: an srtt of 100 ms is under 2 x a 60 ms RTprop - no queue on the path: g12q's srtt, nothing held by g12s
-    g12s_k2_case(0, false, 60U, 100U, &s_held, &q_held);
+    g12s_k2_case(0, false, 60U, G12S_MIN_SAMPLES, 100U, &s_held, &q_held);
     EXPECT_EQ_U64(0, s_held);
     // 2 x 40 ms is under the srtt: g12s's wait. Answered at 210 ms, not 200, the same on g12s-q eaf75cdf (not g12s2's):
     // the 200 ms request still falls just short of the timeout at this RTprop.
-    g12s_k2_case(0, false, 40U, 210U, &s_held, &q_held);
+    g12s_k2_case(0, false, 40U, G12S_MIN_SAMPLES, 210U, &s_held, &q_held);
     EXPECT_EQ_U64(11, s_held);
+    // g12s3: the same fresh case with 3 round trips in the srtt - g12q's 100 ms, nothing held by g12s
+    g12s_k2_case(0, false, 0, G12S_MIN_SAMPLES - 1U, 100U, &s_held, &q_held);
+    EXPECT_EQ_U64(0, s_held);
 }
 
 // g12s2 (g12s_wait_of(), WIRE_AB_2026-12-05.md section 117): g12s's wait only where the srtt is at least 2 x the link's
@@ -3787,7 +3792,7 @@ static void test_g12s2_long_wait_only_with_a_queue(void) {
     create_adaptive(tt_RATE_CONTROL_ADAPTIVE);
     node.large.g12e_off = G12E_K1_OFF;
     struct ap_pacer* ap = &node.rate[0].ap;
-    struct tt_PeerAck ack = {.repair_srtt_ns = 100U * (uint32_t)MS_NS};
+    struct tt_PeerAck ack = {.repair_srtt_ns = 100U * (uint32_t)MS_NS, .g12s_srtt_n = G12S_MIN_SAMPLES};
     struct large_order order = {.adaptive = true};
     large_order_times(&ack, &order);
     uint32_t now = (uint32_t)(tt_get_ns() >> LARGE_REPAIR_SHIFT);
@@ -3803,8 +3808,11 @@ static void test_g12s2_long_wait_only_with_a_queue(void) {
     EXPECT_EQ_U32(0, g12s_wait_of(&node, ap, &ack, &order));
     set_rtprop_ms(ap, 70U); // 1.4 x (N4's holds): none
     EXPECT_EQ_U32(0, g12s_wait_of(&node, ap, &ack, &order));
-    ack.g12s_srtt_at = now - order.srtt - 1U; // stale under the threshold: none, not the newest round trip
+    ack.g12s_srtt_at = now - order.srtt - 1U; // g12s3: stale - judged on the newest round trip (300 ms), over 2 x 70
+    EXPECT_EQ_U32((uint32_t)((300U * MS_NS) >> LARGE_REPAIR_SHIFT), g12s_wait_of(&node, ap, &ack, &order));
+    ap->recent_rtt[0] = 120U * MS_NS; // stale, srtt and newest round trip both under 2 x 70: none
     EXPECT_EQ_U32(0, g12s_wait_of(&node, ap, &ack, &order));
+    ap->recent_rtt[0] = 300U * MS_NS;
     set_rtprop_ms(ap, 40U); // stale over it: the newest round trip, as g12s
     EXPECT_EQ_U32((uint32_t)((300U * MS_NS) >> LARGE_REPAIR_SHIFT), g12s_wait_of(&node, ap, &ack, &order));
     ack.repair_srtt_ns = 0; // M2: no srtt - none, whatever the RTprop
@@ -3812,6 +3820,63 @@ static void test_g12s2_long_wait_only_with_a_queue(void) {
         set_rtprop_ms(ap, ms);
         EXPECT_EQ_U32(0, g12s_wait_of(&node, ap, &ack, &order));
     }
+    destroy_adaptive();
+}
+
+// g12s3 (g12s_wait_of(), WIRE_AB_2026-12-05.md section 120): no g12s wait before the srtt holds G12S_MIN_SAMPLES
+// round trips - a first sample at 3 x RTprop (N4's) gives none, fresh or stale - then the timeout. Mutants: the floor
+// gone; > for >=; the floor read after the threshold passes.
+static void test_g12s3_no_wait_on_the_first_samples(void) {
+    create_adaptive(tt_RATE_CONTROL_ADAPTIVE);
+    node.large.g12e_off = G12E_K1_OFF;
+    struct ap_pacer* ap = &node.rate[0].ap;
+    struct tt_PeerAck ack = {.repair_srtt_ns = 90U * (uint32_t)MS_NS, .g12s_srtt_n = 1U};
+    struct large_order order = {.adaptive = true};
+    large_order_times(&ack, &order);
+    uint32_t now = (uint32_t)(tt_get_ns() >> LARGE_REPAIR_SHIFT);
+    ack.g12s_srtt_at = now - (order.srtt / 2U); // fresh
+    ap->recent_rtt[0] = 300U * MS_NS;
+    ap->recent_n = 1U;
+    set_rtprop_ms(ap, 30U); // srtt 3 x RTprop
+    for (uint8_t n = 0; n < G12S_MIN_SAMPLES; n++) {
+        ack.g12s_srtt_n = n;
+        EXPECT_EQ_U32(0, g12s_wait_of(&node, ap, &ack, &order));
+    }
+    ack.g12s_srtt_at = now - order.srtt - 1U; // stale, newest round trip 300 ms: still none
+    EXPECT_EQ_U32(0, g12s_wait_of(&node, ap, &ack, &order));
+    ack.g12s_srtt_at = now - (order.srtt / 2U);
+    ack.g12s_srtt_n = G12S_MIN_SAMPLES; // the fourth: the timeout
+    EXPECT_EQ_U32(order.timeout, g12s_wait_of(&node, ap, &ack, &order));
+    ack.g12s_srtt_n = UINT8_MAX; // saturated: the same
+    EXPECT_EQ_U32(order.timeout, g12s_wait_of(&node, ap, &ack, &order));
+    destroy_adaptive();
+}
+
+// g12s3 (section 119, P6's dip): an srtt stuck low (30 ms, 1.5 x a 20 ms RTprop) while the link's newest round trip is
+// 300 ms - fresh: none (g12q's wait); stale: judged on the newest round trip, so g12s's wait, that round trip; stale
+// with a newest round trip also under 2 x RTprop: none. Mutants: the threshold back before staleness; min for max;
+// the newest round trip read while fresh.
+static void test_g12s3_stale_low_srtt_judged_on_the_newest_round_trip(void) {
+    create_adaptive(tt_RATE_CONTROL_ADAPTIVE);
+    node.large.g12e_off = G12E_K1_OFF;
+    struct ap_pacer* ap = &node.rate[0].ap;
+    struct tt_PeerAck ack = {.repair_srtt_ns = 30U * (uint32_t)MS_NS, .g12s_srtt_n = G12S_MIN_SAMPLES};
+    struct large_order order = {.adaptive = true};
+    large_order_times(&ack, &order);
+    uint32_t now = (uint32_t)(tt_get_ns() >> LARGE_REPAIR_SHIFT);
+    ap->recent_rtt[0] = 300U * MS_NS;
+    ap->recent_n = 1U;
+    set_rtprop_ms(ap, 20U);
+    ack.g12s_srtt_at = now - (order.srtt / 2U); // fresh: the srtt alone, under 2 x
+    EXPECT_EQ_U32(0, g12s_wait_of(&node, ap, &ack, &order));
+    ack.g12s_srtt_at = now - order.srtt - 1U; // stale: max(30, 300) over 2 x 20
+    EXPECT_EQ_U32((uint32_t)((300U * MS_NS) >> LARGE_REPAIR_SHIFT), g12s_wait_of(&node, ap, &ack, &order));
+    ap->recent_rtt[0] = 35U * MS_NS; // stale, max(30, 35) under 2 x 20: none
+    EXPECT_EQ_U32(0, g12s_wait_of(&node, ap, &ack, &order));
+    ap->recent_rtt[0] = 40U * MS_NS; // exactly 2 x: the newest round trip
+    EXPECT_EQ_U32((uint32_t)((40U * MS_NS) >> LARGE_REPAIR_SHIFT), g12s_wait_of(&node, ap, &ack, &order));
+    ap->recent_n = 0; // stale with no sample: the srtt alone, under 2 x - none
+    EXPECT_EQ_U32(0, g12s_wait_of(&node, ap, &ack, &order));
     destroy_adaptive();
 }
 
@@ -3970,6 +4035,8 @@ int main(void) {
     test_g12s_k2_waits_for_the_repair_timeout();
     test_g12s_k3_waits_for_the_repair_timeout();
     test_g12s2_long_wait_only_with_a_queue();
+    test_g12s3_no_wait_on_the_first_samples();
+    test_g12s3_stale_low_srtt_judged_on_the_newest_round_trip();
 #endif
     if (test_failures != 0) {
         printf("test_train: %d check(s) failed\n", test_failures);

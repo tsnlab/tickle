@@ -1634,8 +1634,18 @@ Tests (g12s, test_train.c):
 Tests (g12s2, test_train.c):
 - `test_g12s2_long_wait_only_with_a_queue` (srtt 100 ms, RTprop set as the seed with no sample):
   - RTprop 10 ms (10 x) and 50 ms (exactly 2 x): the timeout;
-  - RTprop 51 ms (just under 2 x) and 70 ms (1.4 x, N4's case): none, also with a stale srtt;
+  - RTprop 51 ms (just under 2 x) and 70 ms (1.4 x, N4's case): none. Since g12s3 a stale srtt at 70 ms is judged on the newest round trip (300 ms) and gives it; with a newest round trip of 120 ms, also under 2 x, none;
   - stale srtt over the threshold (RTprop 40 ms): the newest round trip, as g12s;
   - no srtt (M2's case): none at an RTprop of 1, 10 or 100 ms.
 - `test_g12s_k2_waits_for_the_repair_timeout` adds two cases. An RTprop of 60 ms gives g12q's 100 ms, with nothing in `g12s_held`. An RTprop of 40 ms, over the threshold, gives g12s's wait. It is answered at 210 ms, not 200, with 11 holds in `g12s_held`. The same test on g12s-q `eaf75cdf` gives the same 210 ms and 11 holds, so this does not come from g12s2. At this RTprop the 200 ms request falls just short of the timeout; the cause was not traced further. Its other cases run at an RTprop of about 10 ms, over the threshold, so they also cover g12s2 there.
+
+**g12s3, the g12s2 threshold judged after staleness, and not on the first samples** (research, ab/wire-fp-echo-g12s3 on g12s2 `42b138a6`; ADAPTIVE links only; no wire change; `g12s_wait_of()`, plus a saturating `tt_PeerAck.g12s_srtt_n` counted in `large_order_arrived()` and cleared with the srtt; no new switch). Two hold traces on g12s2 (WIRE_AB_2026-12-05.md sections 119 and 120) showed two gaps. On P6 the dip's srtt stayed low (1.7-2.4 x RTprop) and stale while the link's round trip rose. g12s2 judged the threshold on that srtt first, so g12s fell back to g12q's short wait in the runs with the largest tails. On N4 every g12s2 run with g12s holds had them from the first srtt, a single repair timed during a delay step at 2-3.5 x RTprop. One of those runs held the fmtu tail. g12s3 therefore:
+- reads staleness first, and judges a stale srtt on max(srtt, the link's newest round trip); the wait it gives is unchanged (the timeout when fresh, the newest round trip when stale);
+- gives no g12s wait until the srtt holds `G12S_MIN_SAMPLES` (4) round trips. In the traces every P6 hold came after 5 or more srtt values, and 40 of N4's 62 after the first.
+With g12s's wait 0 nothing changes from g12qt, as on g12s2. g12q's own K2 wait is not changed.
+
+Tests (g12s3, test_train.c):
+- `test_g12s3_no_wait_on_the_first_samples`: srtt 90 ms at 3 x a 30 ms RTprop gives none with 0-3 samples, fresh or stale, and the timeout with 4 or 255.
+- `test_g12s3_stale_low_srtt_judged_on_the_newest_round_trip`: srtt 30 ms at 1.5 x a 20 ms RTprop, newest round trip 300 ms. Fresh: none. Stale: 300 ms. Stale with a newest round trip of 35 ms: none; of 40 ms (exactly 2 x): 40 ms. Stale with no round trip sample: none.
+- `test_g12s_k2_waits_for_the_repair_timeout` keeps every case, RTprop 40 ms included (210 ms, 11 holds), with 4 samples in the srtt, and adds the fresh case with 3: g12q's 100 ms, nothing in `g12s_held`.
 

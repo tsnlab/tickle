@@ -6907,6 +6907,7 @@ static struct tt_PeerAck* claim_peer_ack(struct tt_Publisher* pub, uint8_t node_
             pub->peer_acks[i].match_heartbeats_left = 0;
 #if tt_LARGE_SAMPLES
             pub->peer_acks[i].repair_srtt_ns = 0; // its large repairs not yet timed (the resend order)
+            pub->peer_acks[i].g12s_srtt_n = 0;
             pub->peer_acks[i].repair_progress_serial = 0;
             pub->peer_acks[i].repair_rttvar_ns = 0;
             pub->peer_acks[i].repair_rack_serial = 0;
@@ -12694,6 +12695,9 @@ static void large_order_arrived(struct tt_Context* node, struct tt_PeerAck* ack,
         uint64_t sample = (uint64_t)(now - slot->resent_at) << LARGE_REPAIR_SHIFT;
         rtt_estimate_fold(&ack->repair_srtt_ns, &ack->repair_rttvar_ns, sample);
         ack->g12s_srtt_at = now; // g12s: when the srtt last moved
+        if (ack->g12s_srtt_n < UINT8_MAX) {
+            ack->g12s_srtt_n++; // g12s3: how many samples it holds
+        }
         large_order_rack_sample(ack, slot, sample);
         uint32_t arrived = sample < UINT32_MAX ? (uint32_t)sample : UINT32_MAX;
         arrived = arrived != 0 ? arrived : 1U; // 0 stands for "none"
@@ -12768,16 +12772,30 @@ static void large_order_times(const struct tt_PeerAck* ack, struct large_order* 
 // srtt / RTprop of 1.3-1.7, where the timeout mostly delayed a resend that was needed after all, and P6's and S1's at 2
 // and over, where it kept the extra copies off the queue. Threshold 2 removes 112 of N4's 117 such delays and keeps
 // 95 % of P6's and all of S1's saved copies.
+// g12s3 (sections 119 / 120): the threshold is judged after staleness - a stale srtt on max(srtt, the link's newest
+// round trip), so a dip whose srtt stuck low keeps g12s's wait (P6's B fallbacks) - and not before the srtt holds
+// g12s_min_samples round trips: N4's g12s2 holds all came where the first sample, one repair taken during a delay step,
+// read 2-3.5 x RTprop.
+#define G12S_MIN_SAMPLES 4U
 static uint32_t g12s_wait_of(const struct tt_Context* node, const struct ap_pacer* pacer, const struct tt_PeerAck* ack,
                              const struct large_order* order) {
     const uint64_t queue_x = 2U; // g12s2: srtt >= queue_x x RTprop
-    if ((node->large.g12e_off & G12S_OFF) != 0 || ack->repair_srtt_ns == 0 ||
-        (uint64_t)ack->repair_srtt_ns < queue_x * ap_rtprop_ns(pacer)) {
+    if ((node->large.g12e_off & G12S_OFF) != 0 || ack->repair_srtt_ns == 0 || ack->g12s_srtt_n < G12S_MIN_SAMPLES) {
         return 0;
     }
     uint32_t now = (uint32_t)(tt_get_ns() >> LARGE_REPAIR_SHIFT);
-    if (now - ack->g12s_srtt_at > order->srtt && pacer->recent_n != 0) {
-        uint64_t newest = pacer->recent_rtt[(pacer->recent_n - 1U) % AP_RECENT_RTTS] >> LARGE_REPAIR_SHIFT;
+    bool stale = now - ack->g12s_srtt_at > order->srtt && pacer->recent_n != 0;
+    uint64_t judged = ack->repair_srtt_ns;
+    uint64_t newest_ns = 0;
+    if (stale) {
+        newest_ns = pacer->recent_rtt[(pacer->recent_n - 1U) % AP_RECENT_RTTS];
+        judged = newest_ns > judged ? newest_ns : judged;
+    }
+    if (judged < queue_x * ap_rtprop_ns(pacer)) {
+        return 0;
+    }
+    if (stale) {
+        uint64_t newest = newest_ns >> LARGE_REPAIR_SHIFT;
         return newest < UINT32_MAX ? (uint32_t)newest : UINT32_MAX;
     }
     return order->timeout;
